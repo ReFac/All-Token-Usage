@@ -54,6 +54,7 @@ struct MenuBarSettingsView: View {
 
             VStack(alignment: .leading, spacing: 10) {
                 Text(l.text("Tokens tab", "用量标签页")).font(.headline)
+                MenuTokenHostPicker(model: model)
                 Toggle(l.text("Today, 7-day and 30-day totals", "今日、7 天和 30 天用量"), isOn: tokenSection(\.cards))
                 Toggle(l.text("Activity calendar", "活动日历"), isOn: tokenSection(\.heatmap))
                 Toggle(l.text("Token trend", "Token 趋势"), isOn: tokenSection(\.trend))
@@ -167,6 +168,23 @@ struct MenuBarSettingsView: View {
         Binding(get: { model.settings.menuBar.tokenSections[keyPath: key] }, set: { value in
             model.modifySettings { $0.menuBar.tokenSections[keyPath: key] = value }
         })
+    }
+}
+
+struct MenuTokenHostPicker: View {
+    let model: UsageAppModel
+
+    var body: some View {
+        let l = model.language
+        let hosts = model.snapshot.remoteOrigins
+        Picker(l.text("Host", "主机"), selection: Binding(
+            get: { model.settings.menuBar.tokenUsageHost.available(in: hosts) },
+            set: { value in model.modifySettings { $0.menuBar.tokenUsageHost = value } }
+        )) {
+            ForEach([UsageOrigin.all, .local] + hosts.map(UsageOrigin.remote), id: \.self) { origin in
+                Text(origin.title(l)).tag(origin)
+            }
+        }
     }
 }
 

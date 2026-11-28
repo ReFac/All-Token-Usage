@@ -37,7 +37,7 @@ struct QuotaMenu: View {
                         if let selection, !ids.contains(selection) { closeDetails() }
                     }
                 } else {
-                    MenuTokensDashboard(model: model, now: context.date)
+                    MenuTokensDashboard(model: model, now: context.date, origin: tokenHost)
                 }
             }
             Divider()
@@ -70,8 +70,8 @@ struct QuotaMenu: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(tab == .plans ? l.text("Account quota", "账户配额") : l.text("Token usage", "Token 用量"))
                         .font(.headline)
-                    if tab == .plans { Text(todayUsage).font(.caption2).foregroundStyle(.secondary) }
-                    UsageSyncStatus(model: model)
+                    Text(tab == .plans ? todayUsage : tokenHost.title(l))
+                        .font(.caption2).foregroundStyle(.secondary).lineLimit(1)
                 }
                 Spacer(minLength: 6)
                 Button { model.refresh() } label: {
@@ -81,23 +81,7 @@ struct QuotaMenu: View {
                 .disabled(model.isSyncing || model.isRefreshing)
                 .help(l.text("Refresh usage and quota", "刷新用量与配额"))
                 .accessibilityLabel(l.text("Refresh usage and quota", "刷新用量与配额"))
-                if tab == .plans {
-                    Menu {
-                        Picker(l.text("Sort", "排序"), selection: preference(\.order)) {
-                            ForEach(MenuBarOrder.allCases, id: \.self) { order in Text(order.title(l)).tag(order) }
-                        }
-                        Picker(l.text("Quota layout", "配额布局"), selection: preference(\.density)) {
-                            ForEach(MenuBarDensity.allCases, id: \.self) { density in Text(density.title(l)).tag(density) }
-                        }
-                        Divider()
-                        Button(l.text("Manage accounts", "管理账户")) { openSettings(.accounts) }
-                    } label: {
-                        Label(l.text("Plan display options", "配额显示选项"), systemImage: "slider.horizontal.3").labelStyle(.iconOnly)
-                    }
-                    .fixedSize()
-                    .menuStyle(.borderlessButton)
-                    .help(l.text("Plan display options", "配额显示选项"))
-                }
+                displayOptions
                 Button { openSettings(.menuBar) } label: { Image(systemName: "gearshape") }
                     .buttonStyle(.borderless)
                     .accessibilityLabel(l.text("Menu bar settings", "菜单栏设置"))
@@ -115,6 +99,33 @@ struct QuotaMenu: View {
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 10)
+    }
+
+    private var tokenHost: UsageOrigin {
+        settings.tokenUsageHost.available(in: model.snapshot.remoteOrigins)
+    }
+
+    private var displayOptions: some View {
+        let title = tab == .plans ? l.text("Plan display options", "配额显示选项") : l.text("Token display options", "用量显示选项")
+        return Menu {
+            if tab == .plans {
+                Picker(l.text("Sort", "排序"), selection: preference(\.order)) {
+                    ForEach(MenuBarOrder.allCases, id: \.self) { order in Text(order.title(l)).tag(order) }
+                }
+                Picker(l.text("Quota layout", "配额布局"), selection: preference(\.density)) {
+                    ForEach(MenuBarDensity.allCases, id: \.self) { density in Text(density.title(l)).tag(density) }
+                }
+                Divider()
+                Button(l.text("Manage accounts", "管理账户")) { openSettings(.accounts) }
+            } else {
+                MenuTokenHostPicker(model: model)
+            }
+        } label: {
+            Label(title, systemImage: "slider.horizontal.3").labelStyle(.iconOnly)
+        }
+        .fixedSize()
+        .menuStyle(.borderlessButton)
+        .help(title)
     }
 
     private var todayUsage: String {

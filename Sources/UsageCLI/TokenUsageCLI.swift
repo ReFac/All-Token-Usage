@@ -620,6 +620,7 @@ private struct Terminal {
             print(language.text("Menu bar display", "菜单栏显示") + " · " +
                   [settings.menuBar.label.rawValue, settings.menuBar.density.rawValue,
                    settings.menuBar.preferredTab.rawValue, settings.menuBar.order.rawValue].joined(separator: " · "))
+            print(language.text("Menu token host", "菜单栏 Token 主机") + " · " + Self.safe(settings.menuBar.tokenUsageHost.storageValue))
             for provider in settings.orderedProviders {
                 let value = settings.polling(for: provider)
                 let usage = intervalLabel(value.usageSeconds)
@@ -702,6 +703,12 @@ private struct Terminal {
         case "menu-tab":
             guard arguments.count == 2, let tab = MenuBarTab(rawValue: arguments[1]) else { throw settingsUsage() }
             update = { $0.menuBar.preferredTab = tab }
+        case "menu-token-host":
+            guard arguments.count == 2, let origin = UsageOrigin(storageValue: arguments[1]) else { throw settingsUsage() }
+            if case .remote(let host) = origin {
+                guard try RemoteHost(destination: host).destination == host else { throw settingsUsage() }
+            }
+            update = { $0.menuBar.tokenUsageHost = origin }
         case "menu-trend":
             guard arguments.count == 2, let period = MenuTokenTrendRange(rawValue: arguments[1]) else { throw settingsUsage() }
             update = { $0.menuBar.tokenTrendRange = period }
@@ -1079,6 +1086,7 @@ private struct Terminal {
           token-usage settings menu-layout compact|detailed
           token-usage settings menu-account-labels on|off
           token-usage settings menu-tab plans|tokens
+          token-usage settings menu-token-host all|local|remote:SSH_HOST
           token-usage settings menu-token-sections cards,heatmap,trend,models|all
           token-usage settings menu-trend day|week|month|total
           token-usage settings surface app|menu|widgets standard|glass

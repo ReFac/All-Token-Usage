@@ -50,24 +50,3 @@ struct DashboardBackdrop: View {
         func updateNSView(_ view: NSVisualEffectView, context: Context) {}
     }
 }
-
-struct UsageSyncStatus: View {
-    let model: UsageAppModel
-    var body: some View {
-        HStack(spacing: 5) {
-            if model.isSyncing {
-                ProgressView().controlSize(.small)
-                Text(model.language.text("Syncing…", "正在同步…"))
-            } else if model.syncFailed {
-                Label(model.language.text("Sync failed", "同步失败"), systemImage: "exclamationmark.circle")
-            } else if let date = model.lastSyncedAt {
-                Image(systemName: "checkmark.circle")
-                Text(model.language.text("Updated", "已刷新"))
-                    .help(date.formatted(date: .abbreviated, time: .standard))
-            }
-        }
-        .font(.caption)
-        .foregroundStyle(.secondary)
-        .accessibilityElement(children: .combine)
-    }
-}

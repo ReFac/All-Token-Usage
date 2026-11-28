@@ -142,8 +142,6 @@ final class UsageAppModel {
     private(set) var tokenMenuRevision = 0
     var settings = AppSettings()
     private var automaticSyncRunning = false
-    var lastSyncedAt: Date? { snapshot.lastSyncedAt }
-    var syncFailed = false
     var isSyncing: Bool { isRefreshing || automaticSyncRunning || isRefreshingPrices }
     var isRefreshing = false
     var checkRefreshMessage: String?
@@ -247,7 +245,6 @@ final class UsageAppModel {
     ) {
         guard !isRefreshing else { return }
         isRefreshing = true
-        syncFailed = false
         if reportInSettings { checkRefreshMessage = nil }
         Task {
             defer { isRefreshing = false }
@@ -267,7 +264,6 @@ final class UsageAppModel {
                     checkRefreshMessage = title + result
                 }
             } catch {
-                syncFailed = true
                 let message = switch fetch {
                 case .all: language.text("Could not refresh usage and quota.", "无法刷新用量和配额。")
                 case .usage: language.text("Could not refresh token usage.", "无法刷新 Token 用量。")
@@ -346,14 +342,11 @@ final class UsageAppModel {
 
     private func performRefresh() async {
         defer { automaticSyncRunning = false }
-        do {
-            if let latest = try await engine.pollForChanges(onStart: { @MainActor [weak self] in
-                self?.automaticSyncRunning = true
-                self?.syncFailed = false
-            }) {
-                accept(latest)
-            }
-        } catch { syncFailed = true }
+        if let latest = try? await engine.pollForChanges(onStart: { @MainActor [weak self] in
+            self?.automaticSyncRunning = true
+        }) {
+            accept(latest)
+        }
     }
 
     func modifySettings(_ change: (inout AppSettings) -> Void) {
@@ -394,7 +387,6 @@ final class UsageAppModel {
 
     private func accept(_ latest: UsageSnapshot) {
         let changed = latest.presentationRevision == nil || latest.presentationRevision != snapshot.presentationRevision
-        if let syncedAt = latest.lastSyncedAt, syncedAt > (lastSyncedAt ?? .distantPast) { syncFailed = false }
         snapshot = latest
         if changed {
             tokenMenuRevision += 1
@@ -477,12 +469,10 @@ final class UsageAppModel {
     func refreshPricing() {
         guard !isRefreshingPrices else { return }
         isRefreshingPrices = true
-        syncFailed = false
         Task {
             defer { isRefreshingPrices = false }
             do { accept(try await engine.refreshPricing()) }
             catch {
-                syncFailed = true
                 actionMessage = language.text("Could not refresh official pricing.", "无法刷新官方价格。")
             }
         }
@@ -581,7 +571,9 @@ private struct SettingsDelta: Sendable {
         if previous.menuBar.preferredTab != next.menuBar.preferredTab { current.menuBar.preferredTab = next.menuBar.preferredTab }
         if previous.menuBar.tokenTrendRange != next.menuBar.tokenTrendRange { current.menuBar.tokenTrendRange = next.menuBar.tokenTrendRange }
         if previous.menuBar.tokenSections != next.menuBar.tokenSections { current.menuBar.tokenSections = next.menuBar.tokenSections }
+        if previous.menuBar.tokenUsageHost != next.menuBar.tokenUsageHost { current.menuBar.tokenUsageHost = next.menuBar.tokenUsageHost }
         if previous.modelUsageColumns != next.modelUsageColumns { current.modelUsageColumns = next.modelUsageColumns }
+        if previous.dashboardFilters != next.dashboardFilters { current.dashboardFilters = next.dashboardFilters }
         current.mergeSourceChanges(from: previous, to: next)
         current.mergeCodexAliasChanges(from: previous, to: next)
         current.mergeQuotaAliasChanges(from: previous, to: next)

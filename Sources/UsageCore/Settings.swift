@@ -84,6 +84,7 @@ public struct MenuBarPreferences: Codable, Equatable, Sendable {
     private var menuTab: MenuBarTab?
     private var tokenTrend: MenuTokenTrendRange?
     private var tokenDisplay: MenuTokenSections?
+    private var tokenHost: UsageOrigin?
     public var showsPlanQuota: Bool {
         get { showPlanQuota ?? true }
         set { showPlanQuota = newValue }
@@ -108,6 +109,10 @@ public struct MenuBarPreferences: Codable, Equatable, Sendable {
     public var tokenSections: MenuTokenSections {
         get { tokenDisplay ?? MenuTokenSections() }
         set { tokenDisplay = newValue }
+    }
+    public var tokenUsageHost: UsageOrigin {
+        get { tokenHost ?? .all }
+        set { tokenHost = newValue == .all ? nil : newValue }
     }
 
     public init() {}
@@ -145,6 +150,20 @@ public struct RemoteHost: Codable, Hashable, Identifiable, Sendable {
     }
 }
 
+public enum UsageWindow: String, CaseIterable, Codable, Identifiable, Sendable {
+    case all, today, week, month, custom
+
+    public var id: Self { self }
+}
+
+public struct DashboardFilters: Codable, Equatable, Sendable {
+    public var window: UsageWindow = .all
+    public var customRange: DateInterval?
+    public var origin: UsageOrigin = .all
+
+    public init() {}
+}
+
 public struct AppSettings: Codable, Equatable, Sendable {
     public var language: AppLanguage = .english
     public var theme: DisplayTheme?
@@ -162,6 +181,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
     public var providerOrder: [Provider]?
     public var menuBarOptions: MenuBarPreferences?
     public var dashboardOptions: DashboardDisplayPreferences?
+    public var dashboardFilters: DashboardFilters?
     public var claudeSwitchPreference: ClaudeSwitchPreference?
     public var polling: [String: PollingSettings] = [:]
     public var sourceOptions: [String: SourcePreference]?

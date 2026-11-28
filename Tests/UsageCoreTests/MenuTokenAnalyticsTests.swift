@@ -57,6 +57,39 @@ import Testing
     #expect(trend.compactMap(\.tokens).reduce(0, +) == 754)
 }
 
+@Test func menuTokenHostFiltersCardsCalendarTrendAndModels() throws {
+    let calendar = Calendar(identifier: .gregorian)
+    let now = Date()
+    let yesterday = try #require(calendar.date(byAdding: .day, value: -1, to: now))
+    var snapshot = UsageSnapshot()
+    snapshot.records = [
+        UsageRecord(provider: .codex, conversationID: "local", eventID: "one", model: "local-model",
+                    timestamp: now, tokens: TokenCounts(total: 20), reportedCostUSD: 1),
+        UsageRecord(provider: .claude, conversationID: "remote", eventID: "two", model: "ssh-model",
+                    timestamp: now, tokens: TokenCounts(total: 50), origin: "local", reportedCostUSD: 2),
+        UsageRecord(provider: .codex, conversationID: "other", eventID: "three", model: "other-model",
+                    timestamp: yesterday, tokens: TokenCounts(total: 75), origin: "other", reportedCostUSD: 3),
+    ]
+
+    let local = MenuTokenAnalytics(snapshot: snapshot, now: now, calendar: calendar, origin: .local)
+    #expect(local.cards[.week]?.total.sum == 20)
+    let all = MenuTokenAnalytics(snapshot: snapshot, now: now, calendar: calendar)
+    #expect(all.cards[.week]?.total.sum == 145)
+
+    let savedOrigin = UsageOrigin.remote("local")
+    snapshot.settings.menuBar.tokenUsageHost = savedOrigin
+    let settings = try JSONDecoder().decode(AppSettings.self, from: JSONEncoder().encode(snapshot.settings))
+    #expect(settings.menuBar.tokenUsageHost == savedOrigin)
+    let remote = MenuTokenAnalytics(snapshot: snapshot, now: now, calendar: calendar, origin: settings.menuBar.tokenUsageHost)
+    for range in [MenuTokenTrendRange.day, .week, .month] {
+        #expect(remote.cards[range]?.total.sum == 50)
+        #expect(remote.cards[range]?.cost.estimatedUSD == 2)
+    }
+    #expect(remote.activity.compactMap(\.tokens) == [50])
+    #expect(remote.trends.values.allSatisfy { $0.compactMap(\.tokens) == [50] })
+    #expect(remote.models.values.allSatisfy { $0.map(\.name) == ["ssh-model"] && $0.first?.share == 1 })
+}
+
 @Test func menuOrderAndTokenSectionsStayIndependentOfDashboardPreferences() throws {
     var settings = AppSettings()
     settings.providerOrder = [.codex, .cursor, .claude]

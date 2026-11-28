@@ -25,7 +25,7 @@ public struct MenuTokenAnalytics: Sendable {
     public let trends: [MenuTokenTrendRange: [Point]]
     public let models: [MenuTokenTrendRange: [Model]]
 
-    public init(snapshot: UsageSnapshot, now: Date, calendar: Calendar = .current) {
+    public init(snapshot: UsageSnapshot, now: Date, calendar: Calendar = .current, origin: UsageOrigin = .all) {
         self.calendar = calendar
         let day = calendar.startOfDay(for: now)
         today = day
@@ -42,7 +42,7 @@ public struct MenuTokenAnalytics: Sendable {
         var weeklyRecords: [UsageRecord] = []
         var monthlyRecords: [UsageRecord] = []
 
-        for row in snapshot.records where snapshot.settings.sourcePreference(for: row.provider).mode != .removed {
+        for row in snapshot.records where origin.includes(row) && snapshot.settings.sourcePreference(for: row.provider).mode != .removed {
             let tokens = row.tokens.resolvedTotal
             byRange[.total, default: [:]][row.model, default: MeasuredCount()].append(tokens)
             guard let time = row.timestamp, time <= now else { continue }

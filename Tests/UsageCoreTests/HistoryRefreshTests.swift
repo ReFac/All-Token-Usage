@@ -2,6 +2,29 @@ import Foundation
 import Testing
 @testable import UsageCore
 
+@Test func dashboardPeriodAndHostSurviveReopening() async throws {
+    let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let paths = AppPaths(home: root, dataDirectory: root)
+    let initial = try await UsageEngine(paths: paths, environment: [:]).loadSettings()
+    #expect(initial.dashboardFilters == nil)
+
+    let range = DateInterval(start: Date(timeIntervalSince1970: 1_800_000_000), duration: 7_200)
+    let engine = UsageEngine(paths: paths, environment: [:])
+    for window in UsageWindow.allCases {
+        var selection = DashboardFilters()
+        selection.window = window
+        selection.origin = .remote("local")
+        selection.customRange = range
+        let saved = selection
+        _ = try await engine.updateSettings { $0.dashboardFilters = saved }
+        let reopened = try await UsageEngine(paths: paths, environment: [:]).loadSettings()
+        #expect(reopened.dashboardFilters == saved)
+        #expect(reopened.dashboardFilters?.origin.available(in: ["local"]) == .remote("local"))
+        #expect(reopened.dashboardFilters?.origin.available(in: []) == .all)
+    }
+}
+
 @MainActor
 @Test func idleDashboardReusesHistoryAndSeesExternalReplacements() async throws {
     let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)

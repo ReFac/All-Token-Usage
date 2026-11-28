@@ -29,7 +29,7 @@ import portable_profiles
 import extended_scan
 import extended_hooks
 
-VERSION = "1.5.1"
+VERSION = "1.5.2"
 NAMES = {
     "codex": "Codex", "claude": "Claude Code", "antigravity": "Antigravity", "grok": "Grok", "cursor": "Cursor",
     "opencode": "OpenCode", "zcode": "ZCode", "kimi": "KIMI", "devin": "Devin", "minimax": "MiniMax",
@@ -1096,6 +1096,8 @@ def argument_parser():
     option.add_argument("value", choices=("standard", "glass"))
     option = prefs.add_parser("menu-token-sections", help="Choose which token sections the menu displays")
     option.add_argument("value", help="cards,heatmap,trend,models or all")
+    option = prefs.add_parser("menu-token-host", help="Choose the host for the menu's token usage")
+    option.add_argument("value", metavar="all|local|remote:SSH_HOST")
     option = prefs.add_parser("model-columns", help="Set the visible model table fields or restore defaults")
     option.add_argument("value", help="Comma-separated model metric names or default")
     for key, description in (("provider-order", "Set comma-separated display order, or use default"),
@@ -1160,6 +1162,7 @@ def set_preferences(store, args, zh):
         print(("菜单栏显示套餐配额" if zh else "Show plan quota in menu") + " · " +
               (("开启" if zh else "On") if menu.get("showPlanQuota", True) else ("关闭" if zh else "Off")))
         print(("菜单栏布局" if zh else "Menu layout") + " · " + " / ".join(menu.get(key, "plans") for key in ("label", "density", "menuTab", "order")))
+        print(("菜单栏 Token 主机" if zh else "Menu token host") + " · " + safe(menu.get("tokenHost") or "all"))
         for name in display_order(config):
             p = polling_for(config, name)
             usage = displayed_duration(p.get("usageSeconds"), zh)
@@ -1185,6 +1188,16 @@ def set_preferences(store, args, zh):
                 values.pop(args.surface, None)
             else:
                 values[args.surface] = args.value
+        elif args.setting == "menu-token-host":
+            host = args.value
+            if host not in ("all", "local") and (not host.startswith("remote:") or not DESTINATION.fullmatch(host[7:])):
+                raise ValueError("Choose all, local, or remote:SSH_HOST")
+            menu = {**MENU_DEFAULTS, **(config.get("menuBarOptions") or {})}
+            if host == "all":
+                menu.pop("tokenHost", None)
+            else:
+                menu["tokenHost"] = host
+            config["menuBarOptions"] = menu
         elif args.setting == "menu-token-sections":
             choices = {"cards", "heatmap", "trend", "models"}
             selected = choices if args.value == "all" else set(args.value.split(","))

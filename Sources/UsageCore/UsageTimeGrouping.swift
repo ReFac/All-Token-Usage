@@ -27,6 +27,14 @@ public struct UsageTimeGrouping: Sendable {
         return date < change ? DateInterval(start: result.start, end: change) : DateInterval(start: change, end: result.end)
     }
 
+    public func activity(in records: [UsageRecord], granularity: Granularity) -> [Date: MeasuredCount] {
+        records.reduce(into: [:]) { totals, record in
+            guard let timestamp = record.timestamp,
+                  let bucket = interval(containing: timestamp, granularity: granularity) else { return }
+            totals[bucket.start, default: MeasuredCount()].append(record.tokens.resolvedTotal)
+        }
+    }
+
     public var hoursOfSingleDay: [DateInterval] {
         guard domain.end == calendar.dateInterval(of: .day, for: domain.start)?.end else { return [] }
         var cursor = domain.start

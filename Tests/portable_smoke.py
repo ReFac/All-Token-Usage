@@ -380,6 +380,12 @@ def run():
         assert settings["polling"]["codex"]["quotaSeconds"] == 270
         assert settings["providerOrder"] == ["cursor", "codex"]
         assert settings["menuBarOptions"]["visibleProviders"] == ["codex", "cursor"]
+        terminal("settings", "menu-token-host", "remote:local")
+        assert json.loads(terminal("settings", "--json"))["menuBarOptions"]["tokenHost"] == "remote:local"
+        terminal("settings", "menu-token-host", "local")
+        assert json.loads(terminal("settings", "--json"))["menuBarOptions"]["tokenHost"] == "local"
+        terminal("settings", "menu-token-host", "all")
+        assert "tokenHost" not in json.loads(terminal("settings", "--json"))["menuBarOptions"]
 
         fixture = root / "usage.json"
         fixture.write_text(json.dumps([{

@@ -4,6 +4,7 @@ import UsageCore
 struct MenuTokensDashboard: View {
     let model: UsageAppModel
     let now: Date
+    let origin: UsageOrigin
 
     @Environment(\.appPalette) private var palette
     @State private var analytics: MenuTokenAnalytics?
@@ -15,6 +16,7 @@ struct MenuTokensDashboard: View {
     private struct BuildKey: Equatable {
         let revision: Int
         let day: Date
+        let origin: UsageOrigin
         let excluded: [Provider]
         let enabled: Bool
     }
@@ -24,14 +26,15 @@ struct MenuTokensDashboard: View {
         let excluded = Provider.allCases.filter { model.settings.sourcePreference(for: $0).mode == .removed }
         let calendar = Calendar.current
         let enabled = shown.cards || shown.heatmap || shown.trend || shown.models
-        let key = BuildKey(revision: model.tokenMenuRevision, day: calendar.startOfDay(for: now), excluded: excluded, enabled: enabled)
+        let key = BuildKey(revision: model.tokenMenuRevision, day: calendar.startOfDay(for: now),
+                           origin: origin, excluded: excluded, enabled: enabled)
         Group {
             if !enabled {
                 Text(l.text("Choose token sections in Menu bar settings.", "请在菜单栏设置中选择要显示的用量模块。"))
                     .font(.caption).foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(13)
-            } else if let analytics {
+            } else if let analytics, lastBuild?.origin == origin {
                 let count = min(4, analytics.models[settings.tokenTrendRange]?.count ?? 0)
                 let height = 18 + (shown.cards ? 65 : 0) + (shown.heatmap ? 132 : 0)
                     + (shown.trend ? 127 : 0) + (shown.models ? 40 + 25 * count : 0)
@@ -41,15 +44,15 @@ struct MenuTokensDashboard: View {
                     sections(shown, data: analytics)
                 }
             } else {
-                ProgressView().controlSize(.small)
-                    .accessibilityLabel(l.text("Preparing token usage", "正在整理 Token 用量"))
-                    .frame(maxWidth: .infinity).padding(18)
+                Color.clear.frame(height: 28).accessibilityHidden(true)
             }
         }
         .task(id: key) {
             guard lastBuild != key, enabled else { return }
             let snapshot = activeSnapshot()
-            let work = Task.detached(priority: .utility) { MenuTokenAnalytics(snapshot: snapshot, now: now, calendar: calendar) }
+            let work = Task.detached(priority: .utility) {
+                MenuTokenAnalytics(snapshot: snapshot, now: now, calendar: calendar, origin: key.origin)
+            }
             let result = await withTaskCancellationHandler {
                 await work.value
             } onCancel: {

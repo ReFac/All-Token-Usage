@@ -266,6 +266,10 @@ public struct UsageSnapshot: Sendable {
 
     public init() {}
 
+    public var remoteOrigins: [String] {
+        Set(records.compactMap(\.origin) + settings.remoteHosts.map(\.destination)).sorted()
+    }
+
     public var lastSyncedAt: Date? {
         var dates = accounts.compactMap(\.checkedAt)
         dates += codexAccounts.compactMap(\.status.checkedAt)

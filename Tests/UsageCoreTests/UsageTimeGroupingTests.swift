@@ -58,3 +58,31 @@ import Testing
         #expect(zip(hours, hours.dropFirst()).allSatisfy { $0.end == $1.start })
     }
 }
+
+@Test func activityCellsUseExactLocalHourAndDayTotals() throws {
+    var calendar = Calendar(identifier: .gregorian)
+    calendar.timeZone = try #require(TimeZone(secondsFromGMT: 8 * 3600))
+    let clock = ISO8601DateFormatter()
+    let day = try #require(clock.date(from: "2026-11-29T00:00:00+08:00"))
+    let start = day.addingTimeInterval(-60)
+    let rows = [
+        UsageRecord(provider: .codex, conversationID: "local", eventID: "outside", model: nil, timestamp: start,
+                    tokens: TokenCounts(total: 300)),
+        UsageRecord(provider: .codex, conversationID: "local", eventID: "midnight", model: nil, timestamp: day,
+                    tokens: TokenCounts(total: 50)),
+        UsageRecord(provider: .cursor, conversationID: "local", eventID: "partial", model: nil,
+                    timestamp: day.addingTimeInterval(59), tokens: TokenCounts(input: 11)),
+        UsageRecord(provider: .codex, conversationID: "local", eventID: "next-hour", model: nil,
+                    timestamp: day.addingTimeInterval(3600), tokens: TokenCounts(total: 72)),
+    ]
+    let grouping = UsageTimeGrouping(timestamps: [], start: day, end: day, calendar: calendar)
+    let hours = grouping.activity(in: rows, granularity: .hour)
+    let days = grouping.activity(in: rows, granularity: .day)
+    #expect(hours.count == 2)
+    #expect(hours[grouping.hoursOfSingleDay[0].start]?.sum == 50)
+    #expect(hours[grouping.hoursOfSingleDay[0].start]?.missingEvents == 1)
+    #expect(hours[grouping.hoursOfSingleDay[1].start]?.sum == 72)
+    #expect(hours[grouping.hoursOfSingleDay[2].start] == nil)
+    #expect(days.count == 1)
+    #expect(days[day]?.sum == 122)
+}

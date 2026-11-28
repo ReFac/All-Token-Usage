@@ -220,7 +220,7 @@ struct RecentConversationRows: View {
         }
         .buttonStyle(.plain)
         .help(key.filterTitle(l))
-        .accessibilityHint(l.text("Opens all conversations for this project", "查看此项目的全部对话"))
+        .accessibilityHint(l.text("Shows the project's token usage and conversations", "查看此项目的 Token 用量及对话"))
     }
 
     private func events(_ row: Row) -> String {
