@@ -66,13 +66,8 @@ private final class AppLifecycle: NSObject, NSApplicationDelegate {
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        guard let model, let pending = model.pendingSettingsWrite else { return .terminateNow }
-        Task {
-            await pending.value
-            while let next = model.pendingSettingsWrite { await next.value }
-            sender.reply(toApplicationShouldTerminate: true)
-        }
-        return .terminateLater
+        model?.flushSettingsWrites()
+        return .terminateNow
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows visible: Bool) -> Bool {
@@ -134,6 +129,7 @@ private actor WidgetPublisher {
 final class UsageAppModel {
     private let paths: AppPaths
     private let engine: UsageEngine
+    private let settingsWriter: SettingsWriter
     @ObservationIgnored private let widgetPublisher = WidgetPublisher()
     @ObservationIgnored private var widgetRevision = 0
     var widgetDestination: WidgetNavigation?
@@ -152,7 +148,6 @@ final class UsageAppModel {
     @ObservationIgnored private var lastAutomaticUpdate = Date.distantPast
     @ObservationIgnored private var settingsRevision = 0
     @ObservationIgnored private var savedSettingsRevision = 0
-    var pendingSettingsWrite: Task<Void, Never>? { settingsWrite }
     var interface: DesktopSelection {
         didSet {
             guard oldValue != interface else { return }
@@ -203,6 +198,7 @@ final class UsageAppModel {
     init(paths: AppPaths = AppPaths()) {
         self.paths = paths
         engine = UsageEngine(paths: paths)
+        settingsWriter = SettingsWriter(store: AppSettingsStore(paths: paths))
         interface = DesktopSelection.load(at: paths)
     }
 
@@ -411,6 +407,7 @@ final class UsageAppModel {
 
     private func write(_ delta: SettingsDelta) {
         let previousWrite = settingsWrite
+        let result = settingsWriter.enqueue(delta)
         settingsRevision += 1
         let revision = settingsRevision
         settingsWrite = Task {
@@ -420,8 +417,8 @@ final class UsageAppModel {
                 if revision == settingsRevision { settingsWrite = nil }
             }
             do {
-                let committed = try await engine.updateSettings(delta.apply)
-                if revision == settingsRevision {
+                var pending = result.makeAsyncIterator()
+                if let committed = try await pending.next(), revision == settingsRevision {
                     settings = committed
                     updateDock()
                 }
@@ -436,6 +433,10 @@ final class UsageAppModel {
                 actionMessage = language.text("Could not save settings.", "无法保存设置。")
             }
         }
+    }
+
+    func flushSettingsWrites() {
+        settingsWriter.flush()
     }
 
     private func acceptSettings(_ incoming: AppSettings, readingRevision: Int) {
@@ -613,6 +614,33 @@ struct UsageFile: FileDocument {
 
     func fileWrapper(configuration: WriteConfiguration) throws -> FileWrapper {
         FileWrapper(regularFileWithContents: data)
+    }
+}
+
+private struct SettingsWriter: Sendable {
+    let store: AppSettingsStore
+    private let queue = DispatchQueue(label: "io.github.clis-token-usage.settings", qos: .userInitiated)
+
+    init(store: AppSettingsStore) {
+        self.store = store
+    }
+
+    func enqueue(_ delta: SettingsDelta) -> AsyncThrowingStream<AppSettings, any Error> {
+        AsyncThrowingStream(bufferingPolicy: .bufferingNewest(1)) { result in
+            queue.async {
+                do {
+                    result.yield(try store.update(delta.apply))
+                    result.finish()
+                } catch {
+                    result.finish(throwing: error)
+                }
+            }
+        }
+    }
+
+    // AppKit may enter a modal event loop during termination. Only wait on disk I/O.
+    func flush() {
+        queue.sync {}
     }
 }
 

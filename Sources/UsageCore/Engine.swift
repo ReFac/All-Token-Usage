@@ -3,6 +3,7 @@ import Foundation
 public actor UsageEngine {
     private let paths: AppPaths
     private let store: DiskStore
+    private let settingsStore: AppSettingsStore
     private let context: ScanContext
     private var overrideContexts: [Provider: (String, ScanContext)] = [:]
     private var usageAt: [Provider: Date] = [:]
@@ -42,11 +43,12 @@ public actor UsageEngine {
     ) {
         self.paths = paths
         store = DiskStore(paths: paths)
+        settingsStore = AppSettingsStore(paths: paths)
         context = ScanContext(home: paths.home, environment: environment)
     }
 
     public func loadSettings() throws -> AppSettings {
-        try store.read("settings.json", default: AppSettings())
+        try settingsStore.read()
     }
 
     private func sortedHistory() throws -> [UsageRecord] {
@@ -148,15 +150,11 @@ public actor UsageEngine {
     }
 
     public func saveSettings(_ settings: AppSettings) throws {
-        try settings.validate()
-        _ = try store.mutate("settings.json", default: AppSettings()) { $0 = settings }
+        _ = try settingsStore.update { $0 = settings }
     }
 
     public func updateSettings(_ update: @Sendable (inout AppSettings) throws -> Void) throws -> AppSettings {
-        try store.mutate("settings.json", default: AppSettings()) { settings in
-            try update(&settings)
-            try settings.validate()
-        }
+        try settingsStore.update(update)
     }
 
     private func sourceContext(_ provider: Provider, settings: AppSettings) -> ScanContext {
