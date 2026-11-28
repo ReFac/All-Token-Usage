@@ -26,12 +26,14 @@ import token_usage_agent as agent
 import portable_accounts as accounts
 import portable_profiles
 
-VERSION = "1.3.0"
+VERSION = "1.3.1"
 NAMES = {
     "codex": "Codex", "claude": "Claude Code", "grok": "Grok", "cursor": "Cursor", "antigravity": "Antigravity",
     "opencode": "OpenCode", "zcode": "ZCode", "kimi": "Kimi CLI", "devin": "Devin", "minimax": "MiniMax",
 }
 PROVIDERS = tuple(NAMES)
+USAGE_PROVIDERS = tuple(name for name in PROVIDERS if name not in ("devin", "minimax"))
+DEFAULT_POLLING_SECONDS = 900
 TOKEN_KEYS = ("input", "output", "total", "cachedInput", "cacheWrite", "reasoning")
 REFERENCE = dt.datetime(2001, 1, 1, tzinfo=dt.timezone.utc)
 DESTINATION = re.compile(r"(?:[A-Za-z0-9_.-]+@)?(?:[A-Za-z0-9][A-Za-z0-9_.-]*|\[[0-9a-fA-F:]+\])")
@@ -238,6 +240,8 @@ def duration(value):
     value = value.strip().lower().translate(str.maketrans("“”″＂‘’′＇", '""""' + "''''"))
     if value == "off":
         return None
+    if value == "default":
+        return DEFAULT_POLLING_SECONDS
     try:
         match = re.fullmatch(r"""([0-9]+)\s*["']\s*([0-9]+)["']?""", value)
         if match:
@@ -256,7 +260,7 @@ def duration(value):
             return amount
     except (InvalidOperation, ValueError):
         pass
-    raise argparse.ArgumentTypeError('Enter 0.25–1,440 minutes, e.g. 4.5 or 4"30, or off.')
+    raise argparse.ArgumentTypeError('Enter 0.25–1,440 minutes, e.g. 4.5 or 4"30, off, or default.')
 
 
 def displayed_duration(seconds, zh):
@@ -275,7 +279,8 @@ def display_order(config):
 
 
 def polling_for(config, name):
-    return config.get("polling", {}).get(name, {"usageSeconds": 60, "quotaSeconds": 300})
+    return config.get("polling", {}).get(name, {"usageSeconds": DEFAULT_POLLING_SECONDS,
+                                                 "quotaSeconds": DEFAULT_POLLING_SECONDS})
 
 
 def toggle(value):
@@ -438,13 +443,27 @@ def fetch_remote(host, providers):
         return received, safe(error)
 
 
+@contextlib.contextmanager
+def skip_standalone_profile_discovery():
+    key = "TOKEN_USAGE_SKIP_MANAGED"
+    previous = os.environ.get(key)
+    os.environ[key] = "1"
+    try:
+        yield
+    finally:
+        if previous is None:
+            os.environ.pop(key, None)
+        else:
+            os.environ[key] = previous
+
+
 class Collector:
     def __init__(self, store):
         self.store = store
-        self.due_at = {}
+        self.last_checked = {}
         self.last_prices = None
 
-    def tick(self, selector=None, mode="usage", force=False):
+    def tick(self, selector=None, mode="usage", force=False, refresh_pricing=True):
         config = self.store.settings()
         now = time.monotonic()
         sources, results, remote, observed_accounts = {}, [], {}, {}
@@ -454,34 +473,38 @@ class Collector:
             field = kind + "Seconds"
             interval = polling_for(config, name).get(field)
             key = name, kind
-            if force or interval is not None and self.due_at.get(key, 0) <= now:
-                self.due_at[key] = now + (interval or 0)
+            last = self.last_checked.get(key)
+            if force or interval is not None and (last is None or now - last >= interval):
+                self.last_checked[key] = now
                 return True
             return False
 
         candidates = [selector] if selector else display_order(config)
-        usage = [name for name in candidates if mode != "quota" and due(name, "usage")]
+        usage = [name for name in candidates if mode != "quota" and name in USAGE_PROVIDERS and due(name, "usage")]
         quota = [name for name in candidates if mode != "usage" and due(name, "quota")]
         secrets = Store(self.store.root / "Credentials")
-        profiles = portable_profiles.registry(self.store)["profiles"]
-        for name in usage:
-            local = agent.scan(name, status=sources)
-            if name == "cursor":
-                cursor_inventory, ide_status = agent.scan_cursor_ide()
-                for key in ("files", "failures"):
-                    sources[name][key] += ide_status[key]
-                if ide_status.get("note"):
-                    sources[name]["note"] = ide_status["note"]
-            for profile in profiles:
-                if profile["provider"] != name:
-                    continue
-                reading = {}
-                environment = portable_profiles.profile_environment(self.store, secrets, profile, os.environ)
-                local.extend(agent.scan(name, status=reading, environment=environment))
-                for key in ("files", "failures"):
-                    sources[name][key] += reading[name][key]
-            sources[name]["events"] = len({record_id(row) for row in local})
-            results.extend(local)
+        if usage:
+            profiles = [] if os.environ.get("TOKEN_USAGE_SKIP_MANAGED") else portable_profiles.registry(self.store)["profiles"]
+            # This collector scans each managed profile itself to retain per-profile source diagnostics.
+            with skip_standalone_profile_discovery():
+                for name in usage:
+                    local = agent.scan(name, status=sources)
+                    if name == "cursor":
+                        cursor_inventory, ide_status = agent.scan_cursor_ide()
+                        for key in ("files", "failures"):
+                            sources[name][key] += ide_status[key]
+                        if ide_status.get("note"):
+                            sources[name]["note"] = ide_status["note"]
+                    for profile in profiles:
+                        if profile["provider"] != name:
+                            continue
+                        reading = {}
+                        environment = portable_profiles.profile_environment(self.store, secrets, profile, os.environ)
+                        local.extend(agent.scan(name, status=reading, environment=environment))
+                        for key in ("files", "failures"):
+                            sources[name][key] += reading[name][key]
+                    sources[name]["events"] = len({record_id(row) for row in local})
+                    results.extend(local)
         for name in quota:
             environment = portable_profiles.environment(self.store, secrets, name, os.environ)
             observed_accounts[name] = accounts.probe(name, NAMES[name], self.store.root, environment)
@@ -508,7 +531,8 @@ class Collector:
                 if usage:
                     state["scannedAt"] = (dt.datetime.now(dt.timezone.utc) - REFERENCE).total_seconds()
             self.store.mutate("observations.json", {}, edit)
-        if mode == "all" and not selector and config.get("refreshPricesAutomatically") and (self.last_prices is None or now - self.last_prices > 86_400):
+        if (refresh_pricing and mode == "all" and not selector and config.get("refreshPricesAutomatically")
+                and (self.last_prices is None or now - self.last_prices > 86_400)):
             self.last_prices = now
             catalog = self.store.read("prices.json", {})
             previous = catalog.get("lastAttemptAt")
@@ -718,6 +742,10 @@ def argument_parser():
         query_options(node)
         if command == "watch":
             node.add_argument("--every", type=int, choices=range(1, 61), default=5, metavar="DISPLAY_SECONDS")
+    refresh = sub.add_parser("refresh", help="Refresh usage and account quotas immediately",
+                             description="Refresh usage and account quotas immediately.")
+    refresh.add_argument("--provider", type=provider, metavar="ID", help="Refresh only this CLI")
+    refresh.add_argument("--json", action="store_true", help="Print machine-readable output")
     cmd = sub.add_parser("settings", help="Show or change shared preferences")
     cmd.add_argument("--json", action="store_true")
     prefs = cmd.add_subparsers(dest="setting")
@@ -729,10 +757,12 @@ def argument_parser():
                         ("menu-order", ("configured", "mostUsed", "nearestReset", "name"))):
         option = prefs.add_parser(key, help=f"Set {key}")
         option.add_argument("value", choices=values)
-    option = prefs.add_parser("polling", help='Set usage or quota interval in minutes, e.g. 4.5 or 4"30')
-    option.add_argument("provider", type=provider)
-    option.add_argument("kind", choices=("usage", "quota"))
-    option.add_argument("minutes", type=duration)
+    option = prefs.add_parser("polling", help="Set usage and account polling intervals",
+                              description='Set polling intervals in minutes, e.g. 4.5 or 4"30. The default is 15 minutes.')
+    option.add_argument("provider", type=lambda value: "all" if value.lower() == "all" else provider(value),
+                        metavar="PROVIDER|all")
+    option.add_argument("kind", type=str.lower, choices=("usage", "quota", "both"), metavar="usage|quota|both")
+    option.add_argument("minutes", type=duration, metavar="MINUTES|off|default")
     option = prefs.add_parser("update-feed", help="Configure an HTTPS update feed")
     option.add_argument("value")
     for key, description in (("provider-order", "Set comma-separated display order, or use default"),
@@ -799,9 +829,16 @@ def set_preferences(store, args, zh):
 
     def edit(config):
         if args.setting == "polling":
-            current = polling_for(config, args.provider)
-            current[args.kind + "Seconds"] = args.minutes
-            config.setdefault("polling", {})[args.provider] = current
+            selected = PROVIDERS if args.provider == "all" else (args.provider,)
+            for name in selected:
+                current = {**polling_for(config, name)}
+                if args.kind in ("usage", "both") and (args.provider != "all" or name in USAGE_PROVIDERS):
+                    current["usageSeconds"] = args.minutes
+                elif args.kind == "usage":
+                    continue
+                if args.kind in ("quota", "both"):
+                    current["quotaSeconds"] = args.minutes
+                config.setdefault("polling", {})[name] = current
         elif args.setting in ("provider-order", "menu-providers"):
             if args.values == (["default"] if args.setting == "provider-order" else ["all"]):
                 identifiers = None
@@ -1092,6 +1129,19 @@ def run(root, store, args):
         set_preferences(store, args, zh)
     elif command == "cursor-usage":
         show_cursor_dashboard(store, args, zh)
+    elif command == "refresh":
+        state = collector.tick(selector=args.provider, mode="all", force=True, refresh_pricing=False)
+        entries = [row for row in records(store) if args.provider is None or row["provider"] == args.provider]
+        report = build_report("overview", entries, store.read("prices.json", {}), display_order(config))
+        quotas = account_rows(state, args.provider)
+        if args.json:
+            sources = [source for name, source in state["sources"].items() if args.provider is None or name == args.provider]
+            return show_json({**report, "sources": sources, "accounts": quotas, "remote": state["remoteStatus"]})
+        print_report("overview", report, zh)
+        print("数据源" if zh else "Usage sources")
+        print_sources(state, args.provider, False, zh)
+        print("账户配额" if zh else "Account quota")
+        print_accounts(quotas, False)
     elif command in ("overview", "sessions", "models", "scan", "watch", "sources", "accounts", "export"):
         mode = "quota" if command == "accounts" else "all" if command in ("scan", "watch") else "usage"
         while True:

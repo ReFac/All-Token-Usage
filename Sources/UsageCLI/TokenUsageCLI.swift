@@ -26,7 +26,7 @@ private struct Terminal {
 
     func run(_ arguments: [String]) async throws {
         let knownCommands = [
-            "overview", "sessions", "models", "sources", "accounts", "scan", "watch", "settings",
+            "overview", "sessions", "models", "sources", "accounts", "refresh", "scan", "watch", "settings",
             "pricing", "updates", "remote", "import", "export", "capture", "cursor-usage",
             "account", "plan", "help", "version",
         ]
@@ -42,11 +42,19 @@ private struct Terminal {
             throw failure("Unknown command. Run token-usage help.", "未知命令，请运行 token-usage help。")
         }
         if command == "help" {
-            if let topic = rest.first { commandHelp(topic) } else { help() }
+            if let topic = rest.first {
+                commandHelp(helpTopic(topic, subcommand: rest.dropFirst().first))
+            } else {
+                help()
+            }
             return
         }
         if rest.prefix(while: { $0 != "--" }).contains(where: { $0 == "--help" || $0 == "-h" }) {
-            if arguments.first?.hasPrefix("-") == true { help() } else { commandHelp(command) }
+            if arguments.first?.hasPrefix("-") == true {
+                help()
+            } else {
+                commandHelp(helpTopic(command, subcommand: rest.first))
+            }
             return
         }
 
@@ -74,6 +82,10 @@ private struct Terminal {
             let query = try Query(rest, language: language)
             let snapshot = try await engine.tick(force: true, provider: query.provider, fetch: .all)
             try report("overview", snapshot: snapshot, query: query)
+        case "refresh":
+            let query = try Query(rest, language: language, allowedOptions: ["--provider", "--json"])
+            let snapshot = try await engine.tick(force: true, provider: query.provider, fetch: .all, checkPricing: false)
+            try report("overview", snapshot: snapshot, query: query, includeReadings: true)
         case "watch":
             try await watch(Query(rest, language: language))
         case "account":
@@ -113,7 +125,7 @@ private struct Terminal {
         var cached = false
         var watchEvery = 5
 
-        init(_ arguments: [String], language: AppLanguage) throws {
+        init(_ arguments: [String], language: AppLanguage, allowedOptions: Set<String>? = nil) throws {
             var args = arguments.makeIterator()
             func value(_ option: String) throws -> String {
                 guard let value = args.next() else {
@@ -122,6 +134,9 @@ private struct Terminal {
                 return value
             }
             while let argument = args.next() {
+                if let allowedOptions, !allowedOptions.contains(argument) {
+                    throw UsageError.invalidData(language.text("Unknown option \(argument).", "未知选项 \(argument)。"))
+                }
                 switch argument {
                 case "--provider":
                     provider = try Terminal.provider(value(argument), language: language)
@@ -200,7 +215,9 @@ private struct Terminal {
         return try await engine.tick(provider: query.provider, fetch: .usage)
     }
 
-    private func report(_ command: String, snapshot: UsageSnapshot, query: Query) throws {
+    private func report(
+        _ command: String, snapshot: UsageSnapshot, query: Query, includeReadings: Bool = false
+    ) throws {
         let records = query.records(in: snapshot)
         let pricing = snapshot.pricing
         let rows: [Rollup]
@@ -236,8 +253,16 @@ private struct Terminal {
             struct Report: Encodable {
                 let summary: UsageSummary
                 let rows: [Rollup]
+                let sources: [SourceStatus]?
+                let accounts: [AccountStatus]?
+                let remote: [String: String]?
             }
-            try writeJSON(Report(summary: totals, rows: rows))
+            try writeJSON(Report(
+                summary: totals, rows: rows,
+                sources: includeReadings ? snapshot.sources.filter { query.provider == nil || $0.provider == query.provider } : nil,
+                accounts: includeReadings ? snapshot.accounts.filter { query.provider == nil || $0.provider == query.provider } : nil,
+                remote: includeReadings ? snapshot.remoteStatus : nil
+            ))
             return
         }
 
@@ -245,13 +270,18 @@ private struct Terminal {
         print(metricLine(totals))
         if rows.isEmpty {
             print(language.text("No usage records match this view.", "暂无符合筛选条件的用量记录。"))
-            return
         }
         for row in rows {
             printRollup(row, indent: "  ", includeProvider: command != "overview")
             for model in row.models ?? [] {
                 printRollup(model, indent: "    ", includeProvider: false)
             }
+        }
+        if includeReadings {
+            print("\n" + language.text("Usage sources", "用量来源"))
+            try sources(snapshot, provider: query.provider, json: false)
+            print("\n" + language.text("Account quota", "账户配额"))
+            try accounts(snapshot, provider: query.provider, json: false)
         }
     }
 
@@ -501,26 +531,45 @@ private struct Terminal {
             }
             update = { $0.updateManifestURL = url }
         case "polling":
-            guard arguments.count == 4 else { throw settingsUsage() }
-            let provider = try Self.provider(arguments[1], language: language)
-            let kind = arguments[2]
-            guard kind == "usage" || kind == "quota" else { throw settingsUsage() }
-            let value = arguments[3].lowercased()
-            let seconds = value == "off" ? nil : PollingInterval.parse(minutes: value)
-            guard value == "off" || seconds != nil else {
-                throw UsageError.invalidData(PollingInterval.inputHint(language))
-            }
-            update = {
-                var polling = $0.polling(for: provider)
-                if kind == "usage" { polling.usageSeconds = seconds }
-                else { polling.quotaSeconds = seconds }
-                $0.setPolling(polling, for: provider)
-            }
+            update = try pollingUpdate(arguments)
         default:
             throw settingsUsage()
         }
         let saved = try await engine.updateSettings(update)
         print(saved.language.text("Settings saved.", "设置已保存。"))
+    }
+
+    private func pollingUpdate(_ arguments: [String]) throws -> @Sendable (inout AppSettings) -> Void {
+        guard arguments.count == 4 else {
+            throw failure("Run token-usage help settings polling.", "请运行 token-usage help settings polling。")
+        }
+        let provider: Provider? = if arguments[1].lowercased() == "all" {
+            nil
+        } else {
+            try Self.provider(arguments[1], language: language)
+        }
+        let kinds: [PollingKind] = switch arguments[2].lowercased() {
+        case "usage": [.usage]
+        case "quota": [.quota]
+        case "both": [.usage, .quota]
+        default:
+            throw failure("Choose usage, quota, or both.", "请选择 usage、quota 或 both。")
+        }
+        let seconds: Int?
+        switch arguments[3].lowercased() {
+        case "off":
+            seconds = nil
+        case "default":
+            seconds = PollingSettings.defaultIntervalSeconds
+        default:
+            guard let parsed = PollingInterval.parse(minutes: arguments[3]) else {
+                throw UsageError.invalidData(PollingInterval.inputHint(language))
+            }
+            seconds = parsed
+        }
+        return { settings in
+            for kind in kinds { settings.setPollingInterval(seconds, kind: kind, for: provider) }
+        }
     }
 
     private func toggle(_ value: String) throws -> Bool {
@@ -768,6 +817,7 @@ private struct Terminal {
         \(language.text("Usage and conversations", "用量与对话"))
           token-usage [overview|sessions|models] [--provider ID] [--days N] [--model NAME]
                 [--session ID] [--search TEXT] [--json] [--cached]
+          token-usage refresh [--provider ID] [--json]
           token-usage scan [--provider ID] [--json]
           token-usage watch [--provider ID] [--every DISPLAY_SECONDS] [--json]
           token-usage sources [--provider ID] [--json]
@@ -785,8 +835,9 @@ private struct Terminal {
           token-usage settings language system|en|zh-CN
           token-usage settings theme system|light|dark
           token-usage settings claude-switch ask|nextLaunch
-          token-usage settings polling PROVIDER usage|quota MINUTES|off
+          token-usage settings polling PROVIDER|all usage|quota|both MINUTES|off|default
             \(PollingInterval.inputHint(language))
+            \(language.text("Run token-usage help settings polling for bulk settings and reset examples.", "运行 token-usage help settings polling 查看批量设置及恢复默认值的示例。"))
           token-usage settings menu-bar|dock|price-auto on|off
           token-usage settings provider-order ID,ID,…|default
           token-usage settings menu-providers ID,ID,…|all|none
@@ -812,6 +863,10 @@ private struct Terminal {
         \(language.text("Provider IDs", "CLI 标识")) · \(Provider.allCases.map(\.rawValue).joined(separator: ", "))
         \(language.text("Examples and options", "示例与选项")) · token-usage help COMMAND
         """)
+    }
+
+    private func helpTopic(_ command: String, subcommand: String?) -> String {
+        command == "settings" && subcommand == "polling" ? "polling" : command
     }
 
     private func commandHelp(_ command: String) {
@@ -840,6 +895,13 @@ private struct Terminal {
             \(language.text("Secrets are entered at a hidden terminal prompt. Use - to reset an option.", "凭据在终端的隐藏输入框中填写。用 - 清除选项。"))
             \(language.text("Workspace applies to OpenCode. Group and model apply to MiniMax.", "工作区适用于 OpenCode。组和模型适用于 MiniMax。"))
             """)
+        case "refresh":
+            print("""
+            token-usage refresh [--provider ID] [--json]
+
+            \(language.text("Refresh token usage and account quota once. Omit --provider to check all supported CLIs.", "立即检查一次 Token 用量和账户配额。省略 --provider 即可检查所有受支持的 CLI。"))
+            \(language.text("JSON output includes the usage overview, source status, account quota, and SSH status.", "JSON 输出包含用量概览、数据源状态、账户配额和 SSH 状态。"))
+            """)
         case "overview", "sessions", "models", "scan", "watch", "sources", "accounts":
             print("""
             token-usage \(command) [--provider ID] [--model NAME] [--session ID] [--days N]
@@ -851,6 +913,19 @@ private struct Terminal {
             """)
         case "settings":
             help()
+        case "polling":
+            let defaults = PollingInterval.format(minutesFrom: PollingSettings.defaultIntervalSeconds)
+            print("""
+            token-usage settings polling PROVIDER|all usage|quota|both MINUTES|off|default
+
+            \(PollingInterval.inputHint(language))
+            \(language.text("Choose all to apply the interval to every supported provider. Both updates usage and quota together.", "选择 all 可为所有受支持的提供商设置间隔。both 同时设置用量和配额。"))
+            \(language.text("Use off to disable automatic polling or default to restore \(defaults) minutes.", "用 off 关闭自动轮询，或用 default 恢复为 \(defaults) 分钟。"))
+
+            token-usage settings polling codex quota 4.5
+            token-usage settings polling all usage off
+            token-usage settings polling all both default
+            """)
         case "remote":
             print("""
             token-usage remote list

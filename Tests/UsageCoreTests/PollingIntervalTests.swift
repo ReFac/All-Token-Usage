@@ -22,3 +22,21 @@ import UsageCore
         #expect(PollingInterval.parse(minutes: formatted) == seconds)
     }
 }
+
+@Test func bulkPollingIntervalsRespectProviderCapabilityAndResetIndependently() {
+    var settings = AppSettings()
+    let defaultInterval = PollingSettings.defaultIntervalSeconds
+    #expect(defaultInterval == 900)
+    settings.setPollingInterval(270, kind: .usage, for: .devin)
+    settings.setPollingInterval(330, kind: .usage)
+    settings.setPollingInterval(nil, kind: .quota)
+
+    #expect(settings.polling(for: .codex).usageSeconds == 330)
+    #expect(settings.polling(for: .cursor).usageSeconds == 330)
+    #expect(settings.polling(for: .devin).usageSeconds == 270)
+    #expect(Provider.allCases.allSatisfy { settings.polling(for: $0).quotaSeconds == nil })
+
+    settings.setPollingInterval(defaultInterval, kind: .quota)
+    #expect(Provider.allCases.allSatisfy { settings.polling(for: $0).quotaSeconds == defaultInterval })
+    #expect(settings.polling(for: .codex).usageSeconds == 330)
+}

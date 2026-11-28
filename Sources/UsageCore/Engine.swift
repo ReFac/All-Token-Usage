@@ -83,7 +83,7 @@ public actor UsageEngine {
 
     public func tick(
         force: Bool = false, provider: Provider? = nil, fetch: CheckKind = .all,
-        allowCursorKeychainPrompt: Bool = false
+        allowCursorKeychainPrompt: Bool = false, checkPricing: Bool = true
     ) async throws -> UsageSnapshot {
         let settings = try store.read("settings.json", default: AppSettings())
         let now = Date()
@@ -211,7 +211,7 @@ public actor UsageEngine {
 
         let existing = try store.read("prices.json", default: PricingCatalog())
         let refreshAfter = max(priceAttemptAt ?? .distantPast, existing.lastAttemptAt ?? .distantPast)
-        if settings.refreshPricesAutomatically && provider == nil && fetch == .all
+        if checkPricing && settings.refreshPricesAutomatically && provider == nil && fetch == .all
             && now.timeIntervalSince(refreshAfter) >= 86_400 {
             return try await refreshPricing()
         }

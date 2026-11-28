@@ -95,6 +95,7 @@ final class UsageAppModel {
     var snapshot = UsageSnapshot()
     var settings = AppSettings()
     var isRefreshing = false
+    var checkRefreshMessage: String?
     var isRefreshingPrices = false
     var isCheckingUpdate = false
     var isInstallingUpdate = false
@@ -149,27 +150,50 @@ final class UsageAppModel {
     }
 
     func refresh(_ provider: Provider? = nil) {
-        guard !isRefreshing else { return }
-        isRefreshing = true
-        Task {
-            defer { isRefreshing = false }
-            await automaticScan?.value
-            await settingsWrite?.value
-            await performRefresh(force: true, provider: provider)
-        }
+        runManualCheck(provider: provider, fetch: .all)
     }
 
     func refreshQuota(_ provider: Provider) {
+        runManualCheck(provider: provider, fetch: .quota)
+    }
+
+    func refreshChecks(for provider: Provider? = nil, usage: Bool = true, quota: Bool = true) {
+        guard usage || quota else { return }
+        let fetch: UsageEngine.CheckKind = usage && quota ? .all : usage ? .usage : .quota
+        runManualCheck(provider: provider, fetch: fetch, reportInSettings: true)
+    }
+
+    private func runManualCheck(
+        provider: Provider?, fetch: UsageEngine.CheckKind, reportInSettings: Bool = false
+    ) {
         guard !isRefreshing else { return }
         isRefreshing = true
+        if reportInSettings { checkRefreshMessage = nil }
         Task {
             defer { isRefreshing = false }
             await automaticScan?.value
             await settingsWrite?.value
             do {
-                accept(try await engine.tick(force: true, provider: provider, fetch: .quota))
+                accept(try await engine.tick(
+                    force: true, provider: provider, fetch: fetch, checkPricing: !reportInSettings
+                ))
+                if reportInSettings {
+                    let title = provider.map { "\($0.name) · " } ?? ""
+                    let result = switch fetch {
+                    case .all: language.text("Usage and quota checks completed.", "已完成用量和配额检测。")
+                    case .usage: language.text("Token usage check completed.", "已完成 Token 用量检测。")
+                    case .quota: language.text("Account quota check completed.", "已完成账户配额检测。")
+                    }
+                    checkRefreshMessage = title + result
+                }
             } catch {
-                actionMessage = language.text("Could not refresh account quota.", "无法刷新账户配额。")
+                let message = switch fetch {
+                case .all: language.text("Could not refresh usage and quota.", "无法刷新用量和配额。")
+                case .usage: language.text("Could not refresh token usage.", "无法刷新 Token 用量。")
+                case .quota: language.text("Could not refresh account quota.", "无法刷新账户配额。")
+                }
+                if reportInSettings { checkRefreshMessage = message }
+                else { actionMessage = message }
             }
         }
     }
@@ -239,12 +263,8 @@ final class UsageAppModel {
         }
     }
 
-    private func performRefresh(force: Bool = false, provider: Provider? = nil) async {
-        do {
-            accept(try await engine.tick(force: force, provider: provider))
-        } catch {
-            if force { actionMessage = language.text("Could not refresh usage.", "无法刷新用量。") }
-        }
+    private func performRefresh() async {
+        if let latest = try? await engine.tick() { accept(latest) }
     }
 
     func modifySettings(_ change: (inout AppSettings) -> Void) {
@@ -475,7 +495,12 @@ private struct SettingsDelta: Sendable {
         }
 
         for key in Set(previous.polling.keys).union(next.polling.keys) where previous.polling[key] != next.polling[key] {
-            current.polling[key] = next.polling[key]
+            let before = previous.polling[key] ?? PollingSettings()
+            let after = next.polling[key] ?? PollingSettings()
+            var latest = current.polling[key] ?? PollingSettings()
+            if before.usageSeconds != after.usageSeconds { latest.usageSeconds = after.usageSeconds }
+            if before.quotaSeconds != after.quotaSeconds { latest.quotaSeconds = after.quotaSeconds }
+            current.polling[key] = latest
         }
 
         if previous.remoteHosts != next.remoteHosts {

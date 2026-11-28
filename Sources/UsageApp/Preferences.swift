@@ -55,17 +55,17 @@ struct PreferencesView: View {
     }
 
     private var polling: some View {
-        VStack(alignment: .leading, spacing: 13) {
-            Text(l.text("Per-CLI checks", "按 CLI 设置检测")).font(.headline)
-            Text(l.text("Set separate intervals for local and remote token usage, and for local account quota.",
-                        "分别设置本机与远程 Token 用量以及本机账户配额的检测间隔。"))
-                .foregroundStyle(.secondary)
-            ForEach(model.settings.orderedProviders) { provider in
-                Divider()
-                PollingRow(model: model, provider: provider)
+        VStack(alignment: .leading, spacing: 14) {
+            BatchPollingControls(model: model)
+            VStack(alignment: .leading, spacing: 12) {
+                Text(l.text("Per-CLI checks", "按 CLI 设置检测")).font(.headline)
+                ForEach(model.settings.orderedProviders) { provider in
+                    Divider()
+                    PollingRow(model: model, provider: provider)
+                }
             }
+            .dashboardPanel()
         }
-        .dashboardPanel()
     }
 }
 
@@ -170,74 +170,169 @@ private struct GeneralSettings: View {
     }
 }
 
-struct PollingRow: View {
+private struct BatchPollingControls: View {
+    let model: UsageAppModel
+    @State private var usage = PollingDraft()
+    @State private var quota = PollingDraft()
+
+    private var l: AppLanguage { model.language }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 8) {
+                Text(l.text("All CLIs", "所有 CLI")).font(.headline)
+                Spacer()
+                if model.isRefreshing { ProgressView().controlSize(.small) }
+                Button(l.text("Refresh all now", "立即全部刷新"), systemImage: "arrow.clockwise") {
+                    model.refreshChecks()
+                }
+                .disabled(model.isRefreshing)
+                .help(l.text("Refresh token usage and account quota for all supported CLIs.",
+                             "刷新所有受支持 CLI 的 Token 用量和账户配额。"))
+            }
+            Text(l.text("Apply both automatic check intervals to all supported CLIs.",
+                        "将两种自动检测频率应用到所有受支持的 CLI。"))
+                .font(.callout).foregroundStyle(.secondary)
+
+            PollingControl(model: model, provider: nil, kind: .usage, draft: $usage)
+            PollingControl(model: model, provider: nil, kind: .quota, draft: $quota)
+
+            HStack(spacing: 9) {
+                Button(l.text("Apply to all CLIs", "应用到所有 CLI"), action: apply)
+                    .buttonStyle(.borderedProminent)
+                    .disabled(!usage.isValid || !quota.isValid || matchesSaved(usage: usage.seconds, quota: quota.seconds))
+                Button(l.text("Reset both to defaults", "恢复两种默认频率"), action: reset)
+                    .disabled(usage == PollingDraft() && quota == PollingDraft()
+                              && matchesSaved(usage: PollingSettings.defaultIntervalSeconds, quota: PollingSettings.defaultIntervalSeconds))
+            }
+
+            Text(PollingInterval.inputHint(l)).font(.caption).foregroundStyle(.secondary)
+            if let message = model.checkRefreshMessage {
+                Text(message).font(.caption).foregroundStyle(.secondary)
+                    .accessibilityAddTraits(.updatesFrequently)
+            }
+        }
+        .dashboardPanel()
+    }
+
+    private func apply() {
+        guard usage.isValid, quota.isValid else { return }
+        model.modifySettings { settings in
+            settings.setPollingInterval(usage.seconds, kind: .usage)
+            settings.setPollingInterval(quota.seconds, kind: .quota)
+        }
+    }
+
+    private func reset() {
+        usage = PollingDraft()
+        quota = PollingDraft()
+        apply()
+    }
+
+    private func matchesSaved(usage: Int?, quota: Int?) -> Bool {
+        model.settings.orderedProviders.allSatisfy { provider in
+            let saved = model.settings.polling(for: provider)
+            return saved.quotaSeconds == quota && (!Provider.usageProviders.contains(provider) || saved.usageSeconds == usage)
+        }
+    }
+}
+
+private struct PollingRow: View {
     let model: UsageAppModel
     let provider: Provider
-    @State private var usage = ""
-    @State private var quota = ""
-    @State private var useUsage = false
-    @State private var useQuota = false
+    @State private var usage = PollingDraft()
+    @State private var quota = PollingDraft()
 
     private var l: AppLanguage { model.language }
     private var original: PollingSettings { model.settings.polling(for: provider) }
     private var supportsUsage: Bool { Provider.usageProviders.contains(provider) }
 
-    private var candidate: PollingSettings? {
-        let parsedUsage = PollingInterval.parse(minutes: usage)
-        let parsedQuota = PollingInterval.parse(minutes: quota)
-        guard !supportsUsage || !useUsage || parsedUsage != nil, !useQuota || parsedQuota != nil else { return nil }
-        let usageSeconds = supportsUsage ? (useUsage ? parsedUsage : nil) : original.usageSeconds
-        return PollingSettings(usageSeconds: usageSeconds, quotaSeconds: useQuota ? parsedQuota : nil)
+    private var canSave: Bool {
+        guard quota.isValid, !supportsUsage || usage.isValid else { return false }
+        return quota.seconds != original.quotaSeconds || (supportsUsage && usage.seconds != original.usageSeconds)
     }
 
     var body: some View {
-        HStack(spacing: 13) {
-            HStack(spacing: 7) {
+        VStack(alignment: .leading, spacing: 7) {
+            HStack(spacing: 8) {
                 ProviderMark(provider: provider)
-                Text(provider.name).fontWeight(.medium).lineLimit(1)
+                Text(provider.name).fontWeight(.semibold)
+                Spacer()
+                Button(l.text("Save intervals", "保存频率"), action: save)
+                    .accessibilityLabel(l.text("Save \(provider.name) intervals", "保存 \(provider.name) 的检测频率"))
+                    .disabled(!canSave)
             }
-            .frame(minWidth: 113, alignment: .leading)
             if supportsUsage {
-                SpanField(title: l.text("Token usage", "Token 用量"), language: l, enabled: $useUsage, value: $usage)
+                PollingControl(model: model, provider: provider, kind: .usage, draft: $usage)
             }
-            SpanField(title: l.text("Account quota", "账户配额"), language: l, enabled: $useQuota, value: $quota)
-            Spacer(minLength: 0)
-            Button(l.text("Save", "保存")) {
-                if let candidate { model.modifySettings { $0.setPolling(candidate, for: provider) } }
-            }
-            .disabled(candidate == nil || candidate == original)
+            PollingControl(model: model, provider: provider, kind: .quota, draft: $quota)
         }
         .onAppear(perform: reset)
         .onChange(of: original) { reset() }
-        .help(PollingInterval.inputHint(l))
+    }
+
+    private func save() {
+        guard canSave else { return }
+        model.modifySettings { settings in
+            if supportsUsage { settings.setPollingInterval(usage.seconds, kind: .usage, for: provider) }
+            settings.setPollingInterval(quota.seconds, kind: .quota, for: provider)
+        }
     }
 
     private func reset() {
-        useUsage = original.usageSeconds != nil
-        useQuota = original.quotaSeconds != nil
-        usage = PollingInterval.format(minutesFrom: original.usageSeconds ?? 60)
-        quota = PollingInterval.format(minutesFrom: original.quotaSeconds ?? 300)
+        usage = PollingDraft(original.usageSeconds)
+        quota = PollingDraft(original.quotaSeconds)
     }
 }
 
-private struct SpanField: View {
-    let title: String
-    let language: AppLanguage
-    @Binding var enabled: Bool
-    @Binding var value: String
+private struct PollingDraft: Equatable {
+    var enabled: Bool
+    var minutes: String
+
+    init(_ seconds: Int? = PollingSettings.defaultIntervalSeconds) {
+        enabled = seconds != nil
+        minutes = PollingInterval.format(minutesFrom: seconds ?? PollingSettings.defaultIntervalSeconds)
+    }
+
+    var seconds: Int? { enabled ? PollingInterval.parse(minutes: minutes) : nil }
+    var isValid: Bool { !enabled || seconds != nil }
+}
+
+private struct PollingControl: View {
+    let model: UsageAppModel
+    let provider: Provider?
+    let kind: PollingKind
+    @Binding var draft: PollingDraft
+
+    private var l: AppLanguage { model.language }
+    private var isUsage: Bool { kind == .usage }
+    private var title: String { isUsage ? l.text("Token usage", "Token 用量") : l.text("Account quota", "账户配额") }
+    private var scope: String { provider?.name ?? l.text("all CLIs", "所有 CLI") }
+    private var refreshTitle: String {
+        if isUsage { return provider == nil ? l.text("Refresh all usage", "刷新所有用量") : l.text("Refresh usage", "刷新用量") }
+        return provider == nil ? l.text("Refresh all quotas", "刷新所有配额") : l.text("Refresh quota", "刷新配额")
+    }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Text(title).font(.caption).foregroundStyle(.secondary)
-            HStack(spacing: 5) {
-                Toggle(title, isOn: $enabled).labelsHidden().toggleStyle(.switch).controlSize(.mini)
-                TextField(title, text: $value)
-                    .multilineTextAlignment(.trailing).monospacedDigit().frame(width: 62)
-                    .disabled(!enabled)
-                    .accessibilityLabel(title + " " + language.text("in minutes", "（分钟）"))
-                Text(language.text("min", "分钟")).font(.caption).foregroundStyle(.secondary)
+        HStack(spacing: 9) {
+            Text(title).frame(minWidth: 104, alignment: .leading)
+            Toggle(l.text("Automatic \(title) checks for \(scope)", "自动检测 \(scope) 的\(title)"), isOn: $draft.enabled)
+                .labelsHidden().toggleStyle(.switch).controlSize(.small)
+                .help(l.text("Enable automatic checks", "启用自动检测"))
+            TextField(title, text: $draft.minutes)
+                .multilineTextAlignment(.trailing).monospacedDigit().frame(width: 62)
+                .disabled(!draft.enabled)
+                .accessibilityLabel(l.text("\(title) interval in minutes for \(scope)", "\(scope) 的\(title)检测间隔（分钟）"))
+                .help(PollingInterval.inputHint(l))
+            Text(l.text("min", "分钟")).font(.caption).foregroundStyle(.secondary)
+            Spacer(minLength: 4)
+            Button(refreshTitle, systemImage: "arrow.clockwise") {
+                model.refreshChecks(for: provider, usage: isUsage, quota: !isUsage)
             }
+            .accessibilityLabel(l.text("\(refreshTitle) now for \(scope)", "立即为\(scope)\(refreshTitle)"))
+            .disabled(model.isRefreshing)
         }
+        .controlSize(.small)
     }
 }
 

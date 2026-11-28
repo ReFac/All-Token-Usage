@@ -60,7 +60,7 @@ private struct NativeAccountCard: View {
                 ProviderMark(provider: provider)
                 Text(provider.name).font(.headline)
                 Spacer()
-                Button(l.text("Refresh", "刷新"), systemImage: "arrow.clockwise", action: refresh)
+                Button(l.text("Refresh quota", "刷新配额"), systemImage: "arrow.clockwise", action: refresh)
                     .disabled(model.isRefreshing)
                 Button(l.text("Add account", "添加账户"), systemImage: "plus") { adding = true }
             }
@@ -522,7 +522,9 @@ private struct QuotaPollingControl: View {
     var body: some View {
         HStack(spacing: 8) {
             Toggle(l.text("Quota polling", "配额检测"), isOn: Binding(
-                get: { stored != nil }, set: { enabled in update(enabled ? parsed ?? 300 : nil) }
+                get: { stored != nil }, set: { enabled in
+                    update(enabled ? parsed ?? PollingSettings.defaultIntervalSeconds : nil)
+                }
             ))
             Spacer()
             TextField(l.text("Minutes", "分钟"), text: $interval).frame(width: 58)
@@ -538,7 +540,7 @@ private struct QuotaPollingControl: View {
         .onChange(of: stored) { load() }
     }
 
-    private func load() { interval = PollingInterval.format(minutesFrom: stored ?? 300) }
+    private func load() { interval = PollingInterval.format(minutesFrom: stored ?? PollingSettings.defaultIntervalSeconds) }
 
     private func saveInterval() {
         if let parsed, stored != nil { update(parsed) }
@@ -546,9 +548,7 @@ private struct QuotaPollingControl: View {
 
     private func update(_ seconds: Int?) {
         model.modifySettings { settings in
-            var polling = settings.polling(for: provider)
-            polling.quotaSeconds = seconds
-            settings.setPolling(polling, for: provider)
+            settings.setPollingInterval(seconds, kind: .quota, for: provider)
         }
     }
 }

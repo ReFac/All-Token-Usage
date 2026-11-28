@@ -60,12 +60,20 @@ public struct MenuBarPreferences: Codable, Equatable, Sendable {
     public init() {}
 }
 
+public enum PollingKind: String, Sendable {
+    case usage, quota
+}
+
 public struct PollingSettings: Codable, Equatable, Sendable {
     public static let allowedSeconds = 15...86_400
+    public static let defaultIntervalSeconds = 15 * 60
     public var usageSeconds: Int?
     public var quotaSeconds: Int?
 
-    public init(usageSeconds: Int? = 60, quotaSeconds: Int? = 300) {
+    public init(
+        usageSeconds: Int? = PollingSettings.defaultIntervalSeconds,
+        quotaSeconds: Int? = PollingSettings.defaultIntervalSeconds
+    ) {
         self.usageSeconds = usageSeconds
         self.quotaSeconds = quotaSeconds
     }
@@ -121,6 +129,19 @@ public struct AppSettings: Codable, Equatable, Sendable {
 
     public mutating func setPolling(_ settings: PollingSettings, for provider: Provider) {
         polling[provider.rawValue] = settings
+    }
+
+    public mutating func setPollingInterval(_ seconds: Int?, kind: PollingKind, for provider: Provider? = nil) {
+        let providers = provider.map { [$0] } ?? (kind == .usage ? Provider.usageProviders : Provider.allCases)
+        for provider in providers {
+            let previous = polling(for: provider)
+            var updated = previous
+            switch kind {
+            case .usage: updated.usageSeconds = seconds
+            case .quota: updated.quotaSeconds = seconds
+            }
+            if updated != previous { setPolling(updated, for: provider) }
+        }
     }
 
     func validate() throws {

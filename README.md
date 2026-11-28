@@ -36,12 +36,14 @@ token-usage models --provider claude
 token-usage accounts
 token-usage settings polling codex usage 0.5
 token-usage settings polling codex quota '4"30'
+token-usage settings polling all both default
+token-usage refresh
 token-usage settings language zh-CN
 token-usage pricing refresh
 token-usage watch
 ```
 
-In **Settings → Polling** or with the `settings polling` command, set independent token and account-quota intervals for each CLI. The defaults are 1 minute for tokens and 5 minutes for quotas. Enter 0.25–1,440 minutes or disable either interval with `off`. Both `4.5` and `4"30` mean 4 minutes and 30 seconds. Use the desktop refresh button or `token-usage scan` for an immediate check. Use `token-usage watch` for continuous checks in the Terminal edition.
+In **Settings → Polling**, both token usage and account quota default to 15 minutes. Set intervals per CLI or apply both intervals to all CLIs at once. Enter 0.25–1,440 minutes. Both `4.5` and `4"30` mean 4 minutes and 30 seconds. Use the refresh buttons for an immediate check, even when automatic polling is off. In Terminal, use `settings polling` with `all` and `usage`, `quota`, or `both` to change intervals in bulk, `refresh` to run both checks immediately, and `watch` to run continuous checks.
 
 ### Portable Terminal and SSH
 

@@ -8,6 +8,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -17,6 +18,51 @@ def invoke(command, env=None):
     if result.returncode:
         raise RuntimeError(f"{command!r} exited {result.returncode}\n{result.stdout}\n{result.stderr}")
     return result.stdout
+
+
+def check_live_polling(root, target):
+    runtime = target if os.name == "nt" else target / ".token-usage-runtime"
+    sys.path.insert(0, str(runtime))
+    try:
+        import token_usage as cli
+    finally:
+        sys.path.pop(0)
+
+    store = cli.Store(root / "watch-state")
+    collector = cli.Collector(store)
+    observed = []
+
+    def scan(name, status, environment=None):
+        observed.append("usage")
+        status[name] = {"provider": name, "files": 0, "failures": 0, "events": 0}
+        return []
+
+    def quota(name, title, store_root, environment):
+        observed.append("quota")
+        return {"provider": name, "windows": []}
+
+    def intervals(usage, quota):
+        store.mutate("settings.json", {}, lambda config: config.update(polling={
+            "codex": {"usageSeconds": usage, "quotaSeconds": quota},
+        }))
+
+    with mock.patch.object(cli.agent, "scan", side_effect=scan), \
+            mock.patch.object(cli.accounts, "probe", side_effect=quota), \
+            mock.patch.object(cli.time, "monotonic", return_value=1_000) as clock:
+        collector.tick("codex", mode="all")
+        assert observed == ["usage", "quota"]
+        clock.return_value = 1_050
+        collector.tick("codex", mode="all")
+        assert observed == ["usage", "quota"]
+        intervals(30, None)
+        collector.tick("codex", mode="all")
+        assert observed == ["usage", "quota", "usage"]
+        intervals(180, 45)
+        collector.tick("codex", mode="all")
+        assert observed == ["usage", "quota", "usage", "quota"]
+        clock.return_value = 1_090
+        collector.tick("codex", mode="all")
+        assert observed == ["usage", "quota", "usage", "quota"]
 
 
 def run():
@@ -30,20 +76,46 @@ def run():
         root = Path(directory)
         target = root / "CLI Test Bin"
         env = dict(os.environ, TOKEN_USAGE_DATA_DIR=str(root / "state"), PYTHONUTF8="1")
+        env["USERPROFILE" if os.name == "nt" else "HOME"] = str(root)
+        env.pop("CURSOR_USAGE_COOKIE", None)
         if os.name == "nt":
             invoke(["pwsh", "-NoProfile", "-File", str(ROOT / "remote" / "install.ps1"), str(target)], env)
             launcher = [str(target / "token-usage.cmd")]
         else:
             invoke(["sh", str(ROOT / "remote" / "install.sh"), str(target)], env)
             launcher = [str(target / "token-usage")]
+        check_live_polling(root, target)
 
         def terminal(*arguments):
             return invoke(launcher + list(arguments), env)
 
         assert terminal("--version").startswith("token-usage ")
         assert "--provider" in terminal("help", "sessions")
+        assert "--provider" in terminal("help", "refresh")
         assert "login" in terminal("help", "account")
         assert "--region" in terminal("help", "plan", "configure")
+        assert "PROVIDER|all usage|quota|both MINUTES|off|default" in " ".join(
+            terminal("help", "settings", "polling").split())
+        assert "Codex · Usage 15 min · Quota 15 min" in terminal("settings")
+        terminal("settings", "polling", "CoDeX", "QuOtA", "4.5")
+        terminal("settings", "polling", "grok", "usage", "off")
+        terminal("settings", "polling", "devin", "usage", "7")
+        settings_file = root / "state" / "settings.json"
+        saved = json.loads(settings_file.read_bytes())
+        del saved["polling"]["grok"]["usageSeconds"]  # Swift omits an explicitly disabled interval.
+        settings_file.write_text(json.dumps(saved), encoding="utf-8")
+        terminal("settings", "polling", "all", "quota", "12")
+        settings = json.loads(terminal("settings", "--json"))
+        assert settings["polling"]["grok"].get("usageSeconds") is None
+        assert settings["polling"]["devin"] == {"usageSeconds": 420, "quotaSeconds": 720}
+        terminal("settings", "polling", "ALL", "USAGE", '3"15')
+        settings = json.loads(terminal("settings", "--json"))
+        assert settings["polling"]["codex"] == {"usageSeconds": 195, "quotaSeconds": 720}
+        assert settings["polling"]["devin"]["usageSeconds"] == 420
+        terminal("settings", "polling", "ALL", "BOTH", "DEFAULT")
+        settings = json.loads(terminal("settings", "--json"))
+        assert settings["polling"]["codex"] == {"usageSeconds": 900, "quotaSeconds": 900}
+        assert settings["polling"]["devin"] == {"usageSeconds": 420, "quotaSeconds": 900}
         terminal("settings", "polling", "codex", "quota", "4.5")
         terminal("settings", "provider-order", "cursor,codex")
         terminal("settings", "menu-providers", "codex,cursor")
@@ -68,7 +140,6 @@ def run():
         desktop = root / "Fixture Cursor"
         env["CURSOR_USER_DATA_DIR"] = str(desktop)
         env["TOKEN_USAGE_CAPTURE_DIR"] = str(root / "captures")
-        env["USERPROFILE" if os.name == "nt" else "HOME"] = str(root)
         storage = desktop / "User" / "globalStorage"
         storage.mkdir(parents=True)
         with sqlite3.connect(storage / "conversation-search.db") as database:
@@ -101,6 +172,14 @@ def run():
                 ],
             }]}],
         }]}), encoding="utf-8")
+        terminal("settings", "polling", "cursor", "both", "off")
+        refreshed = json.loads(terminal("refresh", "--provider", "Cursor", "--json"))
+        assert set(refreshed) == {"summary", "rows", "sources", "accounts", "remote"}
+        assert refreshed["summary"]["total"]["sum"] == 19
+        assert len(refreshed["sources"]) == 1 and refreshed["sources"][0]["provider"] == "cursor"
+        assert len(refreshed["accounts"]) == 1 and refreshed["accounts"][0]["provider"] == "cursor"
+        assert refreshed["accounts"][0]["checkedAt"] is not None
+        assert refreshed["remote"] == {} and not (root / "state" / "prices.json").exists()
         conversations = json.loads(terminal("sessions", "--provider", "cursor", "--json"))
         by_id = {row["conversationID"]: row for row in conversations["rows"]}
         assert set(by_id) == {"metadata-only", "measured-ide"}
