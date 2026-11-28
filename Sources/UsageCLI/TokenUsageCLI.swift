@@ -605,7 +605,12 @@ private struct Terminal {
         guard let setting = arguments.first else {
             let settings = try await engine.loadSettings()
             print(language.text("Language", "语言") + " · " + settings.language.rawValue)
-            print(language.text("Theme", "主题") + " · " + (settings.theme ?? .system).rawValue)
+            for surface in UsageSurface.allCases {
+                print(surface.rawValue + " · " + settings.theme(for: surface).rawValue
+                      + " / " + settings.appearance(for: surface).rawValue)
+            }
+            let months = settings.activityCalendarMonths
+            print(language.text("Activity calendar · \(months) months", "活动日历 · \(months) 个月"))
             print(language.text("Provider logos", "提供商图标") + " · " + settings.providerLogoStyle.rawValue)
             print(language.text("Menu bar", "菜单栏") + " · " + status(settings.showMenuBar))
             print(language.text("Show plan quota in menu", "菜单栏显示套餐配额") + " · " + status(settings.menuBar.showsPlanQuota))
@@ -646,10 +651,21 @@ private struct Terminal {
             }
             update = { $0.language = selected }
         case "theme":
-            guard arguments.count == 2, let theme = DisplayTheme(rawValue: arguments[1].lowercased()) else {
-                throw failure("Choose dark, light, glass, or system.", "请选择 dark、light、glass 或 system。")
+            guard arguments.count == 2, let theme = DisplayTheme(rawValue: arguments[1].lowercased())
+            else { throw settingsUsage() }
+            update = {
+                if theme == .glass { $0.theme = .glass }
+                else { $0.setTheme(theme, for: .app) }
             }
-            update = { $0.theme = theme }
+        case "surface-theme":
+            guard arguments.count == 3, let surface = UsageSurface(rawValue: arguments[1]),
+                  let theme = DisplayTheme(rawValue: arguments[2].lowercased()),
+                  DisplayTheme.colorThemes.contains(theme) else { throw settingsUsage() }
+            update = { $0.setTheme(theme, for: surface) }
+        case "activity-calendar":
+            guard arguments.count == 2, let months = Int(arguments[1]),
+                  AppSettings.activityCalendarMonthRange.contains(months) else { throw settingsUsage() }
+            update = { $0.activityCalendarMonths = months }
         case "logo-style":
             guard arguments.count == 2, let style = ProviderLogoStyle(rawValue: arguments[1].lowercased()) else {
                 throw settingsUsage()
@@ -1074,7 +1090,10 @@ private struct Terminal {
         \(language.text("Shared settings", "共享设置"))
           token-usage settings [--json]
           token-usage settings language system|en|zh-CN
-          token-usage settings theme dark|light|glass|system
+          token-usage settings theme dark|light|system
+          token-usage settings surface-theme app|menu|widgets dark|light|system
+          token-usage settings activity-calendar MONTHS
+            \(language.text("3–12 months. Default is 5.", "3–12 个月。默认 5 个月。"))
           token-usage settings logo-style official|monochrome
           token-usage settings claude-switch ask|nextLaunch
           token-usage settings polling PROVIDER|all usage|quota|both MINUTES|off|default

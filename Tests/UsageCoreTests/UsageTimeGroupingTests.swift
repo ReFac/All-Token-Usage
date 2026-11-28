@@ -45,6 +45,21 @@ import Testing
     #expect(unfiltered.hoursOfSingleDay.isEmpty)
 }
 
+@Test func recentThirtyDayChartExcludesEarlierRecordsAcrossDaylightSavingChange() throws {
+    var calendar = Calendar(identifier: .gregorian)
+    calendar.timeZone = try #require(TimeZone(identifier: "America/Los_Angeles"))
+    let formatter = ISO8601DateFormatter()
+    let now = try #require(formatter.date(from: "2026-11-29T18:00:00Z"))
+    let expectedStart = try #require(formatter.date(from: "2026-10-31T07:00:00Z"))
+    let start = UsageTimeGrouping.recentDayStart(dayCount: 30, through: now, calendar: calendar)
+    let grouping = UsageTimeGrouping(timestamps: [], start: start, end: now, calendar: calendar)
+    #expect(start == expectedStart)
+    #expect(calendar.dateComponents([.day], from: grouping.domain.start, to: grouping.domain.end).day == 30)
+    #expect(grouping.interval(containing: start.addingTimeInterval(-1), granularity: .day) == nil)
+    #expect(grouping.interval(containing: start, granularity: .day)?.start == start)
+    #expect(grouping.interval(containing: now, granularity: .day)?.end == grouping.domain.end)
+}
+
 @Test func halfHourDaylightSavingTransitionsDoNotOverlapBuckets() throws {
     var calendar = Calendar(identifier: .gregorian)
     calendar.timeZone = try #require(TimeZone(identifier: "Australia/Lord_Howe"))

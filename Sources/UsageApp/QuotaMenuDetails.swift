@@ -252,6 +252,10 @@ final class QuotaFlyout {
             pane.contentView = hosting
             self.pane = pane
         }
+        let appearance = colorScheme == .dark ? NSAppearance.Name.darkAqua : .aqua
+        if pane?.appearance?.name != appearance {
+            pane?.appearance = NSAppearance(named: appearance)
+        }
         position()
     }
 

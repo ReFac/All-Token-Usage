@@ -1,6 +1,6 @@
 import SwiftUI
 
-struct ActivityCalendarGeometry {
+struct ActivityCalendarGeometry: Equatable {
     let weeks: Int
     let headerHeight: CGFloat
     let rowHeight: CGFloat

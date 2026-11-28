@@ -6,17 +6,26 @@ struct UsageWidgetView: View {
     let layout: WidgetLayout
 
     @Environment(\.widgetFamily) private var family
+    @Environment(\.widgetRenderingMode) private var renderingMode
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.locale) private var locale
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     private var usesGlass: Bool {
-        !reduceTransparency && (entry.material == .glass || (entry.material == .app && entry.data?.glass == true))
+        renderingMode == .fullColor && !reduceTransparency &&
+            (entry.material == .glass || (entry.material == .app && entry.data?.glass == true))
     }
     private var l: WidgetLanguage { WidgetLanguage(locale: entry.data?.language.map(Locale.init(identifier:)) ?? locale) }
-    private var palette: WidgetPalette {
-        let surfaceScheme = entry.data?.darkAppearance.map { $0 ? ColorScheme.dark : .light } ?? colorScheme
-        return WidgetPalette(appearance: entry.appearance, accent: entry.accent, system: surfaceScheme)
+    private var surfaceScheme: ColorScheme {
+        // WidgetKit manages the presentation in accented and vibrant modes.
+        guard renderingMode == .fullColor else { return colorScheme }
+        switch entry.appearance {
+        case .system: return entry.data?.darkAppearance.map { $0 ? .dark : .light } ?? colorScheme
+        case .followSystem: return colorScheme
+        case .light: return .light
+        case .dark: return .dark
+        }
     }
+    private var palette: WidgetPalette { WidgetPalette(accent: entry.accent, scheme: surfaceScheme) }
     private var compact: Bool { family == .systemSmall }
     private var expanded: Bool { family == .systemLarge || family == .systemExtraLarge }
     private var providerTitle: String { entry.provider.map(widgetProviderName) ?? l.text("All CLIs", "全部 CLI") }
@@ -34,11 +43,16 @@ struct UsageWidgetView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .foregroundStyle(usesGlass ? Color.primary : palette.foreground)
+        .foregroundStyle(renderingMode == .fullColor ? palette.foreground : Color.primary)
         .containerBackground(for: .widget) {
-            if usesGlass { Color.clear.glassEffect(.regular, in: .rect(cornerRadius: 20)) }
-            else { palette.background }
+            if usesGlass {
+                let tint = palette.dark ? Color.black.opacity(0.34) : Color.white.opacity(0.48)
+                Color.clear.glassEffect(.regular.tint(tint), in: .rect(cornerRadius: 20))
+            } else {
+                palette.background
+            }
         }
+        .environment(\.colorScheme, surfaceScheme)
         .widgetURL(layout.deepLink(provider: entry.provider))
     }
 

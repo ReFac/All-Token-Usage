@@ -168,3 +168,29 @@ import Testing
     #expect(snapshot.settings.appearance(for: .menu) == .glass)
     #expect(snapshot.widgetSnapshot().darkAppearance == false)
 }
+
+@Test func widgetSnapshotPublishesItsOwnThemeAndMaterialAfterSettingsRoundTrip() throws {
+    var snapshot = UsageSnapshot()
+    snapshot.settings.setTheme(.dark, for: .app)
+    #expect(snapshot.settings.theme(for: .menu) == .system)
+    #expect(snapshot.widgetSnapshot().darkAppearance == nil)
+
+    snapshot.settings.setTheme(.light, for: .menu)
+    snapshot.settings.setTheme(.dark, for: .widgets)
+    snapshot.settings.setAppearance(.glass, for: .widgets)
+    snapshot.settings.setAppearance(.standard, for: .menu)
+    snapshot.settings.setTheme(.system, for: .app)
+
+    snapshot.settings = try JSONDecoder().decode(AppSettings.self, from: JSONEncoder().encode(snapshot.settings))
+    #expect(snapshot.settings.theme(for: .app) == .system)
+    #expect(snapshot.settings.theme(for: .menu) == .light)
+    #expect(snapshot.settings.theme(for: .widgets) == .dark)
+    #expect(snapshot.settings.appearance(for: .menu) == .standard)
+    let widget = snapshot.widgetSnapshot()
+    #expect(widget.darkAppearance == true)
+    #expect(widget.glass == true)
+
+    snapshot.settings.setTheme(.system, for: .widgets)
+    #expect(snapshot.widgetSnapshot().darkAppearance == nil)
+    #expect(snapshot.widgetSnapshot().glass == true)
+}

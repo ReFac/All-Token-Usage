@@ -1,6 +1,6 @@
 import Foundation
 
-public enum ModelUsageSort: String, CaseIterable, Identifiable, Sendable {
+public enum ModelUsageSort: String, CaseIterable, Codable, Identifiable, Sendable {
     case tokens, cost, cacheHitRate, name, recent, input, output, cacheHit, cacheMiss, cacheWrite, cacheTokens, reasoning, events
     public var id: Self { self }
     public var defaultAscending: Bool { self == .name }

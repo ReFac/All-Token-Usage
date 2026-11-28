@@ -9,6 +9,7 @@ import Testing
     """.utf8)
     let settings = try JSONDecoder().decode(AppSettings.self, from: oldJSON)
     #expect(!settings.dashboardDisplay.enabled)
+    #expect(settings.activityCalendarMonths == 5)
     #expect(settings.dashboardDisplay.layout(for: .overall).visibleSections(in: .overall) == [
         .activitySummary, .usageSummary, .subscriptionQuota, .dailyActivity, .tokenDistribution, .providers,
         .dailyUsage, .byProject, .modelCosts, .recentConversations,
@@ -17,6 +18,17 @@ import Testing
         .usageSummary, .subscriptionQuota, .dailyUsage, .byModel, .byProject, .cursorAccount, .modelCosts,
         .recentConversations,
     ])
+}
+
+@Test func activityCalendarSpanPersistsAndRejectsUnsupportedLengths() throws {
+    var settings = AppSettings()
+    settings.activityCalendarMonths = 3
+    settings.activityCalendarMonths = 2
+    #expect(settings.activityCalendarMonths == 3)
+    settings.activityCalendarMonths = 12
+    settings.activityCalendarMonths = 13
+    let restored = try JSONDecoder().decode(AppSettings.self, from: JSONEncoder().encode(settings))
+    #expect(restored.activityCalendarMonths == 12)
 }
 
 @Test func dashboardCustomizationPreservesIndependentLayoutsWhenDisabled() throws {

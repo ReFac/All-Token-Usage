@@ -4,29 +4,16 @@ import UsageCore
 struct ModelUsageTable: View {
     let model: UsageAppModel
     let events: [UsageRecord]
-    @State private var sort: Order?
     @State private var configuring = false
     @State private var aggregates = Aggregates()
 
-    private struct Order: Equatable {
-        let field: ModelUsageSort
-        let ascending: Bool
+    private var sort: ModelTableOrder? {
+        get { model.interface.modelSort }
+        nonmutating set { model.interface.modelSort = newValue }
     }
 
     private struct Row: Identifiable {
-        struct Key: Hashable {
-            let provider: Provider
-            let name: String?
-            let vendor: String?
-
-            init(_ row: UsageRecord) {
-                provider = row.provider
-                name = row.model
-                vendor = row.modelVendor
-            }
-        }
-
-        let id: Key
+        let id: ModelTableRowKey
         let summary: UsageSummary
         let latest: Date?
 
@@ -47,7 +34,7 @@ struct ModelUsageTable: View {
             if events == updatedEvents, pricing == updatedPricing { return values }
             events = updatedEvents
             pricing = updatedPricing
-            values = Dictionary(grouping: updatedEvents, by: Row.Key.init).map { key, records in
+            values = Dictionary(grouping: updatedEvents, by: ModelTableRowKey.init).map { key, records in
                 Row(id: key, summary: UsageSummary(records, pricing: updatedPricing), latest: records.compactMap(\.timestamp).max())
             }
             return values
@@ -70,7 +57,7 @@ struct ModelUsageTable: View {
     }
 
     private var rows: [Row] {
-        let order = sort ?? Order(field: .tokens, ascending: false)
+        let order = sort ?? ModelTableOrder(field: .tokens, ascending: false)
         return aggregates.rows(for: events, pricing: model.snapshot.pricing)
             .sorted { $0.value.precedes($1.value, by: order.field, ascending: order.ascending) }
     }
@@ -101,7 +88,7 @@ struct ModelUsageTable: View {
                     }
                     ForEach(entries) { row in
                         Divider()
-                        DisclosureGroup {
+                        DisclosureGroup(isExpanded: expansion(for: row.id)) {
                             VStack(alignment: .leading, spacing: 6) {
                                 if !visible.contains(.name) { Text(name(row)).font(.subheadline.weight(.semibold)) }
                                 ModelUsageMetrics(summary: row.summary, cost: model.costText(row.summary.cost), language: l)
@@ -124,6 +111,15 @@ struct ModelUsageTable: View {
         .onChange(of: visible) { _, next in
             if let sort, !next.contains(sort.field) { self.sort = nil }
         }
+    }
+
+    private func expansion(for key: ModelTableRowKey) -> Binding<Bool> {
+        Binding(get: { model.interface.expandedModelRows?.contains(key) == true }, set: { expanded in
+            var rows = model.interface.expandedModelRows ?? []
+            if expanded { rows.insert(key) }
+            else { rows.remove(key) }
+            model.interface.expandedModelRows = rows.isEmpty ? nil : rows
+        })
     }
 
     private var columnPreferences: some View {
@@ -155,7 +151,7 @@ struct ModelUsageTable: View {
         let selection = sort.flatMap { $0.field == column ? $0 : nil }
         return Button {
             if let selection, selection.ascending { sort = nil }
-            else { sort = Order(field: column, ascending: selection != nil) }
+            else { sort = ModelTableOrder(field: column, ascending: selection != nil) }
         } label: {
             HStack(spacing: 4) {
                 Text(column.displayTitle(l)).font(.caption.weight(.medium)).lineLimit(1)

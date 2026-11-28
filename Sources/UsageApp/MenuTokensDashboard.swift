@@ -2,7 +2,7 @@ import SwiftUI
 import UsageCore
 
 struct MenuTokensDashboard: View {
-    let model: UsageAppModel
+    @Bindable var model: UsageAppModel
     let now: Date
     let origin: UsageOrigin
 
@@ -16,6 +16,7 @@ struct MenuTokensDashboard: View {
         let revision: Int
         let day: Date
         let origin: UsageOrigin
+        let activityMonths: Int
         let excluded: [Provider]
         let enabled: Bool
     }
@@ -26,14 +27,15 @@ struct MenuTokensDashboard: View {
         let calendar = Calendar.current
         let enabled = shown.cards || shown.heatmap || shown.trend || shown.models
         let key = BuildKey(revision: model.tokenMenuRevision, day: calendar.startOfDay(for: now),
-                           origin: origin, excluded: excluded, enabled: enabled)
+                           origin: origin, activityMonths: model.settings.activityCalendarMonths,
+                           excluded: excluded, enabled: enabled)
         Group {
             if !enabled {
                 Text(l.text("Choose token sections in Menu bar settings.", "请在菜单栏设置中选择要显示的用量模块。"))
                     .font(.caption).foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(13)
-            } else if let build, build.key.origin == origin {
+            } else if let build, build.key.origin == origin, build.key.activityMonths == key.activityMonths {
                 let analytics = build.analytics
                 let count = min(4, analytics.models[settings.tokenTrendRange]?.count ?? 0)
                 let height = 18 + (shown.cards ? 65 : 0) + (shown.heatmap ? 132 : 0)
@@ -74,7 +76,8 @@ struct MenuTokensDashboard: View {
             if shown.cards { cards(data) }
             if shown.heatmap {
                 section(l.text("Activity calendar", "活动日历")) {
-                    MenuTokenHeatmap(days: data.activity, calendar: data.calendar, language: l)
+                    MenuTokenHeatmap(days: data.activity, calendar: data.calendar, language: l,
+                                     selectedDay: $model.interface.menuActivityDay)
                 }
             }
             if shown.trend { trend(data) }
@@ -218,43 +221,32 @@ private struct MenuTokenHeatmap: View {
     let days: [MenuTokenAnalytics.Point]
     let calendar: Calendar
     let language: AppLanguage
+    @Binding var selectedDay: Date?
 
-    @Environment(\.appPalette) private var palette
     @State private var hovered: Int?
-    @State private var selected: Int?
+
+    private var selectedIndex: Int? {
+        guard let selectedDay, let first = days.first,
+              let index = calendar.dateComponents([.day], from: first.date, to: selectedDay).day,
+              days.indices.contains(index), days[index].date == selectedDay else { return nil }
+        return index
+    }
 
     var body: some View {
-        let index = hovered ?? selected ?? max(0, days.count - 1)
+        let index = hovered ?? selectedIndex ?? max(0, days.count - 1)
         let day = days.indices.contains(index) ? days[index] : nil
         VStack(alignment: .leading, spacing: 3) {
             GeometryReader { proxy in
                 let grid = DayGrid(size: proxy.size, days: days, calendar: calendar)
-                Canvas { context, size in
-                    let maximum = Double(max(1, days.compactMap(\.tokens).max() ?? 1))
-                    var lastMonth: Int?
-                    var nextLabel = 0.0
-                    for (offset, point) in days.enumerated() {
-                        let rect = grid.rect(for: offset)
-                        let month = calendar.component(.month, from: point.date)
-                        if lastMonth != month {
-                            lastMonth = month
-                            let name = point.date.formatted(.dateTime.month(.abbreviated).locale(language.locale))
-                            let caption = context.resolve(Text(name).font(.system(size: 8)).foregroundStyle(.secondary))
-                            let width = caption.measure(in: size).width
-                            let x = min(rect.minX, max(0, size.width - width))
-                            if x >= nextLabel {
-                                context.draw(caption, at: CGPoint(x: x, y: 0), anchor: .topLeading)
-                                nextLabel = x + width + 3
-                            }
+                Tiles(days: days, calendar: calendar, language: language, grid: grid)
+                    .equatable()
+                    .overlay {
+                        if day != nil {
+                            Path(roundedRect: grid.rect(for: index), cornerRadius: 1.7)
+                                .stroke(Color.primary.opacity(0.55), lineWidth: 0.8)
+                                .allowsHitTesting(false)
                         }
-                        let fill = point.hasEvents
-                            ? palette.accent.opacity(0.23 + 0.77 * pow(Double(point.tokens ?? 0) / maximum, 0.46))
-                            : palette.border.opacity(0.6)
-                        let tile = Path(roundedRect: rect, cornerRadius: 1.7)
-                        context.fill(tile, with: .color(fill))
-                        if offset == index { context.stroke(tile, with: .color(.primary.opacity(0.55)), lineWidth: 0.8) }
                     }
-                }
                 .contentShape(Rectangle())
                 .onContinuousHover { phase in
                     switch phase {
@@ -264,7 +256,9 @@ private struct MenuTokenHeatmap: View {
                     case .ended: hovered = nil
                     }
                 }
-                .onTapGesture(coordinateSpace: .local) { location in selected = grid.index(at: location) }
+                .onTapGesture(coordinateSpace: .local) { location in
+                    select(grid.index(at: location).map { days[$0].date })
+                }
             }
             .frame(height: 83)
             if let day {
@@ -278,6 +272,7 @@ private struct MenuTokenHeatmap: View {
         }
         .focusable()
         .focusEffectDisabled()
+        .onChange(of: days.first?.date) { hovered = nil }
         .onKeyPress(.leftArrow) { move(by: -1); return .handled }
         .onKeyPress(.rightArrow) { move(by: 1); return .handled }
         .accessibilityElement(children: .ignore)
@@ -308,10 +303,59 @@ private struct MenuTokenHeatmap: View {
     private func move(by offset: Int) {
         guard !days.isEmpty else { return }
         hovered = nil
-        selected = min(days.count - 1, max(0, (selected ?? days.count - 1) + offset))
+        let index = min(days.count - 1, max(0, (selectedIndex ?? days.count - 1) + offset))
+        select(days[index].date)
     }
 
-    private struct DayGrid {
+    private func select(_ date: Date?) {
+        if selectedDay != date { selectedDay = date }
+    }
+
+    private struct Tiles: View, Equatable {
+        let days: [MenuTokenAnalytics.Point]
+        let calendar: Calendar
+        let language: AppLanguage
+        let grid: DayGrid
+
+        @Environment(\.appPalette) private var palette
+
+        nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+            lhs.grid == rhs.grid && lhs.language == rhs.language && lhs.calendar == rhs.calendar && lhs.days == rhs.days
+        }
+
+        var body: some View {
+            Canvas { context, size in
+                let maximum = Double(max(1, days.lazy.compactMap(\.tokens).max() ?? 1))
+                var paths = [Path](repeating: Path(), count: 10)
+                var lastMonth: Int?
+                var nextLabel = 0.0
+                for (offset, point) in days.enumerated() {
+                    let rect = grid.rect(for: offset)
+                    let month = calendar.component(.month, from: point.date)
+                    if lastMonth != month {
+                        lastMonth = month
+                        let name = point.date.formatted(.dateTime.month(.abbreviated).locale(language.locale))
+                        let caption = context.resolve(Text(name).font(.system(size: 8)).foregroundStyle(.secondary))
+                        let width = caption.measure(in: size).width
+                        let x = min(rect.minX, max(0, size.width - width))
+                        if x >= nextLabel {
+                            context.draw(caption, at: CGPoint(x: x, y: 0), anchor: .topLeading)
+                            nextLabel = x + width + 3
+                        }
+                    }
+                    let fraction = Double(max(0, point.tokens ?? 0)) / maximum
+                    let level = point.hasEvents ? 1 + Int((8 * pow(fraction, 0.46)).rounded()) : 0
+                    paths[level].addRoundedRect(in: rect, cornerSize: CGSize(width: 1.7, height: 1.7))
+                }
+                for (level, path) in paths.enumerated() where !path.isEmpty {
+                    let color = level == 0 ? palette.border.opacity(0.6) : palette.accent.opacity(0.23 + 0.77 * Double(level - 1) / 8)
+                    context.fill(path, with: .color(color))
+                }
+            }
+        }
+    }
+
+    private struct DayGrid: Equatable {
         let geometry: ActivityCalendarGeometry
         let weekdayOffset: Int
         let count: Int

@@ -392,6 +392,15 @@ def run():
         assert settings["theme"] == "glass" and settings["surfaceAppearance"] == {"widgets": "standard"}
         terminal("settings", "surface", "widgets", "theme")
         assert not json.loads(terminal("settings", "--json")).get("surfaceAppearance")
+        terminal("settings", "surface-theme", "menu", "light")
+        terminal("settings", "surface-theme", "widgets", "dark")
+        terminal("settings", "theme", "system")
+        terminal("settings", "surface", "menu", "standard")
+        terminal("settings", "activity-calendar", "8")
+        settings = json.loads(terminal("settings", "--json"))
+        assert [settings[key] for key in ("theme", "menuTheme", "widgetTheme")] == ["system", "light", "dark"]
+        assert settings["surfaceAppearance"] == {"app": "glass", "menu": "standard", "widgets": "glass"}
+        assert settings["calendarMonths"] == 8
 
         fixture = root / "usage.json"
         fixture.write_text(json.dumps([{

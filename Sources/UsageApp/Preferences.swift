@@ -1,7 +1,7 @@
 import SwiftUI
 import UsageCore
 
-enum SettingsPage: String, CaseIterable, Identifiable {
+enum SettingsPage: String, CaseIterable, Codable, Identifiable {
     case general, layout, accounts, menuBar, checks, remote, pricing
     var id: Self { self }
 
@@ -85,26 +85,24 @@ private struct GeneralSettings: View {
                     Text("简体中文").tag(AppLanguage.simplifiedChinese)
                 }
                 .frame(maxWidth: 250)
-                LabeledContent(l.text("Theme", "主题")) {
-                    HStack(spacing: 6) {
-                        themeButton(.dark, title: l.text("Dark", "深色"))
-                            .help(l.text("Uses the VS Code Dark Modern palette.", "采用 VS Code Dark Modern 配色。"))
-                        themeButton(.light, title: l.text("Light", "浅色"))
-                        themeButton(.glass, title: l.text("Liquid Glass", "液态玻璃"))
+                Divider()
+                Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 9) {
+                    GridRow {
+                        Color.clear.frame(width: 0, height: 0)
+                        Text(l.text("Theme", "主题"))
+                        Text(l.text("Material", "材质"))
+                    }
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.secondary)
+                    ForEach(UsageSurface.allCases) { surface in
+                        GridRow {
+                            Text(surfaceTitle(surface))
+                            themePicker(surface)
+                            materialPicker(surface)
+                        }
                     }
                 }
-                .frame(maxWidth: 320, alignment: .leading)
-                ForEach(UsageSurface.allCases) { surface in
-                    Picker(surfaceTitle(surface), selection: Binding(
-                        get: { model.settings.appearanceOverride(for: surface) },
-                        set: { value in model.modifySettings { $0.setAppearance(value, for: surface) } }
-                    )) {
-                        Text(l.text("Use theme", "跟随主题")).tag(SurfaceAppearance?.none)
-                        Text(l.text("Standard", "标准")).tag(Optional(SurfaceAppearance.standard))
-                        Text(l.text("Liquid Glass", "液态玻璃")).tag(Optional(SurfaceAppearance.glass))
-                    }
-                    .frame(maxWidth: 330)
-                }
+                Divider()
                 Picker(l.text("Provider icons", "服务商图标"), selection: setting(\.providerLogoStyle)) {
                     Text(l.text("Official logos", "官方标志")).tag(ProviderLogoStyle.official)
                     Text(l.text("Monochrome", "单色")).tag(ProviderLogoStyle.monochrome)
@@ -166,25 +164,36 @@ private struct GeneralSettings: View {
         .onAppear { feed = model.settings.updateManifestURL?.absoluteString ?? "" }
     }
 
-    private func themeButton(_ theme: DisplayTheme, title: String) -> some View {
-        let selected = model.settings.theme == theme
-        return Button {
-            model.modifySettings { $0.theme = theme }
-        } label: {
-            if selected { Label(title, systemImage: "checkmark") }
-            else { Text(title) }
+    private func themePicker(_ surface: UsageSurface) -> some View {
+        Picker(l.text("\(surfaceTitle(surface)) theme", "\(surfaceTitle(surface))主题"), selection: Binding(
+            get: { model.settings.theme(for: surface) },
+            set: { value in model.modifySettings { $0.setTheme(value, for: surface) } }
+        )) {
+            Text(l.text("Follow system", "跟随系统")).tag(DisplayTheme.system)
+            Text(l.text("Light", "浅色")).tag(DisplayTheme.light)
+            Text(l.text("Dark", "深色")).tag(DisplayTheme.dark)
         }
-        .buttonStyle(.bordered)
-        .controlSize(.small)
-        .fixedSize()
-        .accessibilityAddTraits(selected ? .isSelected : [])
+        .labelsHidden()
+        .frame(width: 135)
+    }
+
+    private func materialPicker(_ surface: UsageSurface) -> some View {
+        Picker(l.text("\(surfaceTitle(surface)) material", "\(surfaceTitle(surface))材质"), selection: Binding(
+            get: { model.settings.appearance(for: surface) },
+            set: { value in model.modifySettings { $0.setAppearance(value, for: surface) } }
+        )) {
+            Text(l.text("Standard", "标准")).tag(SurfaceAppearance.standard)
+            Text(l.text("Liquid Glass", "液态玻璃")).tag(SurfaceAppearance.glass)
+        }
+        .labelsHidden()
+        .frame(width: 135)
     }
 
     private func surfaceTitle(_ surface: UsageSurface) -> String {
         switch surface {
-        case .app: l.text("App material", "主窗口材质")
-        case .menu: l.text("Menu bar material", "菜单栏材质")
-        case .widgets: l.text("Widget material", "小组件材质")
+        case .app: l.text("Main window", "主窗口")
+        case .menu: l.text("Menu bar", "菜单栏")
+        case .widgets: l.text("Widgets", "小组件")
         }
     }
 
@@ -205,6 +214,24 @@ private struct GeneralSettings: View {
         model.updateMessage = nil
         model.availableUpdate = nil
         model.modifySettings { $0.updateManifestURL = text.isEmpty ? nil : url }
+    }
+}
+
+struct ActivityCalendarSpanPicker: View {
+    let model: UsageAppModel
+
+    var body: some View {
+        let l = model.language
+        Picker(l.text("Activity calendar span", "活动日历范围"), selection: Binding(
+            get: { model.settings.activityCalendarMonths },
+            set: { months in model.modifySettings { $0.activityCalendarMonths = months } }
+        )) {
+            ForEach(AppSettings.activityCalendarMonthRange, id: \.self) { months in
+                Text(l.text("\(months) months", "\(months) 个月")).tag(months)
+            }
+        }
+        .help(l.text("Applies to the menu bar and the All Time view in Overview.",
+                     "适用于菜单栏及概览的“全部时间”视图。"))
     }
 }
 

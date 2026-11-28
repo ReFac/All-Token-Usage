@@ -53,6 +53,7 @@ struct MenuBarSettingsView: View {
                 MenuTokenHostPicker(model: model)
                 Toggle(l.text("Today, 7-day and 30-day totals", "今日、7 天和 30 天用量"), isOn: tokenSection(\.cards))
                 Toggle(l.text("Activity calendar", "活动日历"), isOn: tokenSection(\.heatmap))
+                ActivityCalendarSpanPicker(model: model).disabled(!model.settings.menuBar.tokenSections.heatmap)
                 Toggle(l.text("Token trend", "Token 趋势"), isOn: tokenSection(\.trend))
                 Toggle(l.text("Top models", "用量最多的模型"), isOn: tokenSection(\.models))
                 Picker(l.text("Trend and model period", "趋势与模型时间范围"), selection: preference(\.tokenTrendRange)) {

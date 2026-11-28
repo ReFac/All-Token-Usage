@@ -14,7 +14,7 @@ struct TokenUsageApp: App {
         Window(model.language.text("Token Usage", "Token 用量"), id: "dashboard") {
             DashboardHost(model: model, lifecycle: lifecycle)
                 .environment(\.usageSurfaceStyle, model.settings.appearance(for: .app))
-                .preferredColorScheme(model.colorScheme)
+                .preferredColorScheme(model.windowColorScheme)
                 .task { model.start() }
                 .onOpenURL { url in
                     if model.openWidgetURL(url) { lifecycle.showDashboard?() }
@@ -46,11 +46,13 @@ struct TokenUsageApp: App {
             get: { model.settings.showMenuBar },
             set: { enabled in model.modifySettings { $0.showMenuBar = enabled } }
         )) {
-            QuotaMenu(model: model).preferredColorScheme(model.colorScheme)
-                .environment(\.usageSurfaceStyle, model.settings.appearance(for: .menu))
+            QuotaMenuSurface(model: model)
         } label: {
             MenuBarStatusLabel(model: model)
-                .task { model.start() }
+                .task {
+                    lifecycle.model = model
+                    model.start()
+                }
         }
         .menuBarExtraStyle(.window)
     }
@@ -59,8 +61,19 @@ struct TokenUsageApp: App {
 @MainActor
 private final class AppLifecycle: NSObject, NSApplicationDelegate {
     var showDashboard: (() -> Void)?
+    weak var model: UsageAppModel?
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard let model, let pending = model.pendingSettingsWrite else { return .terminateNow }
+        Task {
+            await pending.value
+            while let next = model.pendingSettingsWrite { await next.value }
+            sender.reply(toApplicationShouldTerminate: true)
+        }
+        return .terminateLater
+    }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows visible: Bool) -> Bool {
         guard !visible, let showDashboard else { return true }
@@ -77,6 +90,7 @@ private struct DashboardHost: View {
     var body: some View {
         DashboardView(model: model)
             .onAppear {
+                lifecycle.model = model
                 let open = openWindow
                 lifecycle.showDashboard = {
                     open(id: "dashboard")
@@ -118,7 +132,8 @@ private actor WidgetPublisher {
 @MainActor
 @Observable
 final class UsageAppModel {
-    private let engine = UsageEngine()
+    private let paths: AppPaths
+    private let engine: UsageEngine
     @ObservationIgnored private let widgetPublisher = WidgetPublisher()
     @ObservationIgnored private var widgetRevision = 0
     var widgetDestination: WidgetNavigation?
@@ -137,9 +152,29 @@ final class UsageAppModel {
     @ObservationIgnored private var lastAutomaticUpdate = Date.distantPast
     @ObservationIgnored private var settingsRevision = 0
     @ObservationIgnored private var savedSettingsRevision = 0
-    var page: DashboardPage = .overview
-    var settingsPage: SettingsPage = .general
-    var dashboardLayoutScope: DashboardLayoutScope = .overall
+    var pendingSettingsWrite: Task<Void, Never>? { settingsWrite }
+    var interface: DesktopSelection {
+        didSet {
+            guard oldValue != interface else { return }
+            do {
+                try interface.save(at: paths)
+            } catch {
+                actionMessage = language.text("Could not save desktop selections.", "无法保存桌面选择。")
+            }
+        }
+    }
+    var page: DashboardPage {
+        get { interface.page ?? .overview }
+        set { interface.page = newValue }
+    }
+    var settingsPage: SettingsPage {
+        get { interface.settingsPage ?? .general }
+        set { interface.settingsPage = newValue }
+    }
+    var dashboardLayoutScope: DashboardLayoutScope {
+        get { interface.layoutScope ?? .overall }
+        set { interface.layoutScope = newValue }
+    }
     var snapshot = UsageSnapshot()
     private(set) var tokenMenuRevision = 0
     var settings = AppSettings()
@@ -153,7 +188,10 @@ final class UsageAppModel {
     var showImporter = false
     var showExporter = false
     var exportDocument: UsageFile?
-    var importProvider: Provider?
+    var importProvider: Provider? {
+        get { interface.importProvider }
+        set { interface.importProvider = newValue }
+    }
     var actionMessage: String?
     var terminalMessage: String?
     var updateMessage: String?
@@ -162,9 +200,15 @@ final class UsageAppModel {
     var remoteSetupMessage: String?
     var remoteDeployment: RemoteHost?
 
+    init(paths: AppPaths = AppPaths()) {
+        self.paths = paths
+        engine = UsageEngine(paths: paths)
+        interface = DesktopSelection.load(at: paths)
+    }
+
     var language: AppLanguage { settings.language }
-    var colorScheme: ColorScheme? {
-        settings.theme?.prefersDark.map { $0 ? .dark : .light }
+    var windowColorScheme: ColorScheme? {
+        settings.theme(for: .app).prefersDark.map { $0 ? .dark : .light }
     }
 
     func start() {
@@ -172,7 +216,10 @@ final class UsageAppModel {
         pollTask = Task { [weak self] in
             guard let self else { return }
             do {
-                accept(try await engine.load())
+                let revision = settingsRevision
+                let stored = try await engine.loadSettings()
+                acceptSettings(stored, readingRevision: revision)
+                accept(try await engine.load(), readingRevision: revision)
                 installTerminal(automatically: true)
             } catch {
                 actionMessage = language.text("Could not read saved usage.", "无法读取已保存的用量。")
@@ -229,7 +276,8 @@ final class UsageAppModel {
 
     func redeemCodexReset(reviewID: UUID) async throws -> CodexResetOutcome {
         let result = try await engine.redeemCodexReset(reviewID: reviewID)
-        if let latest = try? await engine.load() { accept(latest) }
+        let revision = settingsRevision
+        if let latest = try? await engine.load() { accept(latest, readingRevision: revision) }
         return result
     }
 
@@ -249,9 +297,10 @@ final class UsageAppModel {
             await automaticScan?.value
             await settingsWrite?.value
             do {
+                let revision = settingsRevision
                 accept(try await engine.tick(
                     force: true, provider: provider, fetch: fetch, checkPricing: !reportInSettings
-                ))
+                ), readingRevision: revision)
                 if reportInSettings {
                     let title = provider.map { "\($0.name) · " } ?? ""
                     let result = switch fetch {
@@ -309,8 +358,9 @@ final class UsageAppModel {
                 return
             }
             do {
+                let revision = settingsRevision
                 let latest = try await engine.tick(force: true, fetch: .usage)
-                accept(latest)
+                accept(latest, readingRevision: revision)
                 if latest.remoteStatus[host.destination] == "Connected" {
                     remoteSetupMessage = language.text("Collector ready and usage refreshed.", "采集器已就绪，用量已刷新。")
                 } else {
@@ -329,9 +379,10 @@ final class UsageAppModel {
             defer { isRefreshing = false }
             await automaticScan?.value
             do {
+                let revision = settingsRevision
                 accept(try await engine.tick(
                     force: true, provider: .cursor, fetch: .quota, allowCursorKeychainPrompt: true
-                ))
+                ), readingRevision: revision)
             } catch {
                 actionMessage = language.text("Could not refresh Cursor quota.", "无法刷新 Cursor 配额。")
             }
@@ -340,10 +391,11 @@ final class UsageAppModel {
 
     private func performRefresh() async {
         defer { automaticSyncRunning = false }
+        let revision = settingsRevision
         if let latest = try? await engine.pollForChanges(onStart: { @MainActor [weak self] in
             self?.automaticSyncRunning = true
         }) {
-            accept(latest)
+            accept(latest, readingRevision: revision)
         }
     }
 
@@ -383,7 +435,14 @@ final class UsageAppModel {
         }
     }
 
-    private func accept(_ latest: UsageSnapshot) {
+    private func acceptSettings(_ incoming: AppSettings, readingRevision: Int) {
+        if readingRevision == settingsRevision, settingsRevision == savedSettingsRevision, settings != incoming {
+            settings = incoming
+            updateDock()
+        }
+    }
+
+    private func accept(_ latest: UsageSnapshot, readingRevision: Int) {
         let changed = latest.presentationRevision == nil || latest.presentationRevision != snapshot.presentationRevision
         snapshot = latest
         if changed {
@@ -392,19 +451,12 @@ final class UsageAppModel {
             let revision = widgetRevision
             Task { await widgetPublisher.update(latest, revision: revision) }
         }
-        if settingsRevision == savedSettingsRevision, settings != latest.settings {
-            settings = latest.settings
-            updateDock()
-        }
+        acceptSettings(latest.settings, readingRevision: readingRevision)
     }
 
     func updateDock() {
         let desired: NSApplication.ActivationPolicy = settings.showDock ? .regular : .accessory
         if NSApp.activationPolicy() != desired { NSApp.setActivationPolicy(desired) }
-        let appearance: NSAppearance.Name? = settings.theme?.prefersDark.map { $0 ? .darkAqua : .aqua }
-        if NSApp.appearance?.name != appearance {
-            NSApp.appearance = appearance.flatMap { NSAppearance(named: $0) }
-        }
     }
 
     func installTerminal(automatically: Bool = false) {
@@ -430,7 +482,8 @@ final class UsageAppModel {
             defer { if access { url.stopAccessingSecurityScopedResource() } }
             do {
                 let count = try await engine.importFile(url, provider: provider)
-                accept(try await engine.load())
+                let revision = settingsRevision
+                accept(try await engine.load(), readingRevision: revision)
                 let label = url.pathExtension.lowercased() == "csv"
                     ? language.text("Cursor account events imported", "已导入 Cursor 账户事件")
                     : language.text("Events imported", "已导入的事件数")
@@ -465,7 +518,8 @@ final class UsageAppModel {
         isRefreshingPrices = true
         Task {
             defer { isRefreshingPrices = false }
-            do { accept(try await engine.refreshPricing()) }
+            let revision = settingsRevision
+            do { accept(try await engine.refreshPricing(), readingRevision: revision) }
             catch {
                 actionMessage = language.text("Could not refresh official pricing.", "无法刷新官方价格。")
             }
@@ -581,6 +635,11 @@ private struct SettingsDelta: Sendable {
         if previous.menuBar.customOrder != next.menuBar.customOrder { current.menuBar.customOrder = next.menuBar.customOrder }
         if previous.language != next.language { current.language = next.language }
         if previous.theme != next.theme { current.theme = next.theme }
+        if previous.menuTheme != next.menuTheme { current.menuTheme = next.menuTheme }
+        if previous.widgetTheme != next.widgetTheme { current.widgetTheme = next.widgetTheme }
+        if previous.activityCalendarMonths != next.activityCalendarMonths {
+            current.activityCalendarMonths = next.activityCalendarMonths
+        }
         if previous.providerLogoStyle != next.providerLogoStyle { current.providerLogoStyle = next.providerLogoStyle }
         if previous.showMenuBar != next.showMenuBar { current.showMenuBar = next.showMenuBar }
         if previous.showDock != next.showDock { current.showDock = next.showDock }

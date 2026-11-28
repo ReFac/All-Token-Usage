@@ -24,6 +24,9 @@ public enum AppLanguage: String, CaseIterable, Codable, Sendable, Identifiable {
 public enum DisplayTheme: String, CaseIterable, Codable, Sendable, Identifiable {
     case system, light, dark, glass
 
+    // Glass was previously saved as a theme. The color picker only exposes color schemes.
+    public static let colorThemes: [Self] = [.system, .light, .dark]
+
     public var id: String { rawValue }
 
     public var prefersDark: Bool? {
@@ -173,9 +176,25 @@ public struct DashboardFilters: Codable, Equatable, Sendable {
 }
 
 public struct AppSettings: Codable, Equatable, Sendable {
+    public static let activityCalendarMonthRange = 3...12
+    public static let defaultActivityCalendarMonths = 5
+
     public var language: AppLanguage = .english
     public var theme: DisplayTheme?
+    public var menuTheme: DisplayTheme?
+    public var widgetTheme: DisplayTheme?
     public var surfaceAppearance: [String: SurfaceAppearance]?
+    private var calendarMonths: Int?
+    public var activityCalendarMonths: Int {
+        get {
+            let months = calendarMonths ?? Self.defaultActivityCalendarMonths
+            return Self.activityCalendarMonthRange.contains(months) ? months : Self.defaultActivityCalendarMonths
+        }
+        set {
+            guard Self.activityCalendarMonthRange.contains(newValue) else { return }
+            calendarMonths = newValue
+        }
+    }
     private var logoStyle: ProviderLogoStyle?
     public var providerLogoStyle: ProviderLogoStyle {
         get { logoStyle ?? .official }

@@ -56,6 +56,7 @@ public extension UsageSnapshot {
         }
         return UsageWidgetSnapshot(generatedAt: now, days: days, models: models, accounts: quotas,
                                    glass: settings.appearance(for: .widgets) == .glass,
-                                   darkAppearance: settings.theme?.prefersDark, language: settings.language.locale.identifier)
+                                   darkAppearance: settings.theme(for: .widgets).prefersDark,
+                                   language: settings.language.locale.identifier)
     }
 }

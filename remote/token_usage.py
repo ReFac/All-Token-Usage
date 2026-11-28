@@ -29,7 +29,7 @@ import portable_profiles
 import extended_scan
 import extended_hooks
 
-VERSION = "1.5.6"
+VERSION = "1.5.7"
 NAMES = {
     "codex": "Codex", "claude": "Claude Code", "antigravity": "Antigravity", "grok": "Grok", "cursor": "Cursor",
     "opencode": "OpenCode", "zcode": "ZCode", "kimi": "KIMI", "devin": "Devin", "minimax": "MiniMax",
@@ -1076,13 +1076,20 @@ def argument_parser():
     cmd.add_argument("--json", action="store_true")
     prefs = cmd.add_subparsers(dest="setting")
     for key, values in (("language", ("system", "en", "zh-CN", "english", "simplifiedChinese")),
-                        ("logo-style", ("official", "monochrome")), ("theme", ("dark", "light", "glass", "system")), ("menu-bar", ("on", "off")),
+                        ("logo-style", ("official", "monochrome")), ("menu-bar", ("on", "off")),
                         ("menu-quota", ("on", "off")), ("menu-account-labels", ("on", "off")), ("dock", ("on", "off")), ("price-auto", ("on", "off")),
                         ("update-auto", ("on", "off")), ("menu-label", ("iconOnly", "tokensToday", "spendToday", "spendTotal", "quota")),
                         ("menu-layout", ("compact", "detailed")), ("menu-tab", ("plans", "tokens")), ("menu-trend", ("day", "week", "month", "total")),
                         ("menu-order", ("configured", "mostUsed", "nearestReset", "name"))):
         option = prefs.add_parser(key, help=f"Set {key}")
         option.add_argument("value", choices=values)
+    option = prefs.add_parser("theme", help="Set the main window color scheme")
+    option.add_argument("value", choices=("dark", "light", "glass", "system"), metavar="dark|light|system")
+    option = prefs.add_parser("surface-theme", help="Set the color scheme of the window, menu or widgets")
+    option.add_argument("surface", choices=("app", "menu", "widgets"))
+    option.add_argument("value", choices=("dark", "light", "system"))
+    option = prefs.add_parser("activity-calendar", help="Set the activity calendar to 3–12 months (default: 5)")
+    option.add_argument("value", type=int, choices=range(3, 13), metavar="MONTHS")
     option = prefs.add_parser("polling", help="Set usage and account polling intervals",
                               description='Set polling intervals in minutes, e.g. 4.5 or 4"30. The default is 15 minutes.')
     option.add_argument("provider", type=lambda value: "all" if value.lower() == "all" else provider(value),
@@ -1150,7 +1157,16 @@ def set_preferences(store, args, zh):
             return show_json(config)
         print(("语言" if zh else "Language") + " · " + config["language"])
         print(("提供商图标" if zh else "Provider logos") + " · " + (config.get("logoStyle") or "official"))
-        print(("主题" if zh else "Theme") + " · " + (config.get("theme") or "system"))
+        theme = config.get("theme") or "system"
+        materials = config.get("surfaceAppearance") or {}
+        for surface, value in (("app", theme), ("menu", config.get("menuTheme") or theme),
+                               ("widgets", config.get("widgetTheme") or theme)):
+            material = materials.get(surface, "glass" if theme == "glass" else "standard")
+            print(f"{surface} · {'system' if value == 'glass' else value} / {material}")
+        months = config.get("calendarMonths")
+        if type(months) is not int or months not in range(3, 13):
+            months = 5
+        print(f"活动日历 · {months} 个月" if zh else f"Activity calendar · {months} months")
         for label, key, default in (
             (("Menu bar", "菜单栏"), "showMenuBar", True), (("Dock", "程序坞"), "showDock", True),
             (("Automatic pricing refresh", "自动刷新价格"), "refreshPricesAutomatically", True),
@@ -1247,8 +1263,22 @@ def set_preferences(store, args, zh):
             config["updateManifestURL"] = None if args.value == "off" else args.value
         elif args.setting == "logo-style":
             config["logoStyle"] = args.value
-        elif args.setting == "theme":
-            config["theme"] = args.value
+        elif args.setting in ("theme", "surface-theme"):
+            surface = "app" if args.setting == "theme" else args.surface
+            if surface == "app" and args.value != "glass":
+                previous = config.get("theme") or "system"
+                for key in ("menuTheme", "widgetTheme"):
+                    selected = config.get(key) or previous
+                    config[key] = "system" if selected == "glass" else selected
+                if previous == "glass":
+                    materials = config.get("surfaceAppearance") or {}
+                    for area in ("app", "menu", "widgets"):
+                        materials.setdefault(area, "glass")
+                    config["surfaceAppearance"] = materials
+            key = {"app": "theme", "menu": "menuTheme", "widgets": "widgetTheme"}[surface]
+            config[key] = args.value
+        elif args.setting == "activity-calendar":
+            config["calendarMonths"] = args.value
         else:
             key = {"menu-bar": "showMenuBar", "dock": "showDock", "price-auto": "refreshPricesAutomatically",
                    "update-auto": "installUpdatesAutomatically"}[args.setting]

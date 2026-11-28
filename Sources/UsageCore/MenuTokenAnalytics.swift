@@ -1,7 +1,7 @@
 import Foundation
 
 public struct MenuTokenAnalytics: Sendable {
-    public struct Point: Identifiable, Sendable {
+    public struct Point: Identifiable, Equatable, Sendable {
         public let date: Date
         public let tokens: Int64?
         public let partial: Bool
@@ -29,9 +29,11 @@ public struct MenuTokenAnalytics: Sendable {
         self.calendar = calendar
         let day = calendar.startOfDay(for: now)
         today = day
-        let week = calendar.date(byAdding: .day, value: -6, to: day) ?? day
-        let month = calendar.date(byAdding: .day, value: -29, to: day) ?? day
-        let calendarStart = UsageTimeGrouping.activityYearStart(through: now, calendar: calendar)
+        let week = UsageTimeGrouping.recentDayStart(dayCount: 7, through: day, calendar: calendar)
+        let month = UsageTimeGrouping.recentDayStart(dayCount: 30, through: day, calendar: calendar)
+        let calendarStart = UsageTimeGrouping.activityCalendarStart(
+            months: snapshot.settings.activityCalendarMonths, through: day, calendar: calendar
+        )
         let nextDay = calendar.date(byAdding: .day, value: 1, to: day) ?? now
         let timeGrouping = UsageTimeGrouping(timestamps: [], end: now, calendar: calendar)
 
@@ -42,7 +44,8 @@ public struct MenuTokenAnalytics: Sendable {
         var weeklyRecords: [UsageRecord] = []
         var monthlyRecords: [UsageRecord] = []
 
-        for row in snapshot.records where origin.includes(row) && snapshot.settings.sourcePreference(for: row.provider).mode != .removed {
+        let removed = Set(Provider.allCases.filter { snapshot.settings.sourcePreference(for: $0).mode == .removed })
+        for row in snapshot.records where origin.includes(row) && !removed.contains(row.provider) {
             let tokens = row.tokens.resolvedTotal
             byRange[.total, default: [:]][row.model, default: MeasuredCount()].append(tokens)
             guard let time = row.timestamp, time <= now else { continue }

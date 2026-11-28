@@ -11,6 +11,14 @@ struct DashboardLayoutSettingsView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
+            VStack(alignment: .leading, spacing: 10) {
+                Text(l.text("Activity calendar", "活动日历")).font(.headline)
+                ActivityCalendarSpanPicker(model: model).frame(maxWidth: 320)
+                Text(l.text("Applies to the menu bar and the All Time view in Overview.",
+                            "适用于菜单栏及概览的“全部时间”视图。"))
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            .dashboardPanel()
             appearance
             modules
                 .disabled(!preferences.enabled)

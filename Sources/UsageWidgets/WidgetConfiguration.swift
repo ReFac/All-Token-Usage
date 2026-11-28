@@ -41,11 +41,12 @@ enum WidgetAccent: String, AppEnum {
 }
 
 enum WidgetAppearance: String, AppEnum {
-    case system, light, dark
+    // Keep the existing identifier for widget instances that inherit the app's widget setting.
+    case system, followSystem, light, dark
 
-    static let typeDisplayRepresentation: TypeDisplayRepresentation = "Appearance"
+    static let typeDisplayRepresentation: TypeDisplayRepresentation = "Theme"
     static let caseDisplayRepresentations: [Self: DisplayRepresentation] = [
-        .system: "Use app theme", .light: "Light", .dark: "Dark",
+        .system: "Use widget default", .followSystem: "Follow system", .light: "Light", .dark: "Dark",
     ]
 }
 
@@ -86,7 +87,7 @@ enum WidgetMaterial: String, AppEnum {
     case app, standard, glass
     static let typeDisplayRepresentation: TypeDisplayRepresentation = "Material"
     static let caseDisplayRepresentations: [Self: DisplayRepresentation] = [
-        .app: "Use app setting", .standard: "Standard", .glass: "Liquid Glass",
+        .app: "Use widget default material", .standard: "Standard", .glass: "Liquid Glass",
     ]
 }
 
@@ -105,7 +106,7 @@ struct UsageConfiguration: WidgetOptions {
     @Parameter(title: "Period", default: .week) var period: WidgetPeriod
     @Parameter(title: "CLI") var provider: WidgetProviderEntity?
     @Parameter(title: "Accent", default: .blue) var accent: WidgetAccent
-    @Parameter(title: "Appearance", default: .system) var appearance: WidgetAppearance
+    @Parameter(title: "Theme", default: .system) var appearance: WidgetAppearance
     @Parameter(title: "Material", default: .app) var material: WidgetMaterial
 }
 
@@ -116,7 +117,7 @@ struct ActivityConfiguration: WidgetOptions {
     @Parameter(title: "Period", default: .halfYear) var period: WidgetPeriod
     @Parameter(title: "CLI") var provider: WidgetProviderEntity?
     @Parameter(title: "Accent", default: .blue) var accent: WidgetAccent
-    @Parameter(title: "Appearance", default: .system) var appearance: WidgetAppearance
+    @Parameter(title: "Theme", default: .system) var appearance: WidgetAppearance
     @Parameter(title: "Material", default: .app) var material: WidgetMaterial
 }
 
@@ -127,7 +128,7 @@ struct QuotaConfiguration: WidgetOptions {
     var period: WidgetPeriod { .week }
     @Parameter(title: "CLI") var provider: WidgetProviderEntity?
     @Parameter(title: "Accent", default: .blue) var accent: WidgetAccent
-    @Parameter(title: "Appearance", default: .system) var appearance: WidgetAppearance
+    @Parameter(title: "Theme", default: .system) var appearance: WidgetAppearance
     @Parameter(title: "Material", default: .app) var material: WidgetMaterial
 }
 

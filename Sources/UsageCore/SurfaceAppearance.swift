@@ -11,6 +11,33 @@ public enum SurfaceAppearance: String, CaseIterable, Identifiable, Codable, Send
 }
 
 public extension AppSettings {
+    func theme(for surface: UsageSurface) -> DisplayTheme {
+        let selected: DisplayTheme?
+        switch surface {
+        case .app: selected = theme
+        case .menu: selected = menuTheme ?? theme
+        case .widgets: selected = widgetTheme ?? theme
+        }
+        return selected == .glass ? .system : selected ?? .system
+    }
+
+    mutating func setTheme(_ newTheme: DisplayTheme, for surface: UsageSurface) {
+        guard newTheme != .glass else { return }
+        switch surface {
+        case .app:
+            menuTheme = theme(for: .menu)
+            widgetTheme = theme(for: .widgets)
+            if theme == .glass {
+                for surface in UsageSurface.allCases where appearanceOverride(for: surface) == nil {
+                    setAppearance(.glass, for: surface)
+                }
+            }
+            theme = newTheme
+        case .menu: menuTheme = newTheme
+        case .widgets: widgetTheme = newTheme
+        }
+    }
+
     func appearance(for surface: UsageSurface) -> SurfaceAppearance {
         appearanceOverride(for: surface) ?? (theme == .glass ? .glass : .standard)
     }

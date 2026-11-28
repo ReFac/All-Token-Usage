@@ -4,11 +4,14 @@ import UsageCore
 
 struct SourcesView: View {
     @Bindable var model: UsageAppModel
-    @State private var showAll = false
     @State private var search = ""
     @State private var editing: Provider?
 
     private var l: AppLanguage { model.language }
+    private var showAll: Bool {
+        get { model.interface.showAllSources ?? false }
+        nonmutating set { model.interface.showAllSources = newValue }
+    }
 
     var body: some View {
         let detected = model.snapshot.detectedSources()
@@ -47,7 +50,7 @@ struct SourcesView: View {
                 HStack(spacing: 14) {
                     TextField(l.text("Search the source catalog", "搜索数据源目录"), text: $search)
                         .textFieldStyle(.roundedBorder)
-                    Toggle(l.text("Show all sources", "显示全部数据源"), isOn: $showAll)
+                    Toggle(l.text("Show all sources", "显示全部数据源"), isOn: Binding(get: { showAll }, set: { showAll = $0 }))
                         .toggleStyle(.switch)
                         .fixedSize()
                 }

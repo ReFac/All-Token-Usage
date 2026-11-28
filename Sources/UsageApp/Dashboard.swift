@@ -2,7 +2,7 @@ import Charts
 import SwiftUI
 import UsageCore
 
-enum DashboardPage: String, CaseIterable, Hashable {
+enum DashboardPage: String, CaseIterable, Codable, Hashable {
     case overview, conversations, models, sources, settings
 
     var icon: String {
@@ -33,12 +33,34 @@ struct DashboardView: View {
     @State private var widgetQuotaOpen: UUID?
     @State private var widgetPeriodOverride = false
     @State private var widgetHostOverride = false
-    @State private var provider: Provider?
+    @State private var widgetProviderOverride: WidgetNavigation?
     @State private var search = ""
-    @State private var selectedConversation: ConversationKey?
-    @State private var historyProject: HistoryProjectKey?
-    @State private var collapsedProjects: Set<HistoryProjectKey> = []
-    @State private var expandedModelCosts: Set<Provider?> = []
+
+    private var provider: Provider? {
+        get {
+            let selected = if let destination = widgetProviderOverride { destination.provider } else { model.interface.dashboardProvider }
+            return selected.flatMap { model.settings.sourcePreference(for: $0).mode == .removed ? nil : $0 }
+        }
+        nonmutating set {
+            widgetProviderOverride = nil
+            model.interface.dashboardProvider = newValue
+        }
+    }
+    private var providerSelection: Binding<Provider?> {
+        Binding(get: { provider }, set: { provider = $0 })
+    }
+    private var selectedConversation: ConversationKey? {
+        get { model.interface.conversation }
+        nonmutating set { model.interface.conversation = newValue }
+    }
+    private var historyProject: HistoryProjectKey? {
+        get { model.interface.historyProject }
+        nonmutating set { model.interface.historyProject = newValue }
+    }
+    private var collapsedProjects: Set<HistoryProjectKey> {
+        get { model.interface.collapsedProjects ?? [] }
+        nonmutating set { model.interface.collapsedProjects = newValue.isEmpty ? nil : newValue }
+    }
 
     private var l: AppLanguage { model.language }
     private var filters: DashboardFilters { model.settings.dashboardFilters ?? DashboardFilters() }
@@ -47,12 +69,7 @@ struct DashboardView: View {
         if widgetPeriodOverride || (filters.window == .custom && customRange == nil) { return .all }
         return filters.window
     }
-    private var origin: UsageOrigin {
-        if widgetHostOverride { return .local }
-        let saved = filters.origin
-        guard case .remote = saved else { return saved }
-        return saved.available(in: remoteOrigins)
-    }
+    private var origin: UsageOrigin { widgetHostOverride ? .local : filters.origin }
     private var from: Date? { window == .custom ? customRange?.start : window.since }
     private var until: Date? { window == .custom ? customRange?.end : nil }
     private var chartEnd: Date { until.map { $0.addingTimeInterval(-0.001) } ?? Date() }
@@ -65,6 +82,7 @@ struct DashboardView: View {
         let since = from
         let end = until
         let host = origin
+        let provider = self.provider
         let hasRemoved = model.settings.sourceOptions?.values.contains { $0.mode == .removed } == true
         if !hasRemoved, provider == nil, host == .all, since == nil, end == nil { return model.snapshot.records }
         return model.snapshot.records.filter { record in
@@ -76,7 +94,12 @@ struct DashboardView: View {
         }
     }
 
-    private var remoteOrigins: [String] { model.snapshot.remoteOrigins }
+    private var remoteOrigins: [String] {
+        var hosts = Set(model.snapshot.remoteOrigins)
+        hosts.formUnion(model.settings.remoteHosts.map(\.destination))
+        if case .remote(let host) = filters.origin { hosts.insert(host) }
+        return hosts.sorted()
+    }
 
     private func saveFilters(_ update: (inout DashboardFilters) -> Void) {
         var selection = filters
@@ -100,10 +123,13 @@ struct DashboardView: View {
     }
 
     private var providerChoices: [Provider] {
-        if model.page == .overview {
-            return model.settings.activeSources(in: model.snapshot, matchingOrigin: origin.includes)
+        var choices = if model.page == .overview {
+            model.settings.activeSources(in: model.snapshot, matchingOrigin: origin.includes)
+        } else {
+            usageProviders
         }
-        return usageProviders
+        if let provider, !choices.contains(provider) { choices.append(provider) }
+        return choices
     }
 
     private var layoutScope: DashboardLayoutScope { provider == nil ? .overall : .provider }
@@ -162,9 +188,9 @@ struct DashboardView: View {
                         .pickerStyle(.menu)
                         .labelsHidden()
                         if model.page == .overview {
-                            ProviderOrderPicker(model: model, providers: providerChoices, selection: $provider)
+                            ProviderOrderPicker(model: model, providers: providerChoices, selection: providerSelection)
                         } else {
-                            Picker(l.text("CLI", "CLI"), selection: $provider) {
+                            Picker(l.text("CLI", "CLI"), selection: providerSelection) {
                                 Text(l.text("All CLIs", "所有 CLI")).tag(Provider?.none)
                                 ForEach(providerChoices) { item in Text(item.name).tag(Optional(item)) }
                             }
@@ -206,22 +232,14 @@ struct DashboardView: View {
             if page != .overview {
                 widgetPeriodOverride = false
                 widgetHostOverride = false
-            }
-        }
-        .onChange(of: providerChoices) { _, choices in
-            if (model.page == .overview || model.page == .conversations || model.page == .models),
-               let provider, !choices.contains(provider) {
-                self.provider = nil
+                widgetProviderOverride = nil
             }
         }
         .onChange(of: model.widgetDestination?.id, initial: true) { _, _ in
             guard let destination = model.widgetDestination else { return }
-            provider = destination.provider
+            widgetProviderOverride = destination
             widgetHostOverride = true
             widgetPeriodOverride = true
-            search = ""
-            selectProject(nil)
-            selectedConversation = nil
             widgetQuotaOpen = destination.quota ? destination.id : nil
             model.widgetDestination = nil
         }
@@ -322,7 +340,10 @@ struct DashboardView: View {
     }
 
     private func dailyUsage(_ events: [UsageRecord]) -> some View {
-        ProviderDailyChart(records: events, language: l, start: from, end: chartEnd, hourly: customSingleDay)
+        let end = chartEnd
+        let start = window == .all ? UsageTimeGrouping.recentDayStart(dayCount: 30, through: end) : from
+        return ProviderDailyChart(records: events, language: l, start: start, end: end, hourly: customSingleDay,
+                                  preferences: $model.interface.dailyUsage, showsLastThirtyDays: window == .all)
             .id(window == .custom ? customRange : nil)
     }
 
@@ -412,17 +433,18 @@ struct DashboardView: View {
     }
 
     private var modelCostExpansion: Binding<Bool> {
-        let scope = provider
-        return Binding(
-            get: { expandedModelCosts.contains(scope) },
-            set: { expanded in
-                if expanded {
-                    expandedModelCosts.insert(scope)
-                } else {
-                    expandedModelCosts.remove(scope)
-                }
-            }
-        )
+        guard let provider else {
+            return Binding(
+                get: { model.interface.expandedAllModelCosts == true },
+                set: { model.interface.expandedAllModelCosts = $0 }
+            )
+        }
+        return Binding(get: { model.interface.expandedProviderModelCosts?.contains(provider) == true }, set: { expanded in
+            var providers = model.interface.expandedProviderModelCosts ?? []
+            if expanded { providers.insert(provider) }
+            else { providers.remove(provider) }
+            model.interface.expandedProviderModelCosts = providers.isEmpty ? nil : providers
+        })
     }
 
     private func overallOverview(_ events: [UsageRecord], summary: UsageSummary) -> some View {
@@ -455,7 +477,8 @@ struct DashboardView: View {
         case .custom where customSingleDay: .hours
         case .all, .custom: .calendar
         }
-        return DailyHeatmap(records: events, language: l, since: from, through: chartEnd, layout: layout)
+        let months = window == .custom ? AppSettings.activityCalendarMonthRange.upperBound : model.settings.activityCalendarMonths
+        return DailyHeatmap(records: events, language: l, since: from, through: chartEnd, layout: layout, months: months)
     }
 
     private func activitySummary(_ events: [UsageRecord]) -> some View {
@@ -756,7 +779,7 @@ struct DashboardView: View {
                 ContentUnavailableView(l.text("No conversations found", "未找到对话"), systemImage: "bubble.left.and.bubble.right")
                     .frame(maxHeight: .infinity)
             } else {
-                List(selection: $selectedConversation) {
+                List(selection: $model.interface.conversation) {
                     ForEach(visible) { project in
                         projectHeader(project)
                             .listRowSeparator(.hidden)
@@ -1187,7 +1210,7 @@ private struct ProviderCardData: Identifiable {
     }
 }
 
-private enum TokenSeries: String, CaseIterable, Identifiable {
+enum TokenSeries: String, CaseIterable, Codable, Identifiable {
     case input, output, cache, reasoning
 
     var id: Self { self }
@@ -1237,17 +1260,28 @@ private struct ProviderDailyChart: View {
     let language: AppLanguage
     let start: Date?
     let end: Date
-    @State private var hourly: Bool
-    @State private var visible: Set<TokenSeries> = Set(TokenSeries.allCases)
+    let showsLastThirtyDays: Bool
+    @State private var localPreferences = DailyUsagePreferences()
+    private let preferences: Binding<DailyUsagePreferences>?
+    private let initialHourly: Bool
     @Environment(\.compactDashboardSections) private var compact
 
-    init(records: [UsageRecord], language: AppLanguage, start: Date? = nil, end: Date = Date(), hourly: Bool = false) {
+    init(
+        records: [UsageRecord], language: AppLanguage, start: Date? = nil, end: Date = Date(), hourly: Bool = false,
+        preferences: Binding<DailyUsagePreferences>? = nil, showsLastThirtyDays: Bool = false
+    ) {
         self.records = records
         self.language = language
         self.start = start
         self.end = end
-        _hourly = State(initialValue: hourly)
+        self.preferences = preferences
+        self.showsLastThirtyDays = showsLastThirtyDays
+        initialHourly = hourly
     }
+
+    private var selection: Binding<DailyUsagePreferences> { preferences ?? $localPreferences }
+    private var hourly: Bool { selection.wrappedValue.hourly ?? initialHourly }
+    private var visible: Set<TokenSeries> { selection.wrappedValue.visible ?? Set(TokenSeries.allCases) }
 
     private struct Segment: Identifiable {
         let interval: DateInterval
@@ -1258,11 +1292,13 @@ private struct ProviderDailyChart: View {
     }
 
     private func segments(in grouping: UsageTimeGrouping) -> [Segment] {
+        let visible = visible
         let selectedSeries = TokenSeries.allCases.filter { visible.contains($0) }
+        let granularity: UsageTimeGrouping.Granularity = hourly ? .hour : .day
         var usage: [DateInterval: [TokenSeries: Double]] = [:]
         for record in records {
             guard let timestamp = record.timestamp,
-                  let interval = grouping.interval(containing: timestamp, granularity: hourly ? .hour : .day) else { continue }
+                  let interval = grouping.interval(containing: timestamp, granularity: granularity) else { continue }
             for series in selectedSeries {
                 if let count = series.count(record.tokens), count > 0 {
                     usage[interval, default: [:]][series, default: 0] += count
@@ -1281,7 +1317,8 @@ private struct ProviderDailyChart: View {
     }
 
     var body: some View {
-        let grouping = UsageTimeGrouping(timestamps: records.compactMap(\.timestamp), start: start, end: end)
+        let timestamps = start == nil ? records.compactMap(\.timestamp) : []
+        let grouping = UsageTimeGrouping(timestamps: timestamps, start: start, end: end)
         let values = segments(in: grouping)
         let singleDay = grouping.domain.end == Calendar.current.dateInterval(of: .day, for: grouping.domain.start)?.end
         let hourTicks = hourly ? grouping.hoursOfSingleDay.enumerated().compactMap { index, interval in
@@ -1290,8 +1327,15 @@ private struct ProviderDailyChart: View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
                 Text(hourly ? language.text("Hourly token usage", "每小时 Token 用量") : language.text("Daily token usage", "每日 Token 用量")).font(.headline)
+                if showsLastThirtyDays {
+                    Text(language.text("Last 30 days", "最近 30 天"))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
                 Spacer()
-                Picker(language.text("Group by", "汇总粒度"), selection: $hourly) {
+                Picker(language.text("Group by", "汇总粒度"), selection: Binding(
+                    get: { hourly }, set: { selection.wrappedValue.hourly = $0 }
+                )) {
                     Text(language.text("Day", "天")).tag(false)
                     Text(language.text("Hour", "小时")).tag(true)
                 }.pickerStyle(.segmented).labelsHidden().fixedSize()
@@ -1362,8 +1406,10 @@ private struct ProviderDailyChart: View {
     private func seriesToggle(_ series: TokenSeries) -> some View {
         let selected = visible.contains(series)
         return Button {
-            if selected { visible.remove(series) }
-            else { visible.insert(series) }
+            var enabled = visible
+            if selected { enabled.remove(series) }
+            else { enabled.insert(series) }
+            selection.wrappedValue.visible = enabled
         } label: {
             HStack(spacing: 6) {
                 Circle().fill(selected ? series.color : .clear)
@@ -1392,6 +1438,7 @@ private struct DailyHeatmap: View {
     let since: Date?
     let through: Date
     let layout: Layout
+    let months: Int
     @State private var selected: ActivityPeriod?
 
     private struct ActivityPeriod: Identifiable {
@@ -1402,8 +1449,8 @@ private struct DailyHeatmap: View {
     var body: some View {
         let calendar = Calendar.current
         let today = calendar.startOfDay(for: through)
-        let yearStart = UsageTimeGrouping.activityYearStart(through: through, calendar: calendar)
-        let earliest = min(today, max(yearStart, since.map { calendar.startOfDay(for: $0) } ?? yearStart))
+        let calendarStart = UsageTimeGrouping.activityCalendarStart(months: months, through: through, calendar: calendar)
+        let earliest = min(today, max(calendarStart, since.map { calendar.startOfDay(for: $0) } ?? calendarStart))
         let grouping = UsageTimeGrouping(timestamps: [], start: earliest, end: through, calendar: calendar)
         let activity = grouping.activity(in: records, granularity: layout == .hours ? .hour : .day)
         let maximum = activity.values.lazy.filter { !$0.overflowed }.map(\.sum).max() ?? 0
@@ -1584,9 +1631,17 @@ private struct ActivityCalendarGrid: View {
             let width = weeks < 8 ? min(proxy.size.width, CGFloat(weeks) * 32) : proxy.size.width
             let grid = ActivityCalendarGeometry(width: width, weeks: weeks, headerHeight: headerHeight,
                                                 rowHeight: rowHeight, rowGap: spacing, maximumColumnGap: spacing)
-            Canvas { context, size in
-                draw(context, size: size, grid: grid, through: last)
-            }
+            Tiles(calendar: calendar, language: language, first: first, earliest: earliest,
+                  levels: levels, grid: grid, last: last)
+                .equatable()
+                .overlay {
+                    if let highlight = hovered ?? (focused ? focusedDay ?? today : nil),
+                       let index = calendar.dateComponents([.day], from: first, to: highlight).day, (0...last).contains(index) {
+                        Path(roundedRect: grid.frame(at: index), cornerRadius: 2)
+                            .stroke(Color.primary.opacity(0.55), lineWidth: 0.8)
+                            .allowsHitTesting(false)
+                    }
+                }
             .frame(width: width)
             .contentShape(Rectangle())
             .gesture(SpatialTapGesture().onEnded { value in
@@ -1598,7 +1653,9 @@ private struct ActivityCalendarGrid: View {
             })
             .onContinuousHover { phase in
                 switch phase {
-                case .active(let location): hovered = day(at: location, in: grid)
+                case .active(let location):
+                    let next = day(at: location, in: grid)
+                    if hovered != next { hovered = next }
                 case .ended: hovered = nil
                 }
             }
@@ -1651,30 +1708,39 @@ private struct ActivityCalendarGrid: View {
         focusedDay = min(today, max(earliest, next))
     }
 
-    private func draw(_ context: GraphicsContext, size: CGSize, grid: ActivityCalendarGeometry, through last: Int) {
-        var paths = [Path](repeating: Path(), count: 5)
-        let month = Date.FormatStyle.dateTime.month(.abbreviated).locale(language.locale)
-        var nextLabel = 0.0
-        for index in 0...last {
-            guard let date = date(at: index) else { continue }
-            let rect = grid.frame(at: index)
-            if index.isMultiple(of: 7), index == 0 || calendar.component(.day, from: date) <= 7 {
-                let caption = context.resolve(Text(date.formatted(month)).font(.caption2).foregroundStyle(.secondary))
-                let width = caption.measure(in: size).width
-                let x = min(rect.minX, max(0, size.width - width))
-                if x >= nextLabel {
-                    context.draw(caption, at: CGPoint(x: x, y: 0), anchor: .topLeading)
-                    nextLabel = x + width + 3
+    private struct Tiles: View, Equatable {
+        let calendar: Calendar
+        let language: AppLanguage
+        let first: Date
+        let earliest: Date
+        let levels: [Date: Int]
+        let grid: ActivityCalendarGeometry
+        let last: Int
+
+        var body: some View {
+            Canvas { context, size in
+                var paths = [Path](repeating: Path(), count: 5)
+                let month = Date.FormatStyle.dateTime.month(.abbreviated).locale(language.locale)
+                var nextLabel = 0.0
+                for index in 0...last {
+                    guard let date = calendar.date(byAdding: .day, value: index, to: first) else { continue }
+                    let rect = grid.frame(at: index)
+                    if index.isMultiple(of: 7), index == 0 || calendar.component(.day, from: date) <= 7 {
+                        let caption = context.resolve(Text(date.formatted(month)).font(.caption2).foregroundStyle(.secondary))
+                        let width = caption.measure(in: size).width
+                        let x = min(rect.minX, max(0, size.width - width))
+                        if x >= nextLabel {
+                            context.draw(caption, at: CGPoint(x: x, y: 0), anchor: .topLeading)
+                            nextLabel = x + width + 3
+                        }
+                    }
+                    guard date >= earliest else { continue }
+                    paths[levels[date, default: 0]].addRoundedRect(in: rect, cornerSize: CGSize(width: 2, height: 2))
+                }
+                for (level, path) in paths.enumerated() where !path.isEmpty {
+                    context.fill(path, with: .color(ActivityCalendarGrid.color(level: level)))
                 }
             }
-            guard date >= earliest else { continue }
-            paths[levels[date, default: 0]].addRoundedRect(in: rect, cornerSize: CGSize(width: 2, height: 2))
-        }
-        for (level, path) in paths.enumerated() { context.fill(path, with: .color(Self.color(level: level))) }
-        if let highlight = hovered ?? (focused ? focusedDay ?? today : nil),
-           let index = calendar.dateComponents([.day], from: first, to: highlight).day, (0...last).contains(index) {
-            let path = Path(roundedRect: grid.frame(at: index), cornerRadius: 2)
-            context.stroke(path, with: .color(.primary.opacity(0.55)), lineWidth: 0.8)
         }
     }
 

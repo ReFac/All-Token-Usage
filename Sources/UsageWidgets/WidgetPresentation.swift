@@ -124,8 +124,8 @@ struct WidgetPalette {
     let dark: Bool
     let accent: Color
 
-    init(appearance: WidgetAppearance, accent: WidgetAccent, system: ColorScheme) {
-        dark = appearance == .dark || (appearance == .system && system == .dark)
+    init(accent: WidgetAccent, scheme: ColorScheme) {
+        dark = scheme == .dark
         self.accent = switch accent {
         case .blue: dark ? Color(red: 77 / 255, green: 170 / 255, blue: 252 / 255) : Color(red: 0.15, green: 0.39, blue: 0.82)
         case .mint: dark ? Color(red: 0.31, green: 0.86, blue: 0.73) : Color(red: 0.05, green: 0.53, blue: 0.44)

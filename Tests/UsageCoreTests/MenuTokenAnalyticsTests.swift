@@ -31,7 +31,8 @@ import Testing
     #expect(today.cost.estimatedUSD == 0)
     #expect(week.total.sum == 200)
     #expect(week.cost.estimatedUSD == 1)
-    #expect(details.activity.count == 365)
+    #expect(details.activity.count == 153)
+    #expect(details.activity.first?.date == formatter.date(from: "2026-06-29T16:00:00Z"))
     #expect(details.activity.last?.tokens == 110)
     #expect(details.activity.dropLast().last?.tokens == 90)
     #expect(details.trends[.day]?.count == 24)
@@ -105,6 +106,7 @@ import Testing
     let first = try #require(formatter.date(from: "2023-03-01T00:00:00Z"))
     let today = calendar.startOfDay(for: now)
     var snapshot = UsageSnapshot()
+    snapshot.settings.activityCalendarMonths = 12
     snapshot.records = [
         UsageRecord(provider: .codex, conversationID: "old", eventID: "old", model: "fixture",
                     timestamp: first.addingTimeInterval(-1), tokens: TokenCounts(total: 10)),
@@ -121,6 +123,28 @@ import Testing
     let previous = try #require(calendar.date(byAdding: .day, value: -1, to: now))
     let withoutLeapDay = MenuTokenAnalytics(snapshot: snapshot, now: previous, calendar: calendar)
     #expect(withoutLeapDay.activity.count == 365)
+}
+
+@Test func threeMonthActivityExcludesOlderDaysWithoutChangingAllTimeTrend() throws {
+    var calendar = Calendar(identifier: .gregorian)
+    calendar.timeZone = .gmt
+    let formatter = ISO8601DateFormatter()
+    let now = try #require(formatter.date(from: "2026-11-29T18:00:00Z"))
+    let first = try #require(formatter.date(from: "2026-08-30T00:00:00Z"))
+    var snapshot = UsageSnapshot()
+    snapshot.settings.activityCalendarMonths = 3
+    snapshot.records = [
+        UsageRecord(provider: .codex, conversationID: "old", eventID: "old", model: "fixture",
+                    timestamp: first.addingTimeInterval(-1), tokens: TokenCounts(total: 10)),
+        UsageRecord(provider: .codex, conversationID: "new", eventID: "new", model: "fixture",
+                    timestamp: first, tokens: TokenCounts(total: 20)),
+    ]
+    let analytics = MenuTokenAnalytics(snapshot: snapshot, now: now, calendar: calendar)
+    #expect(analytics.activity.count == 92)
+    #expect(analytics.activity.first?.date == first)
+    #expect(analytics.activity.compactMap(\.tokens) == [20])
+    #expect(analytics.trends[.total]?.compactMap(\.tokens).reduce(0, +) == 30)
+    #expect(analytics.models[.total]?.first?.tokens == 30)
 }
 
 @Test func menuOrderAndTokenSectionsStayIndependentOfDashboardPreferences() throws {
