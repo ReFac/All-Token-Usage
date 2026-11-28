@@ -170,6 +170,14 @@ struct ProviderCardHandle: View {
             }
         }
 
+        override func keyDown(with event: NSEvent) {
+            if start != nil, event.charactersIgnoringModifiers == "\u{1b}" {
+                cancelOperation(nil)
+            } else {
+                super.keyDown(with: event)
+            }
+        }
+
         override func cancelOperation(_ sender: Any?) {
             start = nil
             lifted = false
