@@ -4,9 +4,9 @@ import Darwin
 import Foundation
 
 public enum GitHubUpdates {
-    public static let releasesURL = URL(string: "https://github.com/ReFac/Clis-Token-Usage/releases")!
+    private static let repository = "ReFac/All-Token-Usage"
+    public static let releasesURL = URL(string: "https://github.com/\(repository)/releases")!
     static let signingPublicKey = "DSSB65hsVNP2FnR26cKjM1pV00EjOKNM0/6hhMoUFzM="
-    private static let repository = "ReFac/Clis-Token-Usage"
     private static let metadataURL = URL(string: "https://api.github.com/repos/\(repository)/releases/latest")!
     private static let bundleIdentifier = "io.github.clis-token-usage"
     private static let appName = "CLIs Token Usage.app"

@@ -90,8 +90,9 @@ DEFAULTS = {
 }
 MENU_DEFAULTS = {"label": "quota", "density": "compact", "measure": "used", "order": "configured"}
 RUNTIME_FILES = ("token_usage_agent.py", "token_usage.py", "portable_accounts.py", "portable_profiles.py", "extended_scan.py", "extended_logs.py", "extended_sqlite.py", "extended_hooks.py", "lmstudio_reader.py")
-GITHUB = "https://github.com/ReFac/Clis-Token-Usage"
-GITHUB_RELEASE = "https://api.github.com/repos/ReFac/Clis-Token-Usage/releases/latest"
+GITHUB_REPOSITORY = "ReFac/All-Token-Usage"
+GITHUB = f"https://github.com/{GITHUB_REPOSITORY}"
+GITHUB_RELEASE = f"https://api.github.com/repos/{GITHUB_REPOSITORY}/releases/latest"
 SERVER_ASSET = "Clis-Token-Usage-server.zip"
 SIGNING_PUBLIC_KEY = "DSSB65hsVNP2FnR26cKjM1pV00EjOKNM0/6hhMoUFzM="
 

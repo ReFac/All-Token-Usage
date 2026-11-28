@@ -15,7 +15,7 @@ import Testing
     let parsed = try GitHubUpdates.parseRelease(data, currentVersion: "1.0.0")
     let release = try #require(parsed)
     #expect(release.version == "1.1.0")
-    #expect(release.url.absoluteString == "https://github.com/ReFac/Clis-Token-Usage/releases/tag/v1.1.0")
+    #expect(release.url.absoluteString == "https://github.com/ReFac/All-Token-Usage/releases/tag/v1.1.0")
     #expect(release.canInstallDesktop)
     #expect(try GitHubUpdates.parseRelease(data, currentVersion: "1.1.0") == nil)
     #expect(try GitHubUpdates.parseRelease(data, currentVersion: "1.10.0") == nil)

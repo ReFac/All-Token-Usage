@@ -112,7 +112,7 @@ ditto -c -k --keepParent "$staging/Clis-Token-Usage-server" "$staging/Clis-Token
 release_version="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' Packaging/Info.plist)"
 tag="v$release_version"
 test "$(CFFIXED_USER_HOME="$staging" "$products/token-usage" --version)" = "token-usage $release_version"
-repo="${GITHUB_REPOSITORY:-ReFac/Clis-Token-Usage}"
+repo="${GITHUB_REPOSITORY:-ReFac/All-Token-Usage}"
 cat > "$staging/update.json" <<MANIFEST
 {
   "version": "$release_version",

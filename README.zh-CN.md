@@ -1,4 +1,4 @@
-# Clis-Token-Usage
+# All-Token-Usage
 
 [English](README.md)
 
@@ -6,7 +6,7 @@
 
 ## 安装
 
-从 [GitHub Releases](https://github.com/ReFac/Clis-Token-Usage/releases/latest) 下载对应版本。
+从 [GitHub Releases](https://github.com/ReFac/All-Token-Usage/releases/latest) 下载对应版本。
 
 - **macOS 完整版**支持 macOS 26 及以上、Apple Silicon。解压 `Clis-Token-Usage-macOS-arm64.zip`，将应用放入「应用程序」并打开。首次启动会安装 `~/.local/bin/token-usage`。
 - **Terminal 版**也支持 macOS 26 及以上、Apple Silicon。解压 `Clis-Token-Usage-terminal-macOS-arm64.zip`，将 `token-usage` 安装到 `~/.local/bin`，可用 `token-usage help` 查看命令。

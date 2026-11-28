@@ -1,4 +1,4 @@
-# Clis-Token-Usage
+# All-Token-Usage
 
 [简体中文](README.zh-CN.md)
 
@@ -6,7 +6,7 @@ A local macOS dashboard and Terminal tool for tracking AI CLI token usage by con
 
 ## Install
 
-Download the archive for your edition from [GitHub Releases](https://github.com/ReFac/Clis-Token-Usage/releases/latest). The desktop and Terminal editions require macOS 26 or later on Apple silicon.
+Download the archive for your edition from [GitHub Releases](https://github.com/ReFac/All-Token-Usage/releases/latest). The desktop and Terminal editions require macOS 26 or later on Apple silicon.
 
 ### Desktop
 

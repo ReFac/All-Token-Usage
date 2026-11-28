@@ -44,7 +44,7 @@ Each entry below gives a CLI source ID and the usage files it reads. Paths start
 
 - **OpenCode (`opencode`)** reads its SQLite databases and legacy JSON storage under `$XDG_DATA_HOME/opencode`. **Kilo CLI (`kilo-cli`), Mimo Code (`mimo`), DuMate (`dumate`)** read their own OpenCode-family SQLite stores. ／ OpenCode 读取自身的 SQLite 和旧版 JSON 用量。Kilo CLI、Mimo Code 和 DuMate 读取各自的 OpenCode 系列数据库。
 - **Antigravity (`antigravity`)** reads measured generations in supported `~/.gemini/antigravity*` conversation databases and transcript logs. **ZCode (`zcode`)** reads `~/.zcode/cli/db/db.sqlite` and model-I/O rollouts. ／ Antigravity 读取受支持的会话数据库和会话日志；ZCode 读取 CLI 数据库和模型 I/O 日志。
-- **Cursor (`cursor`)** discovers IDE chat metadata in local workspace data. Measured tokens come from supported Cursor hooks, structured CLI output piped into `token-usage capture cursor`, or authorized telemetry exports. Account-wide usage stays separate when the dashboard lacks conversation IDs. ／ Cursor 可发现本地 IDE 会话。实测 Token 来自受支持的 Hook、传入 `token-usage capture cursor` 的结构化 CLI 输出，或授权的遥测导出。缺少会话 ID 的账户级用量会单独显示。[Cursor usage setup / Cursor 用量设置](https://github.com/ReFac/Clis-Token-Usage/blob/main/docs/cursor-usage.md)
+- **Cursor (`cursor`)** discovers IDE chat metadata in local workspace data. Measured tokens come from supported Cursor hooks, structured CLI output piped into `token-usage capture cursor`, or authorized telemetry exports. Account-wide usage stays separate when the dashboard lacks conversation IDs. ／ Cursor 可发现本地 IDE 会话。实测 Token 来自受支持的 Hook、传入 `token-usage capture cursor` 的结构化 CLI 输出，或授权的遥测导出。缺少会话 ID 的账户级用量会单独显示。[Cursor usage setup / Cursor 用量设置](https://github.com/ReFac/All-Token-Usage/blob/main/docs/cursor-usage.md)
 - **Kiro (`kiro`)** reads linked editor and CLI SQLite records and supported `~/.kiro/sessions` history. The recorded session must contain token measurements. ／ 读取可关联的编辑器和 CLI SQLite 记录及受支持的会话历史。会话需含实测 Token。
 - **GitHub Copilot App / CLI (`copilot`)** reads the local `~/.copilot/session-store.db` and `data.db`. **GitHub Copilot Chat / Legacy CLI (`copilot-chat`)** reads explicit local OTel usage exports, including a file selected through `COPILOT_OTEL_FILE_EXPORTER_PATH`. ／ App 和 CLI 读取本地 SQLite；Chat 和旧版 CLI 读取显式写出的本地 OpenTelemetry 文件。
 - **Kilo Code (`kilocode`), Roo Code (`roocode`)** read per-message usage in the corresponding editor extension's `globalStorage/.../tasks/*/ui_messages.json`. ／ 从各自编辑器扩展的任务消息文件中读取逐条用量。
@@ -70,7 +70,7 @@ For **TRAE International**, supply your authorized 64-digit hexadecimal SQLCiphe
 
 Hooks are opt-in. They request an earlier scan from the running collector. Windows can add supported WSL sources by selecting a distribution and Linux user or supplying a WSL home path. For the supported hook IDs, configuration details, WSL commands, and Qoder credit behavior, see the integration guide.
 
-Hook 需主动启用，用于提醒正在运行的采集器尽早扫描。Windows 可指定发行版和 Linux 用户来添加受支持的 WSL 来源，也可直接指定 WSL 主目录。支持 Hook 的工具、配置方法、WSL 命令和 Qoder 额度说明详见集成指南。[Source integrations / 来源集成指南](https://github.com/ReFac/Clis-Token-Usage/blob/main/docs/source-integrations.md)
+Hook 需主动启用，用于提醒正在运行的采集器尽早扫描。Windows 可指定发行版和 Linux 用户来添加受支持的 WSL 来源，也可直接指定 WSL 主目录。支持 Hook 的工具、配置方法、WSL 命令和 Qoder 额度说明详见集成指南。[Source integrations / 来源集成指南](https://github.com/ReFac/All-Token-Usage/blob/main/docs/source-integrations.md)
 
 A missing model is shown as unknown where the file provides only a measured session total. The collector accepts exact recorded token counts; older formats can omit cache, reasoning, or per-model fields.
 
