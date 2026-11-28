@@ -3,3 +3,15 @@
 The updater pins the publisher's Ed25519 public key. The default private key path is `~/Library/Application Support/Clis-Token-Usage Release Signing/ed25519.key`. Keep the signing key and its backup outside the checkout. A release machine can supply an explicit location using `RELEASE_SIGNING_KEY_PATH`.
 
 Run `RELEASE_REQUIRE_SIGNATURE=1 ./Scripts/package.sh` to produce updateable archives. Each edition archive has a Base64 `.zip.sig` sidecar. Upload all edition archives with their signatures, the manifest, and `SHA256SUMS.txt` to the same public stable GitHub Release. Use a `vMAJOR.MINOR.PATCH` tag that matches the packaged version.
+
+## Apple signing for the desktop and widgets
+
+On a Mac with a Developer ID Application identity and credentials saved with Apple's notarytool, set the identity name and Keychain profile before packaging.
+
+```sh
+SIGNING_IDENTITY='Developer ID Application: Your Organization (TEAMID)' \
+NOTARYTOOL_PROFILE='release-notary' \
+RELEASE_REQUIRE_SIGNATURE=1 ./Scripts/package.sh
+```
+
+The build signs the native executables, bundled scanner libraries, widget extension and host. It submits the app to Apple, staples the accepted ticket and checks Gatekeeper before producing the final signed archive. The host and extension use a shared, team-prefixed app group. After installing a distribution build, verify the five layouts in the macOS widget gallery. [Apple's guide to notarization](https://developer.apple.com/documentation/security/notarizing-macos-software-before-distribution)

@@ -2,6 +2,10 @@
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
+if [[ -n "${NOTARYTOOL_PROFILE:-}" && -z "${SIGNING_IDENTITY:-}" ]]; then
+    echo "Set SIGNING_IDENTITY to a Developer ID Application identity when using NOTARYTOOL_PROFILE." >&2
+    exit 1
+fi
 if [[ "$(uname -m)" != arm64 ]]; then
     echo 'Build the macOS editions on Apple silicon.' >&2
     exit 1
@@ -87,6 +91,13 @@ else
     codesign --force --sign - "$app"
 fi
 codesign --verify --deep --strict "$app"
+if [[ -n "${NOTARYTOOL_PROFILE:-}" ]]; then
+    ditto -c -k --keepParent "$app" "$staging/notary-submission.zip"
+    xcrun notarytool submit "$staging/notary-submission.zip" --keychain-profile "$NOTARYTOOL_PROFILE" --wait
+    xcrun stapler staple "$app"
+    xcrun stapler validate "$app"
+    spctl --assess --type execute "$app"
+fi
 ditto -c -k --keepParent "$app" "$staging/Clis-Token-Usage-macOS-arm64.zip"
 cp "$app/Contents/Resources/RemoteAgent/token-usage-scan" "$staging/Terminal/RemoteAgent/"
 cp "$app/Contents/Resources/token-usage" "$staging/Terminal/token-usage"

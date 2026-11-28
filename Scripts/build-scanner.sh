@@ -15,8 +15,12 @@ else
     runner=(env "PATH=$scratch/env/bin:$PATH")
 fi
 cd "$scratch"
-"${runner[@]}" python -m PyInstaller --clean --noconfirm --onefile --name token-usage-scan \
-    --paths "$repository/remote" --hidden-import compression.zstd --distpath "$output" "$repository/remote/extended_scan.py"
+bundler=(python -m PyInstaller --clean --noconfirm --onefile --name token-usage-scan)
+if [[ -n "${SIGNING_IDENTITY:-}" ]]; then
+    bundler+=(--codesign-identity "$SIGNING_IDENTITY")
+fi
+"${runner[@]}" "${bundler[@]}" --paths "$repository/remote" --hidden-import compression.zstd \
+    --distpath "$output" "$repository/remote/extended_scan.py"
 "${runner[@]}" python - "$output" <<'PY'
 import importlib.metadata
 from pathlib import Path

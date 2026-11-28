@@ -36,7 +36,10 @@ xcrun --sdk macosx swiftc -frontend -c -swift-version 6 -module-name UsageWidget
     -emit-const-values-path "$metadata/UsageWidgets.swiftconstvalues" \
     -o "$metadata/UsageWidgets.o" "${sources[@]}"
 test -s "$metadata/UsageWidgets.swiftconstvalues"
+# Match Xcode's app-extension entry point and keep the Swift WidgetBundle main
+# available for WidgetKit to load.
 xcrun --sdk macosx swiftc -sdk "$sdk" -target arm64-apple-macos26.0 -application-extension \
+    -framework Foundation -Xlinker -e -Xlinker _NSExtensionMain \
     -o "$executable" "$metadata/UsageWidgets.o"
 xcrun appintentsmetadataprocessor --force --output "$resources" --module-name UsageWidgets \
     --toolchain-dir "$toolchain" --sdk-root "$sdk" --xcode-version "$xcode_version" \
