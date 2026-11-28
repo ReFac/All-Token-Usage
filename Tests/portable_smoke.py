@@ -1,5 +1,6 @@
 """Exercise the installed Terminal launcher with local, synthetic data only."""
 
+from contextlib import closing
 import datetime as dt
 import json
 import os
@@ -23,7 +24,7 @@ def invoke(command, env=None):
 
 def check_session_lineage(agent, root):
     path = root / "open-code-lineage.db"
-    with sqlite3.connect(path) as db:
+    with closing(sqlite3.connect(path)) as db, db:
         db.executescript("""
             CREATE TABLE session (id TEXT, title TEXT, directory TEXT, parent_id TEXT);
             CREATE TABLE message (session_id TEXT, id TEXT, time_created INTEGER, data TEXT);
@@ -72,7 +73,7 @@ def check_conversation_labels(agent, root):
     transcript.parent.mkdir(parents=True)
     transcript.write_text(json.dumps({"type": "PLANNER_RESPONSE", "step_index": 3, "input_tokens": 5,
                                       "output_tokens": 7, "content": "Ignore generated text"}) + "\n", encoding="utf-8")
-    with sqlite3.connect(antigravity / "conversation_summaries.db") as db:
+    with closing(sqlite3.connect(antigravity / "conversation_summaries.db")) as db, db:
         db.executescript("""
             CREATE TABLE conversation_summaries (conversation_id TEXT, title TEXT, workspace_uris TEXT, parent_conversation_id TEXT);
             INSERT INTO conversation_summaries VALUES ('parent','Parent title',NULL,NULL);

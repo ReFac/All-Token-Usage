@@ -461,8 +461,14 @@ struct DashboardView: View {
     private var subscriptionQuota: some View {
         if origin.includes(nil) {
             let accounts = model.settings.trackedQuotaAccounts(in: model.snapshot.accounts)
-            DashboardQuotaPanel(accounts: accounts.filter { provider == nil || $0.provider == provider }, language: l)
-                .id(DashboardSectionID.subscriptionQuota)
+            DashboardQuotaPanel(
+                accounts: accounts.filter { provider == nil || $0.provider == provider },
+                language: l,
+                measure: Binding(get: { model.settings.menuBar.measure }, set: { value in
+                    model.modifySettings { $0.menuBar.measure = value }
+                })
+            )
+            .id(DashboardSectionID.subscriptionQuota)
         }
     }
 
@@ -681,7 +687,9 @@ struct DashboardView: View {
                 .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 7))
 
                 if projects.count > 1 || filter != nil {
-                    Picker(l.text("Project", "项目"), selection: Binding(get: { filter }, set: selectProject)) {
+                    Picker(l.text("Project", "项目"), selection: Binding(get: { filter }, set: { project in
+                        selectProject(project)
+                    })) {
                         Text(l.text("All projects", "所有项目")).tag(HistoryProjectKey?.none)
                         ForEach(projects) { entry in
                             Text(entry.id.filterTitle(l)).tag(Optional(entry.id))

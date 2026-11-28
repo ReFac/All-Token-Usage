@@ -1,5 +1,6 @@
 """Read-only fixture coverage for the extended SQLite and export adapters."""
 
+from contextlib import closing
 import datetime as dt
 import json
 from pathlib import Path, PureWindowsPath
@@ -22,7 +23,7 @@ def run():
         def database(label, ddl):
             path = home / label
             path.parent.mkdir(parents=True, exist_ok=True)
-            with sqlite3.connect(path) as db:
+            with closing(sqlite3.connect(path)) as db:
                 db.executescript(ddl)
             return path
 
