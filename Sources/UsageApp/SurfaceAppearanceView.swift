@@ -6,6 +6,26 @@ extension EnvironmentValues {
     @Entry var usageSurfaceStyle: SurfaceAppearance = .standard
 }
 
+private struct SurfaceColorScheme: ViewModifier {
+    let theme: DisplayTheme
+    @State private var systemScheme = Self.scheme(for: NSApplication.shared.effectiveAppearance)
+
+    func body(content: Content) -> some View {
+        let scheme: ColorScheme = theme.prefersDark.map { $0 ? .dark : .light } ?? systemScheme
+        content
+            .environment(\.colorScheme, scheme)
+            .preferredColorScheme(scheme)
+            .onReceive(NSApplication.shared.publisher(for: \.effectiveAppearance, options: [.initial, .new])) {
+                let updated = Self.scheme(for: $0)
+                if updated != systemScheme { systemScheme = updated }
+            }
+    }
+
+    private static func scheme(for appearance: NSAppearance) -> ColorScheme {
+        appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? .dark : .light
+    }
+}
+
 private struct SurfaceBackground: ViewModifier {
     let color: Color
     let radius: CGFloat
@@ -23,6 +43,10 @@ private struct SurfaceBackground: ViewModifier {
 }
 
 extension View {
+    func surfaceColorScheme(_ theme: DisplayTheme) -> some View {
+        modifier(SurfaceColorScheme(theme: theme))
+    }
+
     func usageSurface(_ color: Color, radius: CGFloat = 12) -> some View {
         modifier(SurfaceBackground(color: color, radius: radius))
     }

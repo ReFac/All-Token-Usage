@@ -14,7 +14,7 @@ struct TokenUsageApp: App {
         Window(model.language.text("Token Usage", "Token 用量"), id: "dashboard") {
             DashboardHost(model: model, lifecycle: lifecycle)
                 .environment(\.usageSurfaceStyle, model.settings.appearance(for: .app))
-                .preferredColorScheme(model.windowColorScheme)
+                .surfaceColorScheme(model.settings.theme(for: .app))
                 .task { model.start() }
                 .onOpenURL { url in
                     if model.openWidgetURL(url) { lifecycle.showDashboard?() }
@@ -203,9 +203,6 @@ final class UsageAppModel {
     }
 
     var language: AppLanguage { settings.language }
-    var windowColorScheme: ColorScheme? {
-        settings.theme(for: .app).prefersDark.map { $0 ? .dark : .light }
-    }
 
     func start() {
         guard pollTask == nil else { return }

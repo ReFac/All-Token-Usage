@@ -3,15 +3,12 @@ import SwiftUI
 import UsageCore
 
 struct QuotaMenuSurface: View {
-    @Environment(\.colorScheme) private var systemColorScheme
     let model: UsageAppModel
 
     var body: some View {
-        let scheme = model.settings.theme(for: .menu).prefersDark.map { $0 ? ColorScheme.dark : .light }
         QuotaMenu(model: model)
-            .environment(\.colorScheme, scheme ?? systemColorScheme)
             .environment(\.usageSurfaceStyle, model.settings.appearance(for: .menu))
-            .preferredColorScheme(scheme)
+            .surfaceColorScheme(model.settings.theme(for: .menu))
     }
 }
 
