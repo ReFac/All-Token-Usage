@@ -34,9 +34,62 @@ enum AntigravityAdapter {
                 records[record.id] = record
             }
         }
-        result.records = records.values.sorted(by: UsageRecord.isNewer)
+        let summaries = records.isEmpty ? [:] : conversationSummaries(roots)
+        result.records = records.values.map { record in
+            guard let summary = summaries[record.conversationID] else { return record }
+            return UsageRecord(
+                provider: record.provider, conversationID: record.conversationID, eventID: record.eventID,
+                model: record.model, timestamp: record.timestamp, tokens: record.tokens,
+                title: summary.title ?? record.title, project: record.project ?? summary.project,
+                modelVendor: record.modelVendor, parentConversationID: summary.parent,
+                parentTitle: summary.parent.flatMap { summaries[$0]?.title }
+            )
+        }.sorted(by: UsageRecord.isNewer)
         result.note = "Reads Antigravity app, CLI, and IDE conversation databases and transcripts. Legacy encrypted .pb files without a transcript do not expose token counts."
         return result
+    }
+
+    private struct ConversationSummary {
+        var title: String?
+        var project: String?
+        var parent: String?
+    }
+
+    private static func conversationSummaries(_ roots: [URL]) -> [String: ConversationSummary] {
+        var summaries: [String: ConversationSummary] = [:]
+        let candidateKeys = ["title", "workspace_uris", "parent_conversation_id"]
+        for root in roots {
+            let url = root.appendingPathComponent("conversation_summaries.db")
+            guard FileManager.default.fileExists(atPath: url.path), let db = try? UsageSourceDatabase(url) else { continue }
+            var columns: Set<String> = []
+            try? db.rows("PRAGMA table_info(conversation_summaries)") { row in
+                if let name = row.text(1) { columns.insert(name) }
+            }
+            if columns.contains("conversation_id") {
+                let fields = candidateKeys.map { columns.contains($0) ? $0 : "NULL" }.joined(separator: ", ")
+                try? db.rows("SELECT conversation_id, \(fields) FROM conversation_summaries") { row in
+                    guard let id = row.text(0) else { return }
+                    var summary = summaries[id] ?? ConversationSummary()
+                    summary.title = summary.title ?? row.text(1)?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+                    summary.project = summary.project ?? workspacePath(row.text(2))
+                    if let parent = row.text(3), parent != id { summary.parent = summary.parent ?? parent }
+                    summaries[id] = summary
+                }
+            }
+            try? db.rows("SELECT conversation_id, parent_id FROM conversation_parents") { row in
+                guard let id = row.text(0), let parent = row.text(1), parent != id else { return }
+                if summaries[id]?.parent == nil { summaries[id, default: ConversationSummary()].parent = parent }
+            }
+        }
+        return summaries
+    }
+
+    private static func workspacePath(_ encoded: String?) -> String? {
+        guard let encoded, let references = try? JSONDecoder().decode([String].self, from: Data(encoded.utf8)) else { return nil }
+        return references.lazy.compactMap { reference -> String? in
+            guard let url = URL(string: reference), url.isFileURL else { return nil }
+            return url.path.nilIfEmpty
+        }.first
     }
 
     private static func transcriptFiles(_ root: URL) -> [URL] {
@@ -325,7 +378,7 @@ private func added(_ left: Int64?, _ right: Int64?) -> Int64? {
     return overflow ? nil : result
 }
 
-private final class UsageSourceDatabase {
+final class UsageSourceDatabase {
     private let connection: OpaquePointer
 
     init(_ url: URL) throws {

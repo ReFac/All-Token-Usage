@@ -81,11 +81,15 @@ You can import structured Cursor or Grok reports from the app or with `token-usa
 
 ## Dashboard and account quotas
 
-Overall shows token activity, composition, provider cards, and costs by model. The model list starts with the three most recently used models. Expand it to see the rest. Select a CLI in the Overview toolbar to get daily usage and costs for that CLI. Click the Input, Output, Cache, or Reasoning legend buttons to show or hide those series.
+Overall shows token activity, composition, provider cards, and costs by model. The model list starts with the three most recently used models. Expand it to see the rest. Select a CLI in the Overview toolbar to see its cache hit rate, hourly usage, and costs. Switch the chart to Day for daily totals. Click the Input, Output, Cache, or Reasoning legend buttons to show or hide those series.
+
+Click a date in the activity calendar for its hourly usage and provider totals. Conversation history groups parent sessions and their subagents by project and host. Open a session to inspect member IDs and usage. The recent sessions table shows the last activity, project, model, events, input, output, and total tokens. In Terminal, use `sessions --json` for member IDs and `sessions --session ID` to inspect a session or agent.
+
+The dark theme uses the VS Code Dark Modern palette. **Settings → Appearance** switches the bundled provider logos between original colors and monochrome. The Terminal equivalent is `token-usage settings logo-style official|monochrome`.
 
 Open **Customize layout** in the Overview toolbar or **Settings → Layout**. Turn on the custom layout to show, hide, or reorder sections and choose the column layout and spacing. The all-CLI view and individual CLI views have separate layouts. Turning off customization restores the standard view and keeps your saved layouts.
 
-The menu bar shows account usage in compact or detailed views, with used or remaining percentages and reset times. Expand a provider to see each reported window. Settings lets you change provider order, visible providers, the menu bar label, and the default quota view. Cache hit rate is cached input divided by measured input over requests that report both counts.
+The menu bar shows account usage in compact or detailed views, with used percentages and reset times by default. Select Remaining to highlight available allowance instead. Expand a provider to see each reported window. Settings lets you change provider order, visible providers, the menu bar label, and the default quota view. Cache hit rate is cached input divided by measured input over requests that report both counts.
 
 Counts use reported request telemetry. **Input** includes ordinary input, cache hits, and cache writes. **Cache miss** is input minus cache hits, so it includes any newly written cache tokens. **Cache tokens** combines reported cache reads and writes. **Cache write** and **Reasoning** are component counts. A dash means unavailable and `+` indicates an aggregate with incomplete telemetry.
 
@@ -95,9 +99,9 @@ Estimates use current standard USD API prices per million tokens from the offici
 
 ## Account profiles and coding plans
 
-Open **Settings → Accounts** to use the system login or create a managed profile for Codex, Claude Code, Antigravity, OpenCode, or Devin. Sign in through each CLI's own interactive flow. Choose an active profile for quota checks and new sessions started with `token-usage account run`. Existing sessions retain their original login. Antigravity also supports a Gemini API key or Google Cloud Application Default Credentials.
+Open **Settings → Accounts** to use the system login or create a managed profile for supported CLIs. Select Account or API Key when the CLI offers both methods. Choose an active profile for quota checks and new sessions started with `token-usage account run`. Existing sessions retain their original login. Antigravity also supports a Gemini API key or Google Cloud Application Default Credentials.
 
-Use the plan cards for OpenCode Go or Black, Kimi Coding Plan, GLM Coding Plan, and MiniMax. API keys and optional console cookies stay in a private local credential directory and are omitted from usage exports. [Account and plan setup](docs/account-quotas.md)
+Use the plan cards for OpenCode Go or Black, Kimi Membership, GLM Coding Plan, and MiniMax. Kimi reports its rolling five-hour window, shared monthly credits, and legacy weekly quota according to the membership and credentials used. API keys and optional console cookies stay in a private local credential directory and are omitted from usage exports. [Kimi Membership](https://www.kimi.ai/membership/pricing) · [Account and plan setup](docs/account-quotas.md)
 
 ```sh
 token-usage account add codex Work

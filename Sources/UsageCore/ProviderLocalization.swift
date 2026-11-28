@@ -7,6 +7,7 @@ public extension AppLanguage {
             "Five-hour limit": "5 小时上限", "Weekly limit": "每周上限", "Monthly limit": "每月上限",
             "Daily limit": "每日上限", "Primary limit": "主要上限", "Secondary limit": "次要上限",
             "Monthly code limit": "每月编程上限", "Token limit": "Token 上限", "Usage limit": "用量上限",
+            "Monthly membership credits": "每月会员共享额度",
             "Cursor Models": "Cursor 模型", "Other Models": "其他模型", "Plan": "套餐",
             "On-demand limit": "按需用量上限",
         ]
@@ -16,6 +17,18 @@ public extension AppLanguage {
     func accountNote(_ message: String) -> String {
         guard isChinese else { return message }
         switch message {
+        case "Account subscription quota is unavailable for this API or cloud credential.":
+            return "此 API 或云端凭证无法读取账户订阅配额。"
+        case "Kimi Open Platform is billed separately. Select Kimi Code API key in subscription settings to check membership quota.":
+            return "Kimi 开放平台单独计费。如需查询会员配额，请在订阅设置中选择 Kimi Code API 密钥。"
+        case "Kimi Code quota requires a Kimi Code Console API key. Open Platform keys are billed separately.":
+            return "Kimi Code 配额需要 Kimi Code 控制台的 API 密钥。开放平台密钥单独计费。"
+        case "Kimi Code account quota requires a current run of kimi login. View shared credits in Kimi Membership.":
+            return "请运行 kimi login 以获取 Kimi Code 账户配额。可在 Kimi 会员页面查看共享额度。"
+        case "Kimi Code returned no membership quota. Open Kimi Membership to view available credits.":
+            return "Kimi Code 未返回会员配额。请打开 Kimi 会员页面查看可用额度。"
+        case "Kimi Code did not return shared monthly credits. View them in Kimi Membership.":
+            return "Kimi Code 未返回每月共享额度。请在 Kimi 会员页面查看。"
         case "The provider did not return account quota. Check your sign-in or API key.":
             return "服务商未返回账户配额。请检查登录状态或 API 密钥。"
         case "Cursor account quota is available in the Cursor dashboard.":
@@ -73,6 +86,11 @@ public extension AppLanguage {
 
     func sourceNote(_ message: String) -> String {
         guard isChinese else { return message }
+        for suffix in [CursorHooks.usageNote,
+                       "Cursor IDE conversation metadata is available. Token counts appear only when Cursor reports usage for the conversation."]
+        where message.hasSuffix(" " + suffix) {
+            return sourceNote(String(message.dropLast(suffix.count + 1))) + " " + sourceNote(suffix)
+        }
         switch message {
         case "Account quota has not been checked.": return "尚未检测账户配额。"
         case "Reads local agy conversation databases. Usage is unavailable for legacy encrypted .pb files and requests without recorded counts.":
@@ -95,6 +113,8 @@ public extension AppLanguage {
             return "已找到 Cursor 文件，但其中没有记录 Token 计数。可捕获非交互式 CLI 运行，或导入已记录的文件。"
         case "Cursor IDE conversation metadata is available. Token counts appear only when Cursor reports usage for the conversation.":
             return "已读取 Cursor IDE 的会话信息。只有 Cursor 提供该会话的用量时，才显示 Token 计数。"
+        case CursorHooks.usageNote:
+            return "读取 Cursor 桌面端钩子记录的每轮用量。子智能体用量和自动路由的实际模型可能缺失。"
         default:
             return message
         }

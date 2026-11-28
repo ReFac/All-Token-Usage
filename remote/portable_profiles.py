@@ -12,11 +12,18 @@ import uuid
 
 from portable_accounts import find_executable
 
-MANAGED = ("codex", "claude", "antigravity", "opencode", "devin")
+METHODS = {
+    "codex": ("native", "apiKey"), "claude": ("native", "apiKey"),
+    "antigravity": ("native", "geminiKey", "gcloud"), "grok": ("native", "apiKey"),
+    "cursor": ("apiKey",), "opencode": ("native", "apiKey"), "kimi": ("native", "apiKey"), "devin": ("native",),
+}
+KEY_VARIABLES = {"claude": "ANTHROPIC_API_KEY", "grok": "XAI_API_KEY", "cursor": "CURSOR_API_KEY"}
+AUTH_MODES = ("automatic", "account", "apiKey")
+MANAGED = tuple(METHODS)
 PLAN_PROVIDERS = {"opencode": "opencode", "kimi": "kimi", "glm": "zcode", "minimax": "minimax"}
 PLAN_ENV = {
     "opencode": {"apiKey": "OPENCODE_GO_API_KEY", "cookie": "OPENCODE_GO_COOKIE", "workspace": "OPENCODE_GO_WORKSPACE_ID"},
-    "kimi": {"apiKey": "KIMI_API_KEY"},
+    "kimi": {"apiKey": "KIMI_CODE_API_KEY", "region": "KIMI_CODE_BASE_URL"},
     "glm": {"apiKey": "ZAI_CODING_PLAN_API_KEY", "region": "ZAI_CODING_PLAN_REGION"},
     "minimax": {"apiKey": "MINIMAX_API_KEY", "cookie": "MINIMAX_COOKIE", "region": "MINIMAX_REGION",
                 "group": "MINIMAX_GROUP_ID", "model": "MINIMAX_MODEL"},
@@ -37,7 +44,7 @@ def add_parsers(parent):
             command.add_argument("--json", action="store_true")
         elif name == "add":
             command.add_argument("name")
-            command.add_argument("--method", choices=("native", "geminiKey", "gcloud"), default="native")
+            command.add_argument("--method", type=api_key_alias, choices=("native", "apiKey", "geminiKey", "gcloud"))
             command.add_argument("--login", action="store_true")
         elif name == "run":
             import argparse
@@ -52,12 +59,18 @@ def add_parsers(parent):
         command = plans.add_parser(name, help=help_text, description=help_text)
         command.add_argument("kind", choices=tuple(PLAN_PROVIDERS))
         if name == "configure":
+            command.add_argument("--auth", type=api_key_alias, choices=AUTH_MODES,
+                                 help="Quota authentication. For Kimi, use a Code Console key for membership quota")
             for option in ("region", "workspace", "group", "model"):
                 command.add_argument("--" + option, help="Set " + option + ", or - to reset")
             for flag in ("key", "cookie", "clear-key", "clear-cookie"):
                 command.add_argument("--" + flag, action="store_true")
         else:
             command.add_argument("--json", action="store_true")
+
+
+def api_key_alias(value):
+    return "apiKey" if value == "api-key" else value
 
 
 def registry(store):
@@ -81,25 +94,40 @@ def selected_profile(store, provider):
 
 def profile_environment(store, secrets, profile, base):
     provider = profile["provider"]
+    method = profile["loginMethod"]
     home = profile_path(store, provider, profile["id"])
     env = dict(base)
+    env["TOKEN_USAGE_PROFILE_AUTHENTICATION"] = method
     if provider == "codex":
         env["CODEX_HOME"] = str(home)
         for key in ("OPENAI_API_KEY", "CODEX_API_KEY"):
             env.pop(key, None)
     elif provider == "claude":
         env["CLAUDE_CONFIG_DIR"] = str(home)
-        for key in ("ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN"):
+        for key in ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN",
+                    "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY"):
             env.pop(key, None)
     elif provider == "opencode":
         for name, folder in (("DATA", "data"), ("CONFIG", "config"), ("STATE", "state"), ("CACHE", "cache")):
             env["XDG_" + name + "_HOME"] = str(home / folder)
         env.pop("OPENCODE_DB", None)
-    elif provider in ("antigravity", "devin"):
+    elif provider == "kimi":
+        env["KIMI_CODE_HOME"] = env["KIMI_SHARE_DIR"] = str(home)
+        for key in ("KIMI_MODEL_API_KEY", "KIMI_MODEL_NAME", "KIMI_MODEL_BASE_URL"):
+            env.pop(key, None)
+    elif provider in ("antigravity", "devin", "grok", "cursor"):
         env["HOME"] = env["USERPROFILE"] = str(home)
         if sys.platform == "darwin":
             env["CFFIXED_USER_HOME"] = str(home)
-        if provider == "devin":
+        if provider == "grok":
+            env["GROK_HOME"] = str(home / ".grok")
+            env["XDG_CONFIG_HOME"] = str(home / "config")
+            env["XDG_DATA_HOME"] = str(home / "data")
+            env.pop("XAI_API_KEY", None)
+        elif provider == "cursor":
+            env["CURSOR_CONFIG_DIR"] = str(home / ".cursor")
+            env.pop("CURSOR_API_KEY", None)
+        elif provider == "devin":
             env["DEVIN_HOME"] = str(home)
             env["XDG_CONFIG_HOME"] = str(home / "config")
             env["XDG_DATA_HOME"] = str(home / "data")
@@ -110,7 +138,6 @@ def profile_environment(store, secrets, profile, base):
             for key in ("GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_APPLICATION_CREDENTIALS",
                         "AGY_ADC_AUTH", "AGY_ACCOUNT", "GOOGLE_GENAI_USE_VERTEXAI"):
                 env.pop(key, None)
-            method = profile["loginMethod"]
             if method == "native":
                 env.setdefault("SSH_CONNECTION", "127.0.0.1 1 127.0.0.1 1")
             elif method == "gcloud":
@@ -127,6 +154,10 @@ def profile_environment(store, secrets, profile, base):
                 key = secrets.read("gemini.json", {}).get(profile["id"])
                 if key:
                     env["GEMINI_API_KEY"] = key
+    if method == "apiKey" and provider in KEY_VARIABLES:
+        key = secrets.read("profile-api-keys.json", {}).get(profile["id"])
+        if key:
+            env[KEY_VARIABLES[provider]] = key
     return env
 
 
@@ -136,9 +167,15 @@ def environment(store, secrets, provider, base):
     if kind:
         entry = secrets.read("plans.json", {}).get(kind) or {}
         values = {**entry.get("options", {}), **{key: entry.get(key) for key in ("apiKey", "cookie")}}
+        if entry:
+            env["TOKEN_USAGE_PLAN_AUTHENTICATION"] = values.get("authentication") or "automatic"
         for field, key in PLAN_ENV[kind].items():
             if values.get(field):
-                env[key] = values[field]
+                if kind == "kimi" and field == "region":
+                    domain = "com" if values[field] == "cn" else "ai"
+                    env[key] = f"https://api.kimi.{domain}/coding/v1"
+                else:
+                    env[key] = values[field]
     profile = selected_profile(store, provider)
     return profile_environment(store, secrets, profile, env) if profile else env
 
@@ -194,16 +231,41 @@ def login(store, secrets, row, zh):
         secrets.mutate("gemini.json", {}, lambda keys: keys.update({row["id"]: value}))
         select(store, provider, row["id"])
         return 0
+    if method == "apiKey" and provider in KEY_VARIABLES:
+        value = read_secret("API 密钥：" if zh else "API key: ")
+        secrets.mutate("profile-api-keys.json", {}, lambda keys: keys.update({row["id"]: value}))
+        if provider != "claude" or store.settings().get("claudeSwitchPreference") == "nextLaunch":
+            select(store, provider, row["id"])
+        return 0
     env = profile_environment(store, secrets, row, os.environ)
+    input_key = None
     if method == "gcloud":
         executable = shutil.which("gcloud")
         args = ["auth", "application-default", "login"]
     else:
         executable = find_executable(provider)
-        args = ["login"] if provider == "codex" else ["acp", "--login"] if provider == "antigravity" else ["auth", "login"]
+        if provider == "codex" and method == "apiKey":
+            args = ["login", "--with-api-key"]
+            if executable:
+                input_key = read_secret("OpenAI API 密钥：" if zh else "OpenAI API key: ") + "\n"
+        elif provider in ("codex", "grok") or provider == "kimi" and method == "native":
+            args = ["login"]
+        elif provider == "kimi":
+            args = []
+            print("请在 Kimi 中输入 /login 并选择 Kimi 开放平台 API 密钥。" if zh else
+                  "In Kimi, enter /login and choose Kimi Platform API key.", flush=True)
+        elif provider == "antigravity":
+            args = ["acp", "--login"]
+        else:
+            args = ["auth", "login"]
+            if provider == "opencode":
+                messages = (("请选择服务商及其 API 密钥选项。", "Choose your provider and its API key option.")
+                            if method == "apiKey" else
+                            ("请选择服务商及其账户登录选项。", "Choose your provider and its account sign-in option."))
+                print(messages[0] if zh else messages[1], flush=True)
     if not executable:
         raise ValueError("Install the provider CLI before signing in")
-    status = subprocess.run([executable, *args], env=env).returncode
+    status = subprocess.run([executable, *args], env=env, input=input_key, text=True).returncode
     if status == 0 and (provider != "claude" or store.settings().get("claudeSwitchPreference") == "nextLaunch"):
         select(store, provider, row["id"])
     return status
@@ -230,9 +292,10 @@ def run(args, store, secrets, zh, check_quota=None):
         name = args.name.strip()
         if not name or len(name) > 80 or any(ord(ch) < 32 or ord(ch) == 127 for ch in name):
             raise ValueError("Enter an account name of up to 80 characters")
-        if provider != "antigravity" and args.method != "native":
-            raise ValueError("Gemini API key and gcloud apply to Antigravity")
-        row = {"id": str(uuid.uuid4()), "name": name, "provider": provider, "loginMethod": args.method}
+        method = args.method or METHODS[provider][0]
+        if method not in METHODS[provider]:
+            raise ValueError("This provider does not support the selected sign-in method")
+        row = {"id": str(uuid.uuid4()), "name": name, "provider": provider, "loginMethod": method}
 
         def add(state):
             if any(item["provider"] == provider and item["name"].casefold() == name.casefold() for item in state["profiles"]):
@@ -250,7 +313,11 @@ def run(args, store, secrets, zh, check_quota=None):
         if not executable:
             raise ValueError("The provider CLI is unavailable")
         forwarded = args.provider_args[1:] if args.provider_args[:1] == ["--"] else args.provider_args
-        return subprocess.run([executable, *forwarded], env=environment(store, secrets, provider, os.environ)).returncode
+        profile = selected_profile(store, provider)
+        env = profile_environment(store, secrets, profile, os.environ) if profile else os.environ
+        if profile and profile["loginMethod"] == "apiKey" and provider in KEY_VARIABLES and not env.get(KEY_VARIABLES[provider]):
+            raise ValueError("Sign in to this profile to save its API key before launching the CLI")
+        return subprocess.run([executable, *forwarded], env=env).returncode
     if action == "use" and args.profile == "default":
         select(store, provider, None)
         return 0
@@ -284,11 +351,12 @@ def run_plan(args, secrets, zh, check_quota):
         else:
             print(("API 密钥" if zh else "API key") + f" · {bool(status['hasAPIKey'])}")
             print(("会话 Cookie" if zh else "Session cookie") + f" · {bool(status['hasCookie'])}")
+            print(("配额认证方式" if zh else "Quota authentication") + " · " + (status["options"].get("authentication") or "automatic"))
             for key, value in status["options"].items():
-                if value is not None:
+                if key != "authentication" and value is not None:
                     print(f"{key} · {value}")
         return 0
-    options = {}
+    options = {"authentication": args.auth if args.auth != "automatic" else None} if args.auth else {}
     for key in ("region", "workspace", "group", "model"):
         value = getattr(args, key)
         if value is None:
@@ -306,6 +374,8 @@ def run_plan(args, secrets, zh, check_quota):
     if args.cookie and "cookie" not in PLAN_ENV[kind]:
         raise ValueError("This plan supports API key sign-in")
     api_key = read_secret("API 密钥：" if zh else "API key: ") if args.key else None
+    if kind == "kimi" and api_key and not api_key.startswith("sk-kimi-"):
+        raise ValueError("Use a Kimi Code Console key starting with sk-kimi- for membership quota")
     cookie = read_secret("会话 Cookie：" if zh else "Session cookie: ") if args.cookie else None
 
     def configure(state):

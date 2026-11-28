@@ -5,9 +5,13 @@ struct CursorAccountUsageView: View {
     let model: UsageAppModel
     let since: Date?
     @State private var expanded = false
+    @State private var showCSV = false
 
     private var l: AppLanguage { model.language }
-    private var report: CursorAccountUsage? { model.snapshot.cursorAccountUsage }
+    private var report: CursorAccountUsage? {
+        if showCSV, let imported = model.snapshot.cursorImportedUsage { return imported }
+        return model.snapshot.cursorAccountUsage ?? model.snapshot.cursorImportedUsage
+    }
 
     var body: some View {
         let rows = report?.buckets.filter { bucket in since.map { bucket.day >= $0 } ?? true } ?? []
@@ -22,15 +26,24 @@ struct CursorAccountUsageView: View {
                 .disabled(model.isRefreshing)
             }
 
-            Text(l.text("Account-wide billing events from the past 30 days. Daily buckets use UTC and can include events shown in conversations.",
-                        "来自最近 30 天的整个账户计费事件。按 UTC 日期汇总，可能包含已在对话中展示的事件。"))
+            if model.snapshot.cursorAccountUsage != nil, model.snapshot.cursorImportedUsage != nil {
+                Picker(l.text("Account report", "账户用量来源"), selection: $showCSV) {
+                    Text(l.text("Live dashboard", "账户面板")).tag(false)
+                    Text(l.text("Imported CSV", "已导入的 CSV")).tag(true)
+                }
+                .pickerStyle(.segmented)
+            }
+            Text(report?.importedFromCSV == true
+                ? l.text("Account events from the imported CSV, grouped by UTC day and model.", "从 CSV 导入的账户事件，按 UTC 日期和模型汇总。")
+                : l.text("Account-wide billing events from the past 30 days. Daily buckets use UTC and can include events shown in conversations.",
+                         "来自最近 30 天的整个账户计费事件。按 UTC 日期汇总，可能包含已在对话中展示的事件。"))
                 .font(.caption).foregroundStyle(.secondary)
-            if let message = model.snapshot.cursorAccountUsageMessage {
+            if report?.importedFromCSV != true, let message = model.snapshot.cursorAccountUsageMessage {
                 Text(localizedMessage(message)).font(.caption).foregroundStyle(.secondary)
             }
             if let report {
                 HStack(spacing: 4) {
-                    Text(l.text("Last synced", "上次同步"))
+                    Text(report.importedFromCSV == true ? l.text("CSV imported", "已导入 CSV") : l.text("Last synced", "上次同步"))
                     Text(report.fetchedAt, format: .dateTime.month(.abbreviated).day().hour().minute())
                 }
                 .font(.caption2).foregroundStyle(.secondary)

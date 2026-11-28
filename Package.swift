@@ -11,7 +11,7 @@ let package = Package(
     targets: [
         .target(name: "CZstd", exclude: ["LICENSE", "UPSTREAM.md"]),
         .target(name: "UsageCore", dependencies: ["CZstd"]),
-        .executableTarget(name: "UsageApp", dependencies: ["UsageCore"]),
+        .executableTarget(name: "UsageApp", dependencies: ["UsageCore"], resources: [.copy("ProviderLogos")]),
         .executableTarget(name: "UsageCLI", dependencies: ["UsageCore"]),
         .testTarget(name: "UsageCoreTests", dependencies: ["UsageCore"]),
     ]

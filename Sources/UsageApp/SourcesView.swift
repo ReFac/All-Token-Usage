@@ -148,17 +148,17 @@ private struct SourceCard: View {
     }
 
     private func quota(_ window: QuotaWindow) -> some View {
-        let remaining = max(0, min(1, 1 - window.usedPercent / 100))
-        let tint: Color = remaining <= 0.2 ? .orange : providerColor(provider)
+        let measure = model.settings.menuBar.measure
+        let fraction = measure.fraction(for: window)
         return VStack(alignment: .leading, spacing: 4) {
             HStack {
                 Text(l.quotaTitle(window.name)).fontWeight(.medium)
                 Spacer(minLength: 2)
-                Text(remaining, format: .percent.precision(.fractionLength(0...1)))
+                Text(fraction, format: .percent.precision(.fractionLength(0...1)))
                     .monospacedDigit()
-                Text(l.text("left", "剩余")).foregroundStyle(.secondary)
+                Text(measure.title(l)).foregroundStyle(.secondary)
             }
-            ProgressView(value: remaining).tint(tint)
+            ProgressView(value: fraction).tint(quotaColor(window, provider: provider))
             if let reset = window.resetsAt {
                 HStack(spacing: 4) {
                     Text(l.text("Resets", "重置于"))

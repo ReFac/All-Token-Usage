@@ -4,6 +4,7 @@ import UsageCore
 
 struct QuotaMenu: View {
     @Environment(\.openWindow) private var openWindow
+    @Environment(\.appPalette) private var palette
     @State private var compactSelection: Provider?
     @State private var collapsedDetails: Set<Provider> = []
 
@@ -33,12 +34,15 @@ struct QuotaMenu: View {
             Divider()
             commands
         }
-        .frame(width: 430)
+        .frame(width: 344)
+        .background(palette.canvas)
+        .tint(palette.accent)
         .environment(\.locale, l.locale)
+        .environment(\.providerLogoStyle, model.settings.providerLogoStyle)
     }
 
     private var header: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: 9) {
             HStack(spacing: 9) {
                 Image(systemName: "gauge.with.dots.needle.50percent")
                     .font(.system(size: 14, weight: .medium))
@@ -63,30 +67,32 @@ struct QuotaMenu: View {
                     .accessibilityLabel(l.text("Refresh usage and quota", "刷新用量与配额"))
                 }
                 Menu {
-                    Picker(l.text("Display", "显示"), selection: preference(\.measure)) {
-                        ForEach(MenuBarMeasure.allCases, id: \.self) { measure in Text(measure.title(l)).tag(measure) }
-                    }
-                    Divider()
                     Picker(l.text("Sort", "排序"), selection: preference(\.order)) {
                         ForEach(MenuBarOrder.allCases, id: \.self) { order in Text(order.title(l)).tag(order) }
                     }
                 } label: {
-                    Label(measureTitle, systemImage: "arrow.up.arrow.down")
+                    Label(l.text("Sort", "排序"), systemImage: "arrow.up.arrow.down")
                         .font(.caption.weight(.medium))
                 }
                 .fixedSize()
                 .menuStyle(.borderlessButton)
-                .help(l.text("Display and sort quotas", "配额显示与排序"))
+                .help(l.text("Sort quotas", "配额排序"))
             }
 
-            Picker(l.text("Quota layout", "配额布局"), selection: preference(\.density)) {
-                ForEach(MenuBarDensity.allCases, id: \.self) { density in Text(density.title(l)).tag(density) }
+            HStack(spacing: 8) {
+                Picker(l.text("Quota percentage", "配额百分比"), selection: preference(\.measure)) {
+                    ForEach(MenuBarMeasure.allCases, id: \.self) { measure in Text(measure.title(l)).tag(measure) }
+                }
+                Picker(l.text("Quota layout", "配额布局"), selection: preference(\.density)) {
+                    ForEach(MenuBarDensity.allCases, id: \.self) { density in Text(density.title(l)).tag(density) }
+                }
             }
             .pickerStyle(.segmented)
             .labelsHidden()
+            .controlSize(.small)
         }
-        .padding(.horizontal, 15)
-        .padding(.vertical, 12)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
     }
 
     private var measureTitle: String {
@@ -122,7 +128,7 @@ struct QuotaMenu: View {
                                                : l.text("Show quota windows", "显示配额周期"))
                     if expanded { limits(account, now: now) }
                 }
-                .background(expanded ? Color.primary.opacity(0.045) : .clear, in: RoundedRectangle(cornerRadius: 9))
+                .background(expanded ? palette.panel : .clear, in: RoundedRectangle(cornerRadius: 9))
             }
         }
         .padding(.horizontal, 9)
@@ -130,8 +136,8 @@ struct QuotaMenu: View {
     }
 
     private func accountSummary(_ account: AccountStatus, now: Date, expanded: Bool) -> some View {
-        HStack(spacing: 10) {
-            ProviderMark(provider: account.provider)
+        HStack(spacing: 7) {
+            ProviderMark(provider: account.provider, size: 23)
             VStack(alignment: .leading, spacing: 2) {
                 Text(account.provider.name)
                     .font(.subheadline.weight(.semibold))
@@ -143,18 +149,22 @@ struct QuotaMenu: View {
                         .lineLimit(1)
                 }
             }
+            .layoutPriority(1)
             Spacer(minLength: 3)
             if let quota = primaryWindow(account, now: now) {
                 if let reset = quota.resetsAt {
-                    Text(resetTime(reset, now: now))
+                    Label(reset > now ? duration(reset.timeIntervalSince(now)) : l.text("Due", "待重置"), systemImage: "clock")
                         .font(.caption).foregroundStyle(.secondary)
                         .lineLimit(1)
+                        .help(resetTime(reset, now: now))
+                        .accessibilityLabel(resetTime(reset, now: now))
                 }
                 bar(quota, provider: account.provider)
-                    .frame(width: 47)
+                    .frame(width: 37)
                 Text(percent(quota))
                     .font(.subheadline.weight(.semibold).monospacedDigit())
                     .frame(minWidth: 41, alignment: .trailing)
+                    .fixedSize(horizontal: true, vertical: false)
                     .accessibilityLabel(measureTitle + " " + percent(quota))
             } else {
                 Text(account.message == "Cursor reports unlimited account quota."
@@ -168,9 +178,9 @@ struct QuotaMenu: View {
                 .frame(width: 12)
                 .accessibilityHidden(true)
         }
-        .padding(.horizontal, 9)
-        .padding(.vertical, 8)
-        .frame(minHeight: 41)
+        .padding(.horizontal, 7)
+        .padding(.vertical, 6)
+        .frame(minHeight: 36)
         .contentShape(Rectangle())
     }
 
@@ -212,15 +222,15 @@ struct QuotaMenu: View {
     }
 
     private var commands: some View {
-        VStack(spacing: 7) {
-            HStack(spacing: 12) {
+        VStack(spacing: 8) {
+            HStack(spacing: 10) {
                 command(l.text("Dashboard", "面板"), icon: "chart.xyaxis.line") { open(.overview) }
-                command(l.text("Sources & Quota", "数据源与配额"), icon: "externaldrive.connected.to.line.below") { open(.sources) }
+                command(l.text("Sources", "数据源"), icon: "externaldrive.connected.to.line.below") { open(.sources) }
                 Spacer(minLength: 2)
                 command(l.text("Quit", "退出"), icon: "power") { NSApp.terminate(nil) }
                     .keyboardShortcut("q")
             }
-            HStack(spacing: 12) {
+            HStack(spacing: 10) {
                 command(l.text("Manage accounts", "管理账户"), icon: "person.crop.circle") { openSettings(.accounts) }
                 command(l.text("Menu bar settings", "菜单栏设置"), icon: "gearshape") { openSettings(.menuBar) }
                 Spacer(minLength: 2)
@@ -305,24 +315,16 @@ struct QuotaMenu: View {
         account.windows.compactMap(\.resetsAt).filter { $0 > now }.min() ?? .distantFuture
     }
 
-    private func fraction(_ quota: QuotaWindow) -> Double {
-        let used = max(0, min(100, quota.usedPercent))
-        return (settings.measure == .used ? used : 100 - used) / 100
-    }
-
     private func percent(_ quota: QuotaWindow) -> String {
-        fraction(quota).formatted(.percent.precision(.fractionLength(0...1)).locale(l.locale))
+        settings.measure.fraction(for: quota).formatted(.percent.precision(.fractionLength(0...1)).locale(l.locale))
     }
 
     private func bar(_ quota: QuotaWindow, provider: Provider) -> some View {
-        let tint = if quota.usedPercent >= 90 { Color.red }
-            else if quota.usedPercent >= 75 { Color.orange }
-            else { providerColor(provider) }
-        return GeometryReader { geometry in
+        GeometryReader { geometry in
             Capsule().fill(.quaternary)
                 .overlay(alignment: .leading) {
-                    Capsule().fill(tint)
-                        .frame(width: geometry.size.width * fraction(quota))
+                    Capsule().fill(quotaColor(quota, provider: provider))
+                        .frame(width: geometry.size.width * settings.measure.fraction(for: quota))
                 }
         }
         .frame(height: 5)

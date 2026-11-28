@@ -38,16 +38,25 @@ enum JSONFields {
 enum JSONLines {
     static func read(_ url: URL, visit: (JSONObject) throws -> Void) throws {
         var pending = Data()
-        func consume(_ block: Data) throws {
-            pending.append(block)
-            var start = pending.startIndex
-            while let end = pending[start...].firstIndex(of: 10) {
-                if let object = try? JSONFields.object(Data(pending[start..<end])) {
-                    try visit(object)
-                }
-                start = pending.index(after: end)
+        func parseLine(_ line: Data) throws {
+            try autoreleasepool {
+                if let object = try? JSONFields.object(line) { try visit(object) }
             }
-            if start > pending.startIndex { pending.removeSubrange(..<start) }
+        }
+
+        func consume(_ block: Data) throws {
+            var start = block.startIndex
+            while let end = block[start...].firstIndex(of: 10) {
+                if pending.isEmpty {
+                    try parseLine(block[start..<end])
+                } else {
+                    pending.append(block[start..<end])
+                    try parseLine(pending)
+                    pending = Data()
+                }
+                start = block.index(after: end)
+            }
+            pending.append(block[start...])
         }
 
         if url.pathExtension == "zst" {
@@ -60,7 +69,7 @@ enum JSONLines {
             }
         }
 
-        if !pending.isEmpty, let object = try? JSONFields.object(pending) { try visit(object) }
+        if !pending.isEmpty { try parseLine(pending) }
     }
 
     private static func readCompressed(_ url: URL, _ consume: (Data) throws -> Void) throws {

@@ -36,11 +36,13 @@ trap 'rm -rf "$staging"' EXIT
 mkdir -p "$output" "$staging/AppIcon.iconset"
 
 app="$staging/CLIs Token Usage.app"
+artwork_bundle="$app/Contents/Resources/CLIsTokenUsage_UsageApp.bundle"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources/RemoteAgent" "$staging/Terminal/RemoteAgent"
 remote_payload=(remote/token_usage.py remote/token_usage_agent.py remote/portable_accounts.py remote/portable_profiles.py)
 cp "${remote_payload[@]}" "$app/Contents/Resources/RemoteAgent/"
 cp "${remote_payload[@]}" "$staging/Terminal/RemoteAgent/"
 cp Packaging/Info.plist "$app/Contents/Info.plist"
+cp -R "$products/CLIsTokenUsage_UsageApp.bundle" "$artwork_bundle"
 install -m 755 "$products/TokenUsage" "$app/Contents/MacOS/TokenUsage"
 install -m 755 "$products/token-usage" "$app/Contents/Resources/token-usage"
 swift Scripts/make-icon.swift "$staging/AppIcon.iconset"
@@ -49,9 +51,11 @@ cp Sources/CZstd/LICENSE "$staging/Terminal/Zstandard-LICENSE"
 iconutil --convert icns "$staging/AppIcon.iconset" --output "$app/Contents/Resources/AppIcon.icns"
 
 if [[ -n "${SIGNING_IDENTITY:-}" ]]; then
+    codesign --force --timestamp --sign "$SIGNING_IDENTITY" "$artwork_bundle"
     codesign --force --timestamp --options runtime --sign "$SIGNING_IDENTITY" "$app/Contents/Resources/token-usage"
     codesign --force --timestamp --options runtime --sign "$SIGNING_IDENTITY" "$app"
 else
+    codesign --force --sign - "$artwork_bundle"
     codesign --force --sign - "$app/Contents/Resources/token-usage"
     codesign --force --sign - "$app"
 fi

@@ -4,6 +4,7 @@ struct RemoteScanResult: Sendable {
     let host: String
     let provider: Provider
     var records: [UsageRecord] = []
+    var inventory: [ConversationInventoryEntry]?
     var error: String?
 }
 
@@ -33,28 +34,53 @@ enum RemoteUsage {
         return await withTaskGroup(of: RemoteScanResult.self, returning: [RemoteScanResult].self) { group in
             for provider in providers {
                 group.addTask {
-                    var result = RemoteScanResult(host: remote.destination, provider: provider)
-                    do {
-                        let response = try await connect(
-                            host: remote, configuration: configuration, command: runner.scan(provider),
-                            timeout: 45
-                        )
-                        guard response.status == 0 else {
-                            throw UsageError.operation("SSH or remote agent failed (exit \(response.status)).")
-                        }
-                        result.records = try Interchange.decode(response.output).compactMap {
-                            $0.provider == provider ? $0.withMetadata(origin: remote.destination) : nil
-                        }
-                    } catch {
-                        result.error = error.localizedDescription
+                    await reading(host: remote.destination, provider: provider, runner: runner) { command in
+                        try await connect(host: remote, configuration: configuration, command: command, timeout: 45)
                     }
-                    return result
                 }
             }
             var results: [RemoteScanResult] = []
             for await result in group { results.append(result) }
             return results
         }
+    }
+
+    typealias Transport = @Sendable ([String]) async throws -> ProcessCapture.Result
+
+    static func reading(host: String, provider: Provider, runner: RemoteCommand, transport: @escaping Transport) async -> RemoteScanResult {
+        async let metadata = provider == .cursor ? fetchInventory(host: host, runner: runner, transport: transport) : nil
+        var result = RemoteScanResult(host: host, provider: provider)
+        do {
+            let response = try await transport(runner.scan(provider))
+            guard response.status == 0 else {
+                throw UsageError.operation("SSH or remote agent failed (exit \(response.status)).")
+            }
+            result.records = try Interchange.decode(response.output).compactMap {
+                $0.provider == provider ? $0.withMetadata(origin: host) : nil
+            }
+        } catch {
+            result.error = error.localizedDescription
+        }
+        result.inventory = await metadata
+        return result
+    }
+
+    private static func fetchInventory(host: String, runner: RemoteCommand, transport: Transport) async -> [ConversationInventoryEntry]? {
+        // Older collectors don't support inventory. Keep their usage and the last inventory for that host.
+        guard let response = try? await transport(runner.prefix + ["inventory", "--provider", "cursor"]), response.status == 0,
+              let rows = (try? JSONSerialization.jsonObject(with: response.output)) as? [JSONObject] else { return nil }
+        var entries: [ConversationKey: ConversationInventoryEntry] = [:]
+        for row in rows {
+            guard (row["provider"] as? String) == Provider.cursor.rawValue, (row["source"] as? String) == "ide",
+                  let id = (row["conversationID"] as? String)?.nilIfEmpty else { return nil }
+            let timestamp = JSONFields.date(row["timestamp"])
+            if let value = row["timestamp"], !(value is NSNull), timestamp == nil { return nil }
+            let entry = ConversationInventoryEntry(provider: .cursor, conversationID: id, title: row["title"] as? String,
+                                                   project: row["project"] as? String, timestamp: timestamp, source: "ide", origin: host,
+                                                   parentConversationID: (row["parentConversationID"] as? String)?.nilIfEmpty)
+            entries[entry.id] = entry
+        }
+        return entries.values.sorted { $0.conversationID < $1.conversationID }
     }
 }
 

@@ -42,14 +42,21 @@ import Testing
     #expect(console.windows.map(\.usedPercent) == [25])
 }
 
-@Test func kimiCombinesReportedRollingWindowAndMonthlyPools() {
+@Test func kimiReportsSharedMonthlyPoolAndOnlyAvailableRateWindows() {
     let limits: [JSONObject] = [["window": ["duration": 300, "timeUnit": "TIME_UNIT_MINUTE"],
                                  "detail": ["limit": "400", "used": "100"]]]
     let usages: JSONObject = ["limit_5h": ["used_ratio": 0], "limit_month_total": ["used_ratio": "0.4"],
                              "limit_month_code": ["used_ratio": "0.5"]]
     let result = CodingPlanQuotaProbe.parseKimi(["limits": limits, "usages": usages])
-    #expect(result.windows.map(\.durationMinutes) == [300, 43_200, 43_200])
-    #expect(result.windows.map(\.usedPercent) == [25, 40, 50])
+    #expect(result.windows.map(\.durationMinutes) == [300, 43_200])
+    #expect(result.windows.map(\.name) == ["Five-hour limit", "Monthly membership credits"])
+    #expect(result.windows.map(\.usedPercent) == [25, 40])
+    #expect(result.planName == "Kimi Membership")
+    #expect(result.message == nil)
+
+    let legacy = CodingPlanQuotaProbe.parseKimi(["usages": ["limit_5h": ["used_ratio": 0], "limit_7d": ["used_ratio": 0.25]]])
+    #expect(legacy.windows.map(\.durationMinutes) == [300, 10_080])
+    #expect(legacy.message == "Kimi Code did not return shared monthly credits. View them in Kimi Membership.")
 }
 
 @Test func glmPlanLabelsFiveHourAndMonthlyMCP() {

@@ -30,12 +30,13 @@ struct AccountCommands {
             }
         case "add":
             guard let name = arguments.first else { throw invalidUsage("account") }
-            var method = AccountLoginMethod.native
+            var method: AccountLoginMethod?
             var login = false
             var flags = arguments.dropFirst().makeIterator()
             while let flag = flags.next() {
                 if flag == "--login" { login = true }
-                else if flag == "--method", let value = flags.next(), let parsed = AccountLoginMethod(rawValue: value) {
+                else if flag == "--method", let value = flags.next(),
+                        let parsed = AccountLoginMethod(rawValue: value == "api-key" ? "apiKey" : value) {
                     method = parsed
                 } else {
                     throw invalidUsage("account")
@@ -91,6 +92,7 @@ struct AccountCommands {
             if flags == ["--json"] { try json(saved) }
             else {
                 print(kind.name)
+                print(language.text("Quota authentication", "配额认证方式") + " · " + (saved.options.authentication ?? .automatic).rawValue)
                 print(language.text("Saved API key", "API 密钥已保存") + " · " + status(saved.hasAPIKey))
                 print(language.text("Saved cookie", "会话 Cookie 已保存") + " · " + status(saved.hasCookie))
                 for (label, value) in [("Region", saved.options.region), ("Workspace", saved.options.workspace),
@@ -111,6 +113,12 @@ struct AccountCommands {
                 case "--cookie": enterCookie = true
                 case "--clear-key": clearKey = true
                 case "--clear-cookie": clearCookie = true
+                case "--auth":
+                    guard let value = flags.next(),
+                          let mode = PlanAuthentication(rawValue: value == "api-key" ? "apiKey" : value) else {
+                        throw invalidUsage("plan")
+                    }
+                    options.authentication = mode == .automatic ? nil : mode
                 case "--region", "--workspace", "--group", "--model":
                     guard let value = flags.next() else { throw invalidUsage("plan") }
                     let selected = value == "-" ? nil : value

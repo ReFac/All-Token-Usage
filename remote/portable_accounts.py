@@ -1,9 +1,11 @@
 """Account and official pricing sources for the portable Terminal edition."""
 
 from concurrent.futures import ThreadPoolExecutor
+import csv
 import datetime as dt
 from decimal import Decimal, InvalidOperation
 from html.parser import HTMLParser
+from hashlib import sha256
 import json
 import math
 import os
@@ -255,18 +257,26 @@ def cursor_usage_report(rows, start, end):
         if not any(value is not None for value in counts.values()):
             continue
         seen.add(identity)
-        raw_model = extra.get("model")
-        model = raw_model.strip() if isinstance(raw_model, str) else None
-        if model:
-            for prefix in ("auto-balance:", "auto-intelligence:"):
-                model = model.removeprefix(prefix)
-            if not model or model.casefold() == "auto":
-                model = None
+        model = cursor_model(extra.get("model"))
         raw_source = row.get("surface") or extra.get("surface") or row.get("clientType") or extra.get("clientType")
         source = {"desktop": "ide", "ide": "ide", "cli": "cli", "cloud_agent": "cloud", "cloud-agent": "cloud"}.get(
             raw_source.casefold() if isinstance(raw_source, str) else None)
         day = (when.replace(hour=0, minute=0, second=0, microsecond=0) - REFERENCE).total_seconds()
         grouped.setdefault((day, model, source), []).append(counts)
+    return cursor_bucket_report(grouped, (start - REFERENCE).total_seconds(), (end - REFERENCE).total_seconds())
+
+
+def cursor_model(value):
+    model = value.strip() if isinstance(value, str) else None
+    if model:
+        for prefix in ("auto-balance:", "auto-intelligence:"):
+            model = model.removeprefix(prefix)
+        if model and model.casefold() not in {"auto", "default", "unknown"}:
+            return model
+    return None
+
+
+def cursor_bucket_report(grouped, start, end):
     buckets = []
     for key in sorted(grouped, key=lambda item: (-item[0], item[1] or "", item[2] or "")):
         day, model, source = key
@@ -282,10 +292,46 @@ def cursor_usage_report(rows, start, end):
         if source:
             values["source"] = source
         buckets.append(values)
-    return {"buckets": buckets, "startAt": (start - REFERENCE).total_seconds(), "fetchedAt": (end - REFERENCE).total_seconds()}
+    return {"buckets": buckets, "startAt": start, "fetchedAt": end}
+
+
+def cursor_csv_report(path):
+    required = {"date", "model", "input (w/ cache write)", "input (w/o cache write)", "cache read", "output tokens", "total tokens"}
+    problem = "No token events were found in a supported Cursor usage CSV."
+    grouped = {}
+    try:
+        with path.open(encoding="utf-8-sig", newline="") as stream:
+            rows = csv.DictReader(stream, strict=True)
+            if not required.issubset(name.strip().casefold() for name in rows.fieldnames or ()):
+                raise ValueError(problem)
+            for columns in rows:
+                fields = {name.strip().casefold(): value.strip() for name, value in columns.items()
+                          if isinstance(name, str) and isinstance(value, str)}
+                if fields.get("product", "cursor").casefold() not in {"", "cursor"}:
+                    continue
+                stamp = timestamp(fields.get("date"))
+                cached, write, fresh, output, total = (integer(fields.get(name)) for name in (
+                    "cache read", "input (w/ cache write)", "input (w/o cache write)", "output tokens", "total tokens"))
+                if not stamp or not total or None in (cached, write, fresh, output) or fresh + write + cached + output != total:
+                    continue
+                when = dt.datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+                day = (when.replace(hour=0, minute=0, second=0, microsecond=0) - REFERENCE).total_seconds()
+                source = "cloud" if fields.get("cloud agent id", "").startswith("bc-") else None
+                key = day, cursor_model(fields.get("model")), source
+                grouped.setdefault(key, []).append({"total": total, "input": fresh + write + cached,
+                                                    "output": output, "cachedInput": cached, "cacheWrite": write})
+    except (csv.Error, UnicodeError) as error:
+        raise ValueError(problem) from error
+    if not grouped:
+        raise ValueError(problem)
+    report = cursor_bucket_report(grouped, min(key[0] for key in grouped),
+                                  (dt.datetime.now(dt.timezone.utc) - REFERENCE).total_seconds())
+    return {**report, "importedFromCSV": True}
 
 
 def cursor_dashboard(env):
+    if env.get("TOKEN_USAGE_PROFILE_AUTHENTICATION") == "apiKey":
+        return None, "Account subscription quota is unavailable for this API or cloud credential."
     cookie = cookie_header(env.get("CURSOR_USAGE_COOKIE"), "WorkosCursorSessionToken")
     if not cookie:
         return None, "Sign in to Cursor to load dashboard token usage."
@@ -345,6 +391,11 @@ def opencode(env):
     auth = optional_object(root / "opencode" / "auth.json")
     key = secret(env.get("OPENCODE_GO_API_KEY") or obj(auth.get("opencode-go")).get("key") or env.get("OPENCODE_API_KEY"))
     cookie = cookie_header(env.get("OPENCODE_GO_COOKIE"), "__Host-console_session")
+    mode = env.get("TOKEN_USAGE_PLAN_AUTHENTICATION")
+    if mode == "account":
+        key = None
+    if mode == "apiKey":
+        cookie = None
     workspace = secret(env.get("OPENCODE_GO_WORKSPACE_ID"))
     origin = "https://opencode.ai"
     result = {}
@@ -373,35 +424,150 @@ def opencode(env):
 
 
 def kimi(env):
-    key = secret(env.get("KIMI_API_KEY"))
-    if not key or not key.startswith("sk-kimi-"):
-        return [], None
-    result = get_json("https://api.kimi.com/coding/v1/usages", bearer(key))
+    mode = env.get("TOKEN_USAGE_PLAN_AUTHENTICATION", "automatic")
+    if mode == "automatic" and env.get("TOKEN_USAGE_PROFILE_AUTHENTICATION") == "apiKey":
+        return [], None, "Kimi Open Platform is billed separately. Select Kimi Code API key in subscription settings to check membership quota."
+    default_base = "https://api.kimi.com/coding/v1"
+    allowed_bases = (default_base, "https://api.kimi.ai/coding/v1")
+    override = env.get("KIMI_CODE_BASE_URL")
+    api_base = (override or default_base).strip().rstrip("/")
+    key = None
+    if mode != "account" and api_base in allowed_bases:
+        key = next((value for name in ("KIMI_CODE_API_KEY", "KIMI_API_KEY")
+                    if (value := secret(env.get(name))) and value.startswith("sk-kimi-")), None)
+    if mode != "apiKey":
+        account = kimi_account_credential(env, override, allowed_bases)
+        if account:
+            try:
+                reading = parse_kimi(get_json(account[0] + "/usages", bearer(account[1])))
+                if reading[0] or not key:
+                    return reading
+            except (OSError, ValueError):
+                if not key:
+                    raise
+    if key:
+        return parse_kimi(get_json(api_base + "/usages", bearer(key)))
+    if mode == "apiKey":
+        return [], None, "Kimi Code quota requires a Kimi Code Console API key. Open Platform keys are billed separately."
+    return [], None, "Kimi Code account quota requires a current run of kimi login. View shared credits in Kimi Membership."
+
+
+def kimi_account_credential(env, override, allowed_bases):
+    default_base = allowed_bases[0]
+    allowed_auth = ("https://auth.kimi.com", "https://auth.kimi.ai")
+    for folder, variable in ((".kimi-code", "KIMI_CODE_HOME"), (".kimi", "KIMI_SHARE_DIR")):
+        if folder == ".kimi" and variable not in env:
+            variable = "KIMI_HOME"
+        root = (Path(env[variable]).expanduser() if env.get(variable) else Path.home() / folder)
+        config = read_kimi_config(root / "config.toml")
+        base = (override or config.get("base_url") or default_base).strip().rstrip("/")
+        oauth_host = (env.get("KIMI_CODE_OAUTH_HOST") or env.get("KIMI_OAUTH_HOST") or
+                      (config.get("oauth_host") if override is None else None) or allowed_auth[0]).strip().rstrip("/")
+        if base not in allowed_bases or oauth_host not in allowed_auth:
+            continue
+        slot = "kimi-code"
+        if base != default_base or oauth_host != allowed_auth[0]:
+            scope = json.dumps({"oauthHost": oauth_host, "baseUrl": base}, separators=(",", ":"))
+            slot = "kimi-code-env-" + sha256(scope.encode()).hexdigest()[:16]
+        token = optional_object(root / "credentials" / (slot + ".json"))
+        expiry = measured_reset(token.get("expires_at"))
+        key = secret(token.get("access_token"))
+        if key and expiry is not None and expiry > (dt.datetime.now(dt.timezone.utc) - REFERENCE).total_seconds() + 5:
+            return base, key
+    return None
+
+
+def read_kimi_config(file):
+    values = {}
+    section = ""
+    try:
+        if file.stat().st_size > 1_000_000:
+            return values
+        for line in file.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if line.startswith("["):
+                section = line.split("]", 1)[0].replace("'", '"')
+                continue
+            field = {'[providers."managed:kimi-code"': "base_url",
+                     '[providers."managed:kimi-code".oauth': "oauth_host"}.get(section)
+            if field:
+                match = re.match(rf'^{field}\s*=\s*([\'\"])(.*?)\1', line)
+                if match:
+                    values[field] = match[2]
+    except (OSError, UnicodeError):
+        pass
+    return values
+
+
+def parse_kimi(result):
     data = obj(result.get("data")) or result
-    data = obj(data.get("quota")) or data
-    usage = obj(data.get("usages"))
+    quota = obj(data.get("quota")) or data
+    usage = obj(quota.get("usages")) or obj(data.get("usages"))
     readings = []
-    for aliases, minutes in ((("limit5h", "limit_5h"), 300), (("limit7d", "limit_7d"), 10080),
-                             (("limitMonthTotal", "limit_month_total"), 43200)):
+    for row in quota.get("limits") or data.get("limits") or []:
+        duration = obj(row.get("window"))
+        unit = str(duration.get("timeUnit", "")).upper().removeprefix("TIME_UNIT_")
+        minutes = (integer(duration.get("duration")) or 0) * {"MINUTE": 1, "HOUR": 60, "DAY": 1440, "WEEK": 10080}.get(unit, 0)
+        if not 0 < minutes <= 43200:
+            continue
+        detail = obj(row.get("detail"))
+        used = ratio(detail.get("used"), detail.get("limit"))
+        if used is None:
+            remaining = ratio(detail.get("remaining"), detail.get("limit"))
+            used = 100 - remaining if remaining is not None else None
+        name = PERIODS.get(minutes, f"{minutes}-minute limit")
+        readings.extend(present([window(name, used, first(detail, "resetTime", "resetAt"), minutes)]))
+    for aliases, minutes, name in ((("limit5h", "limit_5h"), 300, "Five-hour limit"),
+                                    (("limit7d", "limit_7d"), 10080, "Weekly limit"),
+                                    (("monthTotal", "limit_month_total"), 43200, "Monthly membership credits")):
+        if any(row["name"] == name for row in readings):
+            continue
         row = obj(first(usage, *aliases))
         used = number(first(row, "usedRatio", "used_ratio"))
         if used is not None:
-            readings.append(window(PERIODS[minutes], used * 100, first(row, "resetAt", "reset_time", "resetTime"), minutes))
+            readings.extend(present([window(name, used * 100, first(row, "resetAt", "reset_time", "resetTime"), minutes)]))
     if not any(row and row["name"] == "Weekly limit" for row in readings):
-        aggregate = obj(data.get("usage"))
+        aggregate = obj(quota.get("usage")) or obj(data.get("usage"))
         used = ratio(aggregate.get("used"), aggregate.get("limit"))
         if used is None:
             remaining = ratio(aggregate.get("remaining"), aggregate.get("limit"))
             used = 100 - remaining if remaining is not None else None
-        readings.append(window("Weekly limit", used, first(aggregate, "resetTime", "resetAt"), 10080))
-    return present(readings), data.get("plan")
+        readings.extend(present([window("Weekly limit", used, first(aggregate, "resetTime", "resetAt"), 10080)]))
+    if not readings:
+        message = "Kimi Code returned no membership quota. Open Kimi Membership to view available credits."
+    elif not any(row["name"] == "Monthly membership credits" for row in readings):
+        message = "Kimi Code did not return shared monthly credits. View them in Kimi Membership."
+    else:
+        message = None
+    return readings, quota.get("planName") or data.get("planName") or ("Kimi Membership" if readings else None), message
 
 
 def zcode(env):
-    key = secret(env.get("ZAI_CODING_PLAN_API_KEY") or env.get("ZAI_API_KEY"))
+    mode = env.get("TOKEN_USAGE_PLAN_AUTHENTICATION")
+    region = env.get("ZAI_CODING_PLAN_REGION")
+    key, host = None, "open.bigmodel.cn" if region == "cn" else "api.z.ai"
+    if mode != "account":
+        key = secret(env.get("ZAI_CODING_PLAN_API_KEY") or env.get("ZAI_API_KEY"))
+        if not key:
+            key = secret(env.get("BIGMODEL_API_KEY"))
+            if key:
+                host = "open.bigmodel.cn"
+    if not key and mode != "apiKey":
+        root = Path(env["ZCODE_HOME"]).expanduser() if env.get("ZCODE_HOME") else Path.home() / ".zcode"
+        config = optional_object(root / "cli" / "config.json")
+        model = config.get("model")
+        if isinstance(model, list) and model:
+            model = model[0]
+        if isinstance(model, str):
+            options = obj(obj(obj(config.get("provider")).get(model.split("/", 1)[0])).get("options"))
+            endpoint = parse.urlsplit(options.get("baseURL", ""))
+            if (endpoint.scheme == "https" and endpoint.hostname in ("api.z.ai", "open.bigmodel.cn", "dev.bigmodel.cn")
+                    and endpoint.port in (None, 443) and endpoint.username is None and endpoint.password is None
+                    and (region is None or (region == "cn") == (endpoint.hostname != "api.z.ai"))):
+                key = secret(options.get("apiKey"))
+                host = endpoint.hostname
     if not key:
         return [], None
-    host = "open.bigmodel.cn" if env.get("ZAI_CODING_PLAN_REGION") == "cn" else "api.z.ai"
     result = obj(get_json(f"https://{host}/api/monitor/usage/quota/limit", {"Authorization": key}).get("data"))
     values = []
     for row in result.get("limits", []):
@@ -423,6 +589,11 @@ def minimax(env):
     key_host = "www.minimaxi.com" if cn else "www.minimax.io"
     console = "platform.minimaxi.com" if cn else "platform.minimax.io"
     key, cookie = secret(env.get("MINIMAX_API_KEY")), cookie_header(env.get("MINIMAX_COOKIE"), "_token")
+    mode = env.get("TOKEN_USAGE_PLAN_AUTHENTICATION")
+    if mode == "account":
+        key = None
+    if mode == "apiKey":
+        cookie = None
     result = {}
     if key:
         try:
@@ -473,12 +644,20 @@ def probe(provider, title, store, env=None):
     lookup = {
         "codex": lambda: codex(executable, env), "antigravity": lambda: antigravity(executable, env),
         "claude": lambda: claude(env, store), "cursor": lambda: cursor(env), "opencode": lambda: opencode(env),
-        "kimi": lambda: kimi(env), "zcode": lambda: zcode(env), "minimax": lambda: minimax(env),
+        "zcode": lambda: zcode(env), "minimax": lambda: minimax(env),
         "grok": lambda: grok(executable, env), "devin": lambda: ([], None),
     }
     message = None
     try:
-        windows, plan = lookup[provider]()
+        method = env.get("TOKEN_USAGE_PROFILE_AUTHENTICATION")
+        if (method == "apiKey" and provider in ("codex", "claude", "grok", "cursor")
+                or provider == "antigravity" and method in ("geminiKey", "gcloud")):
+            windows, plan = [], None
+            message = "Account subscription quota is unavailable for this API or cloud credential."
+        elif provider == "kimi":
+            windows, plan, message = kimi(env)
+        else:
+            windows, plan = lookup[provider]()
     except (OSError, ValueError, TypeError, subprocess.SubprocessError):
         windows, plan = [], None
         message = "The provider did not return account quota. Check your sign-in or API key."
@@ -486,8 +665,10 @@ def probe(provider, title, store, env=None):
               "checkedAt": (dt.datetime.now(dt.timezone.utc) - REFERENCE).total_seconds()}
     if isinstance(plan, str) and plan:
         result["planName"] = plan
-    if not windows:
-        result["message"] = message or f"{title} did not expose quota for this sign-in on this platform."
+    if message:
+        result["message"] = message
+    elif not windows:
+        result["message"] = f"{title} did not expose quota for this sign-in on this platform."
     return result
 
 

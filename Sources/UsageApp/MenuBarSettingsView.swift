@@ -147,8 +147,7 @@ struct MenuBarStatusLabel: View {
         for provider in model.settings.orderedProviders where selected.contains(provider) {
             guard let window = accounts[provider]?.windows.filter({ $0.resetsAt.map { $0 > now } ?? true })
                 .max(by: { $0.usedPercent < $1.usedPercent }) else { continue }
-            let used = min(100, max(0, window.usedPercent))
-            let percent = (options.measure == .used ? used : 100 - used) / 100
+            let percent = options.measure.fraction(for: window)
             return provider.name + " " + percent.formatted(.percent.precision(.fractionLength(0...1)).locale(l.locale))
         }
         return "—"

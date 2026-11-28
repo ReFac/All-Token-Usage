@@ -20,9 +20,10 @@ enum CodingPlanQuotaProbe {
 
     private static func openCode(home: URL, environment: [String: String]) async throws -> Reading {
         let origin = "https://opencode.ai"
-        let cookie = cookieHeader(environment["OPENCODE_GO_COOKIE"], requiring: "__Host-console_session")
+        let authentication = PlanAuthentication.selected(in: environment)
+        let cookie = authentication.allowsAccount ? cookieHeader(environment["OPENCODE_GO_COOKIE"], requiring: "__Host-console_session") : nil
         let workspace = identifier(environment["OPENCODE_GO_WORKSPACE_ID"])
-        let key = openCodeKey(home: home, environment: environment)
+        let key = authentication.allowsKey ? openCodeKey(home: home, environment: environment) : nil
         if let cookie, let workspace {
             do {
                 let result = try await AccountProbe.getJSON("\(origin)/console/api/go/status", headers: [
@@ -43,8 +44,8 @@ enum CodingPlanQuotaProbe {
             }
             return parseOpenCode(result)
         }
-        return Reading(message: environment["OPENCODE_GO_COOKIE"] == nil ? nil
-            : "OpenCode console access requires the session cookie and its workspace ID.")
+        let needsConsole = authentication == .account || (authentication.allowsAccount && environment["OPENCODE_GO_COOKIE"] != nil)
+        return Reading(message: needsConsole ? "OpenCode console access requires the session cookie and its workspace ID." : nil)
     }
 
     static func parseOpenCode(_ result: JSONObject) -> Reading {
@@ -75,25 +76,52 @@ enum CodingPlanQuotaProbe {
     }
 
     private static func kimi(home: URL, environment: [String: String]) async throws -> Reading {
+        let authentication = PlanAuthentication.selected(in: environment)
+        if authentication == .automatic && environment[AccountProfiles.authenticationEnvironment] == AccountLoginMethod.apiKey.rawValue {
+            return Reading(message: "Kimi Open Platform is billed separately. Select Kimi Code API key in subscription settings to check membership quota.")
+        }
         let configuredBase = environment["KIMI_CODE_BASE_URL"]
-        let defaultBase = "https://api.kimi.com/coding/v1"
-        if let key = AccountProbe.credential(environment["KIMI_API_KEY"] ?? environment["KIMI_CODE_API_KEY"]),
-           let base = kimiBase(configuredBase ?? defaultBase) {
-            let result = try await AccountProbe.getJSON("\(base)/usages", authorization: "Bearer \(key)")
+        let apiBase = kimiBase(configuredBase ?? kimiDefaultBase)
+        let key = authentication.allowsKey && apiBase != nil ? [environment["KIMI_CODE_API_KEY"], environment["KIMI_API_KEY"]]
+            .compactMap { AccountProbe.credential($0) }.first { $0.hasPrefix("sk-kimi-") } : nil
+        if authentication.allowsAccount, let account = kimiAccountCredential(home: home, environment: environment) {
+            do {
+                let result = try await AccountProbe.getJSON("\(account.base)/usages", authorization: "Bearer \(account.token)")
+                let reading = parseKimi(result)
+                if !reading.windows.isEmpty || key == nil { return reading }
+            } catch {
+                if key == nil { throw error }
+            }
+        }
+        if let key, let apiBase {
+            let result = try await AccountProbe.getJSON("\(apiBase)/usages", authorization: "Bearer \(key)")
             return parseKimi(result)
         }
+        if authentication == .apiKey {
+            return Reading(message: "Kimi Code quota requires a Kimi Code Console API key. Open Platform keys are billed separately.")
+        }
+        return Reading(message: authentication == .account
+            ? "Kimi Code account quota requires a current run of kimi login. View shared credits in Kimi Membership."
+            : nil)
+    }
+
+    private static let kimiDefaultBase = "https://api.kimi.com/coding/v1"
+
+    private static func kimiAccountCredential(home: URL, environment: [String: String]) -> (base: String, token: String)? {
+        let configuredBase = environment["KIMI_CODE_BASE_URL"]
         let context = ScanContext(home: home, environment: environment)
-        for directory in [context.directory(".kimi-code", environment: "KIMI_CODE_HOME"), context.directory(".kimi", environment: "KIMI_HOME")] {
+        let legacy = environment["KIMI_SHARE_DIR"] == nil ? "KIMI_HOME" : "KIMI_SHARE_DIR"
+        for directory in [context.directory(".kimi-code", environment: "KIMI_CODE_HOME"), context.directory(".kimi", environment: legacy)] {
             let config = (try? String(contentsOf: directory.appending(path: "config.toml"), encoding: .utf8)) ?? ""
             let managed = #"providers."managed:kimi-code""#
-            let baseSetting = configuredBase ?? tomlValue(config, section: managed, key: "base_url") ?? defaultBase
+            let baseSetting = configuredBase ?? tomlValue(config, section: managed, key: "base_url") ?? kimiDefaultBase
             let oauthOverride = environment["KIMI_CODE_OAUTH_HOST"] ?? environment["KIMI_OAUTH_HOST"]
             let oauthSetting = oauthOverride ?? (configuredBase == nil
                 ? tomlValue(config, section: managed + ".oauth", key: "oauth_host") : nil) ?? "https://auth.kimi.com"
             let oauthHost = oauthSetting.trimmingCharacters(in: .whitespacesAndNewlines).trimmingSuffixSlash()
             guard let base = kimiBase(baseSetting), ["https://auth.kimi.com", "https://auth.kimi.ai"].contains(oauthHost) else { continue }
             let slot: String
-            if base == defaultBase && oauthHost == "https://auth.kimi.com" { slot = "kimi-code" }
+            if base == kimiDefaultBase && oauthHost == "https://auth.kimi.com" { slot = "kimi-code" }
             else {
                 let scope = Data("{\"oauthHost\":\"\(oauthHost)\",\"baseUrl\":\"\(base)\"}".utf8)
                 let hash = SHA256.hash(data: scope).prefix(8).map { String(format: "%02x", $0) }.joined()
@@ -103,15 +131,14 @@ enum CodingPlanQuotaProbe {
             guard let data = try? Data(contentsOf: file), let credentials = try? JSONFields.object(data),
                   let expiresAt = JSONFields.date(credentials["expires_at"]), expiresAt > Date().addingTimeInterval(5),
                   let token = AccountProbe.credential(credentials["access_token"] as? String) else { continue }
-            let result = try await AccountProbe.getJSON("\(base)/usages", authorization: "Bearer \(token)")
-            return parseKimi(result)
+            return (base, token)
         }
-        return Reading()
+        return nil
     }
 
     private static func kimiBase(_ value: String) -> String? {
         let candidate = value.trimmingCharacters(in: .whitespacesAndNewlines).trimmingSuffixSlash()
-        return ["https://api.kimi.com/coding/v1", "https://api.kimi.ai/coding/v1"].contains(candidate) ? candidate : nil
+        return [kimiDefaultBase, "https://api.kimi.ai/coding/v1"].contains(candidate) ? candidate : nil
     }
 
     private static func tomlValue(_ toml: String, section: String, key: String) -> String? {
@@ -161,27 +188,38 @@ enum CodingPlanQuotaProbe {
         if !windows.contains(where: { $0.durationMinutes == 10_080 }),
            let weekly = fromTotals("Weekly limit", (quota["usage"] ?? data["usage"]) as? JSONObject, minutes: 10_080)
                 ?? fromRatio("Weekly limit", "limit7d", "limit_7d", minutes: 10_080) { windows.append(weekly) }
-        if let monthly = fromRatio("Monthly limit", "monthTotal", "limit_month_total", minutes: 43_200) { windows.append(monthly) }
-        if let code = fromRatio("Monthly code limit", "monthCode", "limit_month_code", minutes: 43_200) { windows.append(code) }
+        if let monthly = fromRatio("Monthly membership credits", "monthTotal", "limit_month_total", minutes: 43_200) {
+            windows.append(monthly)
+        }
         var seen = Set<String>()
-        return Reading(windows: windows.filter { seen.insert($0.name).inserted }, planName: AccountProbe.planLabel(quota["planName"] ?? data["planName"]))
+        let planName = AccountProbe.planLabel(quota["planName"] ?? data["planName"])
+        let message: String? = if windows.isEmpty {
+            "Kimi Code returned no membership quota. Open Kimi Membership to view available credits."
+        } else if !windows.contains(where: { $0.name == "Monthly membership credits" }) {
+            "Kimi Code did not return shared monthly credits. View them in Kimi Membership."
+        } else {
+            nil
+        }
+        return Reading(windows: windows.filter { seen.insert($0.name).inserted },
+                       planName: planName ?? (windows.isEmpty ? nil : "Kimi Membership"), message: message)
     }
 
     private static func glm(home: URL, environment: [String: String]) async throws -> Reading {
+        let authentication = PlanAuthentication.selected(in: environment)
         let region = environment["ZAI_CODING_PLAN_REGION"]?.lowercased()
         let cn = region == "cn"
         let configuredHost = cn ? "open.bigmodel.cn" : "api.z.ai"
         let auth: (key: String, host: String)?
-        if let key = AccountProbe.credential(environment["ZAI_CODING_PLAN_API_KEY"] ?? environment["ZAI_API_KEY"]) {
+        if authentication.allowsKey, let key = AccountProbe.credential(environment["ZAI_CODING_PLAN_API_KEY"] ?? environment["ZAI_API_KEY"]) {
             auth = (key, configuredHost)
-        } else if let key = AccountProbe.credential(environment["BIGMODEL_API_KEY"]) {
+        } else if authentication.allowsKey, let key = AccountProbe.credential(environment["BIGMODEL_API_KEY"]) {
             auth = (key, "open.bigmodel.cn")
-        } else {
+        } else if authentication.allowsAccount {
             auth = zcodeCredentials(home: home, environment: environment).flatMap { token in
                 guard region == nil || (token.host != "api.z.ai") == cn else { return nil }
                 return token
             }
-        }
+        } else { auth = nil }
         guard let auth else { return Reading() }
         let result = try await AccountProbe.getJSON("https://\(auth.host)/api/monitor/usage/quota/limit", authorization: auth.key)
         return parseGLM(result)
@@ -229,13 +267,14 @@ enum CodingPlanQuotaProbe {
     }
 
     private static func miniMax(environment: [String: String]) async throws -> Reading {
+        let authentication = PlanAuthentication.selected(in: environment)
         let cn = environment["MINIMAX_REGION"]?.lowercased() == "cn"
         let keyHost = cn ? "www.minimaxi.com" : "www.minimax.io"
         let consoleHost = cn ? "platform.minimaxi.com" : "platform.minimax.io"
         let cookieHost = cn ? keyHost : consoleHost
         let model = identifier(environment["MINIMAX_MODEL"])
-        let key = AccountProbe.credential(environment["MINIMAX_API_KEY"])
-        let cookie = cookieHeader(environment["MINIMAX_COOKIE"], requiring: "_token")
+        let key = authentication.allowsKey ? AccountProbe.credential(environment["MINIMAX_API_KEY"]) : nil
+        let cookie = authentication.allowsAccount ? cookieHeader(environment["MINIMAX_COOKIE"], requiring: "_token") : nil
         if let key {
             do {
                 let result = try await AccountProbe.getJSON("https://\(keyHost)/v1/token_plan/remains", authorization: "Bearer \(key)", headers: ["Content-Type": "application/json"])

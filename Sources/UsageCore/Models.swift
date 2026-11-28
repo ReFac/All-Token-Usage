@@ -97,10 +97,11 @@ public struct ConversationInventoryEntry: Codable, Equatable, Identifiable, Send
     public let timestamp: Date?
     public let source: String?
     public let origin: String?
+    public let parentConversationID: String?
 
     public init(
         provider: Provider, conversationID: String, title: String?, project: String?, timestamp: Date?,
-        source: String?, origin: String? = nil
+        source: String?, origin: String? = nil, parentConversationID: String? = nil
     ) {
         self.provider = provider
         self.conversationID = conversationID
@@ -109,6 +110,7 @@ public struct ConversationInventoryEntry: Codable, Equatable, Identifiable, Send
         self.timestamp = timestamp
         self.source = source
         self.origin = origin
+        self.parentConversationID = parentConversationID
     }
 
     public var id: ConversationKey {
@@ -130,10 +132,20 @@ public struct UsageRecord: Codable, Equatable, Identifiable, Sendable {
     public let origin: String?
     public let source: String?
 
+    public let parentConversationID: String?
+    public let parentTitle: String?
+    public let agentID: String?
+    public let isAutomaticReview: Bool?
+
+    public var memberKey: ConversationKey {
+        ConversationKey(provider: provider, conversationID: agentID ?? conversationID, origin: origin)
+    }
+
     public init(
         provider: Provider, conversationID: String, eventID: String, model: String?,
         timestamp: Date?, tokens: TokenCounts, title: String? = nil, project: String? = nil,
-        modelVendor: String? = nil, cacheWriteLong: Int64? = nil, origin: String? = nil, source: String? = nil
+        modelVendor: String? = nil, cacheWriteLong: Int64? = nil, origin: String? = nil, source: String? = nil,
+        parentConversationID: String? = nil, parentTitle: String? = nil, agentID: String? = nil, isAutomaticReview: Bool? = nil
     ) {
         self.provider = provider
         self.conversationID = conversationID
@@ -146,6 +158,10 @@ public struct UsageRecord: Codable, Equatable, Identifiable, Sendable {
         self.modelVendor = modelVendor
         self.cacheWriteLong = cacheWriteLong
         self.origin = origin
+        self.parentConversationID = parentConversationID
+        self.parentTitle = parentTitle
+        self.agentID = agentID
+        self.isAutomaticReview = isAutomaticReview
         self.source = source
     }
 
@@ -158,12 +174,14 @@ public struct UsageRecord: Codable, Equatable, Identifiable, Sendable {
     }
     public var modelName: String { model ?? "Unknown model" }
 
-    func withMetadata(title: String? = nil, origin: String? = nil) -> Self {
+    func withMetadata(title: String? = nil, origin: String? = nil, parentID: String? = nil, parentTitle: String? = nil,
+                      agentID: String? = nil, automaticReview: Bool? = nil) -> Self {
         Self(
             provider: provider, conversationID: conversationID, eventID: eventID,
             model: model, timestamp: timestamp, tokens: tokens, title: title ?? self.title,
             project: project, modelVendor: modelVendor, cacheWriteLong: cacheWriteLong,
-            origin: origin ?? self.origin, source: source
+            origin: origin ?? self.origin, source: source, parentConversationID: parentID ?? parentConversationID,
+            parentTitle: parentTitle ?? self.parentTitle, agentID: agentID ?? self.agentID, isAutomaticReview: automaticReview ?? isAutomaticReview
         )
     }
 
@@ -194,6 +212,7 @@ public struct UsageSnapshot: Sendable {
     public var records: [UsageRecord] = []
     public var conversationInventory: [ConversationInventoryEntry] = []
     public var cursorAccountUsage: CursorAccountUsage?
+    public var cursorImportedUsage: CursorAccountUsage?
     public var cursorAccountUsageMessage: String?
     public var sources: [SourceStatus] = []
     public var scannedAt: Date?
@@ -207,13 +226,26 @@ public struct UsageSnapshot: Sendable {
     public func filteredInventory(
         provider: Provider? = nil, search: String = "", since: Date? = nil, until: Date? = nil
     ) -> [ConversationInventoryEntry] {
-        conversationInventory.filter { entry in
-            guard provider == nil || provider == entry.provider else { return false }
+        let scoped = provider.map { selected in conversationInventory.filter { $0.provider == selected } } ?? conversationInventory
+        guard since != nil || until != nil || !search.isEmpty else { return scoped }
+        var matches = scoped.filter { entry in
             if let since, !(entry.timestamp.map { $0 >= since } ?? false) { return false }
             if let until, !(entry.timestamp.map { $0 < until } ?? false) { return false }
             return search.isEmpty || [entry.conversationID, entry.title ?? "", entry.project ?? "", entry.origin ?? ""]
                 .contains { $0.localizedStandardContains(search) }
         }
+        let indexed = Dictionary(scoped.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        var included = Set(matches.map(\.id))
+        for entry in matches where entry.parentConversationID != nil {
+            var next = entry.parentConversationID
+            while let parent = next {
+                let key = ConversationKey(provider: entry.provider, conversationID: parent, origin: entry.origin)
+                guard let ancestor = indexed[key], included.insert(key).inserted else { break }
+                matches.append(ancestor)
+                next = ancestor.parentConversationID
+            }
+        }
+        return matches
     }
 
     public func filtered(
@@ -272,6 +304,7 @@ public struct UsageSummary: Codable, Sendable {
     public private(set) var cacheHitRateEvents = 0
 
     public init(_ records: [UsageRecord], pricing: PricingCatalog) {
+        var ratesByModel: [PricingCatalog.ModelKey: [OfficialRate]] = [:]
         var eligibleInput = MeasuredCount()
         var eligibleHits = MeasuredCount()
         for record in records {
@@ -284,7 +317,19 @@ public struct UsageSummary: Codable, Sendable {
             cacheWrite.append(record.tokens.cacheWrite)
             cacheTokens.append(adding(record.tokens.cachedInput, record.tokens.cacheWrite))
             reasoning.append(record.tokens.reasoning)
-            cost.append(pricing.estimate(record))
+            if let model = record.model, let input = record.tokens.input {
+                let key = PricingCatalog.ModelKey(model: model, vendor: record.modelVendor, provider: record.provider)
+                let tiers: [OfficialRate]
+                if let cached = ratesByModel[key] {
+                    tiers = cached
+                } else {
+                    tiers = pricing.rates(for: key)
+                    ratesByModel[key] = tiers
+                }
+                cost.append(tiers.first { $0.minimumInput <= input }?.estimate(record))
+            } else {
+                cost.append(nil)
+            }
             if let input = record.tokens.input, let hit = record.tokens.cachedInput, hit <= input {
                 eligibleInput.append(input)
                 eligibleHits.append(hit)
@@ -297,6 +342,45 @@ public struct UsageSummary: Codable, Sendable {
     }
 }
 
+private struct ConversationHierarchy {
+    private var parents: [ConversationKey: ConversationKey] = [:]
+    private var roots: [ConversationKey: ConversationKey] = [:]
+
+    init(_ records: [UsageRecord], inventory: [ConversationInventoryEntry]) {
+        for entry in inventory {
+            if let parent = entry.parentConversationID, parent != entry.conversationID {
+                parents[entry.id] = ConversationKey(provider: entry.provider, conversationID: parent, origin: entry.origin)
+            }
+        }
+        for record in records {
+            if let parent = record.parentConversationID, parent != record.conversationID {
+                parents[record.conversation] = ConversationKey(provider: record.provider, conversationID: parent, origin: record.origin)
+            }
+        }
+    }
+
+    mutating func root(_ key: ConversationKey) -> ConversationKey {
+        if let cached = roots[key] { return cached }
+        var current = key
+        var visited = Set<ConversationKey>()
+        while let parent = parents[current], visited.insert(current).inserted {
+            if let cached = roots[parent] { current = cached; break }
+            current = parent
+        }
+        if visited.contains(current) { current = visited.min { $0.conversationID < $1.conversationID } ?? key }
+        for member in visited { roots[member] = current }
+        roots[key] = current
+        return current
+    }
+
+    mutating func root(for row: UsageRecord) -> ConversationKey {
+        if row.isAutomaticReview == true && row.parentConversationID == nil && parents[row.conversation] == nil {
+            return ConversationKey(provider: row.provider, conversationID: "unlinked-reviews:" + (row.project ?? ""), origin: row.origin)
+        }
+        return root(row.conversation)
+    }
+}
+
 public struct ConversationUsage: Identifiable, Sendable {
     public let id: ConversationKey
     public let title: String
@@ -305,25 +389,50 @@ public struct ConversationUsage: Identifiable, Sendable {
     public let records: [UsageRecord]
     public let source: String?
 
+    public let members: [ConversationKey]
+    public let isUnlinkedReviewGroup: Bool
+
     public var models: [String] { Set(records.map(\.modelName)).sorted() }
 
+    public static func matching(
+        sessionID: String, records: [UsageRecord], inventory: [ConversationInventoryEntry]
+    ) -> (records: [UsageRecord], inventory: [ConversationInventoryEntry]) {
+        var hierarchy = ConversationHierarchy(records, inventory: inventory)
+        return (records.filter { $0.conversationID == sessionID || $0.agentID == sessionID || hierarchy.root(for: $0).conversationID == sessionID },
+                inventory.filter { $0.conversationID == sessionID || hierarchy.root($0.id).conversationID == sessionID })
+    }
+
+    public static func count(_ records: [UsageRecord], inventory: [ConversationInventoryEntry] = []) -> Int {
+        var hierarchy = ConversationHierarchy(records, inventory: inventory)
+        var keys = Set<ConversationKey>()
+        for row in records { keys.insert(hierarchy.root(for: row)) }
+        for entry in inventory { keys.insert(hierarchy.root(entry.id)) }
+        return keys.count
+    }
+
     public static func group(_ records: [UsageRecord], inventory: [ConversationInventoryEntry] = []) -> [Self] {
-        let groups = Dictionary(grouping: records, by: \.conversation)
-        let listed = Dictionary(inventory.map { ($0.id, $0) }, uniquingKeysWith: { first, second in
-            (first.timestamp ?? .distantPast) >= (second.timestamp ?? .distantPast) ? first : second
-        })
+        var hierarchy = ConversationHierarchy(records, inventory: inventory)
+        let groups = Dictionary(grouping: records) { hierarchy.root(for: $0) }
+        let listed = Dictionary(grouping: inventory) { hierarchy.root($0.id) }
         return Set(groups.keys).union(listed.keys).map { key in
             let ordered = (groups[key] ?? []).sorted(by: UsageRecord.isNewer)
-            let entry = listed[key]
-            let latest = [ordered.first?.timestamp, entry?.timestamp].compactMap { $0 }.max()
-            return Self(
-                id: key,
-                title: entry?.title?.nilIfEmpty ?? ordered.compactMap(\.title).first { !$0.isEmpty } ?? key.conversationID,
-                project: entry?.project?.nilIfEmpty ?? ordered.compactMap(\.project).first { !$0.isEmpty },
-                latest: latest,
-                records: ordered,
-                source: entry?.source ?? ordered.compactMap(\.source).first
-            )
+            let entries = listed[key] ?? []
+            let entry = entries.first { $0.id == key }
+            let main = ordered.first { $0.conversation == key && $0.agentID == nil }
+            let reviewGroup = main == nil && !ordered.isEmpty && ordered.allSatisfy { $0.isAutomaticReview == true }
+            let parentName = ordered.lazy.compactMap(\.parentTitle).first { !$0.isEmpty }
+            let title = entry?.title?.nilIfEmpty ?? main?.title?.nilIfEmpty ?? parentName
+                ?? (reviewGroup ? "Automatic reviews" : ordered.first(where: { $0.conversation == key && $0.title?.nilIfEmpty != nil })?.title)
+                ?? key.conversationID
+            var children = Set(ordered.map(\.memberKey))
+            children.formUnion(entries.map(\.id))
+            children.remove(key)
+            var members = children.sorted { $0.conversationID < $1.conversationID }
+            if !key.conversationID.hasPrefix("unlinked-reviews:") { members.insert(key, at: 0) }
+            return Self(id: key, title: title, project: entry?.project?.nilIfEmpty ?? main?.project ?? ordered.lazy.compactMap(\.project).first,
+                        latest: [ordered.first?.timestamp, entries.lazy.compactMap(\.timestamp).max()].compactMap { $0 }.max(),
+                        records: ordered, source: entry?.source ?? ordered.lazy.compactMap(\.source).first ?? entries.first?.source,
+                        members: members, isUnlinkedReviewGroup: reviewGroup)
         }.sorted { lhs, rhs in
             if lhs.latest == rhs.latest { return lhs.id.conversationID < rhs.id.conversationID }
             return (lhs.latest ?? .distantPast) > (rhs.latest ?? .distantPast)

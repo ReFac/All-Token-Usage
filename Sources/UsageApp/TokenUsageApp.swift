@@ -14,7 +14,7 @@ struct TokenUsageApp: App {
                 .preferredColorScheme(model.colorScheme)
                 .task { model.start() }
                 .fileImporter(
-                    isPresented: $model.showImporter, allowedContentTypes: [.json, .plainText, .data]
+                    isPresented: $model.showImporter, allowedContentTypes: [.json, .commaSeparatedText, .plainText, .data]
                 ) { result in
                     if let url = try? result.get() { model.importFile(url) }
                 }
@@ -264,7 +264,7 @@ final class UsageAppModel {
     }
 
     private func performRefresh() async {
-        if let latest = try? await engine.tick() { accept(latest) }
+        if let latest = try? await engine.pollForChanges() { accept(latest) }
     }
 
     func modifySettings(_ change: (inout AppSettings) -> Void) {
@@ -348,7 +348,10 @@ final class UsageAppModel {
             do {
                 let count = try await engine.importFile(url, provider: provider)
                 accept(try await engine.load())
-                actionMessage = language.text("Events imported", "已导入的事件数") + " · " + count.formatted(.number.locale(language.locale))
+                let label = url.pathExtension.lowercased() == "csv"
+                    ? language.text("Cursor account events imported", "已导入 Cursor 账户事件")
+                    : language.text("Events imported", "已导入的事件数")
+                actionMessage = label + " · " + count.formatted(.number.locale(language.locale))
             } catch {
                 actionMessage = language.text("Could not import this usage file.", "无法导入该用量文件。")
             }
@@ -455,6 +458,7 @@ private struct SettingsDelta: Sendable {
     func apply(to current: inout AppSettings) {
         if previous.language != next.language { current.language = next.language }
         if previous.theme != next.theme { current.theme = next.theme }
+        if previous.providerLogoStyle != next.providerLogoStyle { current.providerLogoStyle = next.providerLogoStyle }
         if previous.showMenuBar != next.showMenuBar { current.showMenuBar = next.showMenuBar }
         if previous.showDock != next.showDock { current.showDock = next.showDock }
         if previous.claudeSwitchPreference != next.claudeSwitchPreference {

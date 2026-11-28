@@ -57,6 +57,43 @@ import Testing
     }
 }
 
+@Test func antigravityEnrichesTranscriptUsageWithStoredConversationMetadata() throws {
+    try withAntigravityHome { root in
+        try writeAntigravityTranscript("""
+            {"type":"USER_INPUT","step_index":1,"content":"User prompt never used as a title"}
+            {"type":"PLANNER_RESPONSE","step_index":2,"model":"gemini-test","input_tokens":10,"output_tokens":3}
+            """, at: root, surface: "antigravity-ide")
+        let context = ScanContext(home: root, environment: [:])
+        let original = try #require(AntigravityAdapter.scan(context).records.first)
+        #expect(original.title == nil)
+
+        let directory = root.appending(path: ".gemini/antigravity-cli")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        var db: OpaquePointer?
+        #expect(sqlite3_open(directory.appending(path: "conversation_summaries.db").path, &db) == SQLITE_OK)
+        defer { sqlite3_close(db) }
+        let sql = """
+            CREATE TABLE conversation_summaries (conversation_id TEXT, title TEXT, preview TEXT, workspace_uris TEXT, parent_conversation_id TEXT);
+            CREATE TABLE conversation_parents (conversation_id TEXT PRIMARY KEY, parent_id TEXT);
+            INSERT INTO conversation_summaries VALUES ('sample-conversation','Evaluate fixtures','Ignore preview','["https://test.example/workspace", "file:///project/Dev%20Space"]',NULL),
+                ('reported-parent','Original conversation',NULL,NULL,NULL);
+            INSERT INTO conversation_parents VALUES ('sample-conversation','reported-parent');
+            """
+        #expect(sqlite3_exec(db, sql, nil, nil, nil) == SQLITE_OK)
+
+        let result = AntigravityAdapter.scan(context)
+        #expect(result.files == 1)
+        #expect(result.failures == 0)
+        let record = try #require(result.records.first)
+        #expect(record.id == original.id)
+        #expect(record.tokens == original.tokens)
+        #expect(record.title == "Evaluate fixtures")
+        #expect(record.project == "/project/Dev Space")
+        #expect(record.parentConversationID == "reported-parent")
+        #expect(record.parentTitle == "Original conversation")
+    }
+}
+
 private func withAntigravityHome(_ body: (URL) throws -> Void) throws {
     let manager = FileManager.default
     let root = manager.temporaryDirectory.appending(path: "antigravity-tests-" + UUID().uuidString)

@@ -17,11 +17,25 @@ public enum PlanKind: String, CaseIterable, Codable, Sendable, Identifiable {
     public var name: String {
         switch self {
         case .opencode: "OpenCode Go / Black"
-        case .kimi: "Kimi Coding Plan"
+        case .kimi: "Kimi Membership"
         case .glm: "GLM Coding Plan"
         case .minimax: "MiniMax"
         }
     }
+}
+
+public enum PlanAuthentication: String, CaseIterable, Codable, Identifiable, Sendable {
+    case automatic, account, apiKey
+
+    public var id: String { rawValue }
+    static let environmentKey = "TOKEN_USAGE_PLAN_AUTHENTICATION"
+
+    static func selected(in environment: [String: String]) -> Self {
+        environment[environmentKey].flatMap(Self.init(rawValue:)) ?? .automatic
+    }
+
+    var allowsAccount: Bool { self != .apiKey }
+    var allowsKey: Bool { self != .account }
 }
 
 public struct PlanOptions: Codable, Equatable, Sendable {
@@ -29,12 +43,15 @@ public struct PlanOptions: Codable, Equatable, Sendable {
     public var workspace: String?
     public var group: String?
     public var model: String?
+    public var authentication: PlanAuthentication?
 
-    public init(region: String? = nil, workspace: String? = nil, group: String? = nil, model: String? = nil) {
+    public init(region: String? = nil, workspace: String? = nil, group: String? = nil, model: String? = nil,
+                authentication: PlanAuthentication? = nil) {
         self.region = region
         self.workspace = workspace
         self.group = group
         self.model = model
+        self.authentication = authentication
     }
 
     fileprivate func validate(for kind: PlanKind) throws {
@@ -49,7 +66,7 @@ public struct PlanOptions: Codable, Equatable, Sendable {
         }
         guard (workspace == nil || kind == .opencode),
               (group == nil && model == nil || kind == .minimax),
-              (region == nil || kind == .glm || kind == .minimax) else {
+              (region == nil || kind == .kimi || kind == .glm || kind == .minimax) else {
             throw UsageError.invalidData("These options do not apply to this plan.")
         }
     }
@@ -82,6 +99,9 @@ public enum PlanCredentials {
             throw UsageError.invalidData("This plan uses an API key.")
         }
         let keyValue = try apiKey.map(validateSecret)
+        if kind == .kimi, let keyValue, !keyValue.hasPrefix("sk-kimi-") {
+            throw UsageError.invalidData("Use a Kimi Code Console key starting with sk-kimi- for membership quota.")
+        }
         let cookieValue = try cookie.map(validateSecret)
         _ = try securedStore(paths).mutate("plans.json", default: [String: Entry]()) { values in
             var entry = values[kind.rawValue] ?? Entry()
@@ -100,13 +120,17 @@ public enum PlanCredentials {
         guard let kind = PlanKind.allCases.first(where: { $0.provider == provider }),
               let entry = try read(paths)[kind.rawValue] else { return base }
         var environment = base
+        environment[PlanAuthentication.environmentKey] = (entry.options.authentication ?? .automatic).rawValue
         switch kind {
         case .opencode:
             environment["OPENCODE_GO_API_KEY"] = entry.apiKey ?? environment["OPENCODE_GO_API_KEY"]
             environment["OPENCODE_GO_COOKIE"] = entry.cookie ?? environment["OPENCODE_GO_COOKIE"]
             environment["OPENCODE_GO_WORKSPACE_ID"] = entry.options.workspace ?? environment["OPENCODE_GO_WORKSPACE_ID"]
         case .kimi:
-            environment["KIMI_API_KEY"] = entry.apiKey ?? environment["KIMI_API_KEY"]
+            environment["KIMI_CODE_API_KEY"] = entry.apiKey ?? environment["KIMI_CODE_API_KEY"]
+            if let region = entry.options.region {
+                environment["KIMI_CODE_BASE_URL"] = "https://api.kimi.\(region == "cn" ? "com" : "ai")/coding/v1"
+            }
         case .glm:
             environment["ZAI_CODING_PLAN_API_KEY"] = entry.apiKey ?? environment["ZAI_CODING_PLAN_API_KEY"]
             environment["ZAI_CODING_PLAN_REGION"] = entry.options.region ?? environment["ZAI_CODING_PLAN_REGION"]

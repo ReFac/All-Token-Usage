@@ -2,7 +2,7 @@ import Darwin
 import Foundation
 
 public enum AccountLoginMethod: String, CaseIterable, Codable, Sendable, Identifiable {
-    case native, geminiKey, gcloud
+    case native, apiKey, geminiKey, gcloud
     public var id: String { rawValue }
 }
 
@@ -14,7 +14,18 @@ public struct AccountProfile: Codable, Equatable, Sendable, Identifiable {
 }
 
 public enum AccountProfiles {
-    public static let supported: [Provider] = [.codex, .claude, .antigravity, .opencode, .devin]
+    public static let supported = Provider.allCases.filter { !methods(for: $0).isEmpty }
+    static let authenticationEnvironment = "TOKEN_USAGE_PROFILE_AUTHENTICATION"
+
+    public static func methods(for provider: Provider) -> [AccountLoginMethod] {
+        switch provider {
+        case .codex, .claude, .grok, .opencode, .kimi: [.native, .apiKey]
+        case .cursor: [.apiKey]
+        case .antigravity: [.native, .geminiKey, .gcloud]
+        case .devin: [.native]
+        case .zcode, .minimax: []
+        }
+    }
 
     private struct Registry: Codable, Equatable {
         var profiles: [AccountProfile] = []
@@ -30,11 +41,14 @@ public enum AccountProfiles {
     }
 
     public static func add(
-        _ provider: Provider, name: String, method: AccountLoginMethod = .native, paths: AppPaths = AppPaths()
+        _ provider: Provider, name: String, method: AccountLoginMethod? = nil, paths: AppPaths = AppPaths()
     ) throws -> AccountProfile {
+        let offered = methods(for: provider)
+        guard let method = method ?? offered.first, offered.contains(method) else {
+            throw UsageError.invalidData("This provider does not support the selected sign-in method.")
+        }
         let label = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard supported.contains(provider), provider == .antigravity || method == .native,
-              !label.isEmpty, label.count <= 80,
+        guard !label.isEmpty, label.count <= 80,
               !label.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains) else {
             throw UsageError.invalidData("Choose a supported provider and enter an account name of up to 80 characters.")
         }
@@ -122,11 +136,21 @@ public enum AccountProfiles {
             try select(profile.id, provider: provider, paths: paths)
             return 0
         }
+        if keyVariable(for: profile) != nil {
+            let entered = try readSecret(language.text("API key", "API 密钥") + ": ")
+            let key = try PlanCredentials.validateSecret(entered)
+            _ = try PlanCredentials.securedStore(paths).mutate("profile-api-keys.json", default: [String: String]()) {
+                $0[profile.id] = key
+            }
+            try selectAfterLogin(profile, paths: paths)
+            return 0
+        }
 
         let base = ProcessInfo.processInfo.environment
         let environment = try environment(for: profile, paths: paths, base: base)
         let executable: URL
         let arguments: [String]
+        var input: Data?
         if profile.loginMethod == .gcloud {
             guard let value = findCommand("gcloud", paths: paths, environment: base) else {
                 throw UsageError.operation("Install Google Cloud CLI to create Application Default Credentials.")
@@ -138,21 +162,36 @@ public enum AccountProfiles {
                 throw UsageError.operation("Install the provider CLI before signing in.")
             }
             executable = value
-            arguments = switch provider {
-            case .codex: ["login"]
-            case .claude, .opencode, .devin: ["auth", "login"]
-            case .antigravity: ["acp", "--login"]
-            default: []
+            switch (provider, profile.loginMethod) {
+            case (.codex, .apiKey):
+                let entered = try readSecret(language.text("OpenAI API key", "OpenAI API 密钥") + ": ")
+                input = Data((try PlanCredentials.validateSecret(entered) + "\n").utf8)
+                arguments = ["login", "--with-api-key"]
+            case (.codex, _), (.grok, _), (.kimi, .native): arguments = ["login"]
+            case (.kimi, .apiKey):
+                print(language.text("In Kimi, enter /login and choose Kimi Platform API key.",
+                                    "请在 Kimi 中输入 /login 并选择 Kimi 开放平台 API 密钥。"))
+                arguments = []
+            case (.opencode, _):
+                print(profile.loginMethod == .apiKey
+                    ? language.text("Choose your provider and its API key option.", "请选择服务商及其 API 密钥选项。")
+                    : language.text("Choose your provider and its account sign-in option.", "请选择服务商及其账户登录选项。"))
+                arguments = ["auth", "login"]
+            case (.claude, _), (.devin, _): arguments = ["auth", "login"]
+            case (.antigravity, _): arguments = ["acp", "--login"]
+            default: throw UsageError.invalidData("This provider does not support the selected sign-in method.")
             }
         }
-        let exit = try run(executable, arguments: arguments, environment: environment)
-        if exit == 0 {
-            let preferences = try DiskStore(paths: paths).read("settings.json", default: AppSettings())
-            if provider != .claude || preferences.claudeSwitchPreference == .nextLaunch {
-                try select(profile.id, provider: provider, paths: paths)
-            }
-        }
+        let exit = try run(executable, arguments: arguments, environment: environment, input: input)
+        if exit == 0 { try selectAfterLogin(profile, paths: paths) }
         return exit
+    }
+
+    private static func selectAfterLogin(_ profile: AccountProfile, paths: AppPaths) throws {
+        let preferences = try DiskStore(paths: paths).read("settings.json", default: AppSettings())
+        if profile.provider != .claude || preferences.claudeSwitchPreference == .nextLaunch {
+            try select(profile.id, provider: profile.provider, paths: paths)
+        }
     }
 
     public static func runSelected(
@@ -163,7 +202,13 @@ public enum AccountProfiles {
               let executable = AccountProbe.findExecutable(provider, home: paths.home, environment: base) else {
             throw UsageError.operation("The provider CLI is unavailable for account-aware launch.")
         }
-        let environment = try selectedEnvironment(for: provider, paths: paths, base: base)
+        guard let profile = try selectedProfile(for: provider, paths: paths) else {
+            return try run(executable, arguments: arguments, environment: base)
+        }
+        let environment = try environment(for: profile, paths: paths, base: base)
+        if let variable = keyVariable(for: profile), environment[variable] == nil {
+            throw UsageError.operation("Sign in to this profile to save its API key before launching the CLI.")
+        }
         return try run(executable, arguments: arguments, environment: environment)
     }
 
@@ -181,6 +226,7 @@ public enum AccountProfiles {
     static func environment(for profile: AccountProfile, paths: AppPaths, base: [String: String]) throws -> [String: String] {
         let root = try profileDirectory(profile, paths: paths)
         var result = base
+        result[authenticationEnvironment] = profile.loginMethod.rawValue
         switch profile.provider {
         case .codex:
             result["CODEX_HOME"] = root.path
@@ -188,8 +234,28 @@ public enum AccountProfiles {
             result.removeValue(forKey: "CODEX_API_KEY")
         case .claude:
             result["CLAUDE_CONFIG_DIR"] = root.path
-            result.removeValue(forKey: "ANTHROPIC_API_KEY")
-            result.removeValue(forKey: "CLAUDE_CODE_OAUTH_TOKEN")
+            for key in ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN",
+                        "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY"] {
+                result.removeValue(forKey: key)
+            }
+        case .grok:
+            result["HOME"] = root.path
+            result["CFFIXED_USER_HOME"] = root.path
+            result["GROK_HOME"] = root.appending(path: ".grok").path
+            result["XDG_CONFIG_HOME"] = root.appending(path: "config").path
+            result["XDG_DATA_HOME"] = root.appending(path: "data").path
+            result.removeValue(forKey: "XAI_API_KEY")
+        case .cursor:
+            result["HOME"] = root.path
+            result["CFFIXED_USER_HOME"] = root.path
+            result["CURSOR_CONFIG_DIR"] = root.appending(path: ".cursor").path
+            result.removeValue(forKey: "CURSOR_API_KEY")
+        case .kimi:
+            result["KIMI_CODE_HOME"] = root.path
+            result["KIMI_SHARE_DIR"] = root.path
+            for key in ["KIMI_MODEL_API_KEY", "KIMI_MODEL_NAME", "KIMI_MODEL_BASE_URL"] {
+                result.removeValue(forKey: key)
+            }
         case .opencode:
             for (variable, folder) in [("XDG_DATA_HOME", "data"), ("XDG_CONFIG_HOME", "config"),
                                        ("XDG_STATE_HOME", "state"), ("XDG_CACHE_HOME", "cache")] {
@@ -214,14 +280,28 @@ public enum AccountProfiles {
             result.removeValue(forKey: "DEVIN_API_KEY")
         default: break
         }
+        if let variable = keyVariable(for: profile) {
+            let keys = try PlanCredentials.securedStore(paths).read("profile-api-keys.json", default: [String: String]())
+            result[variable] = keys[profile.id]
+        }
         return result
+    }
+
+    private static func keyVariable(for profile: AccountProfile) -> String? {
+        guard profile.loginMethod == .apiKey else { return nil }
+        switch profile.provider {
+        case .claude: return "ANTHROPIC_API_KEY"
+        case .grok: return "XAI_API_KEY"
+        case .cursor: return "CURSOR_API_KEY"
+        default: return nil
+        }
     }
 
     private static func prepareAntigravity(
         _ profile: AccountProfile, root: URL, paths: AppPaths, environment: inout [String: String]
     ) throws {
         switch profile.loginMethod {
-        case .native:
+        case .native, .apiKey:
             // Use agy's terminal OAuth flow and its private, profile-local credential file.
             environment["SSH_CONNECTION"] = environment["SSH_CONNECTION"] ?? "127.0.0.1 1 127.0.0.1 1"
         case .geminiKey:
@@ -282,15 +362,21 @@ public enum AccountProfiles {
             .first { FileManager.default.isExecutableFile(atPath: $0.path) }
     }
 
-    private static func run(_ executable: URL, arguments: [String], environment: [String: String]) throws -> Int32 {
+    private static func run(_ executable: URL, arguments: [String], environment: [String: String], input: Data? = nil) throws -> Int32 {
         let process = Process()
         process.executableURL = executable
         process.arguments = arguments
         process.environment = environment
-        process.standardInput = FileHandle.standardInput
+        let pipe = input.map { _ in Pipe() }
+        process.standardInput = pipe ?? FileHandle.standardInput
         process.standardOutput = FileHandle.standardOutput
         process.standardError = FileHandle.standardError
         try process.run()
+        if let pipe, let input {
+            // Keep the API key out of both argv and the inherited environment.
+            try pipe.fileHandleForWriting.write(contentsOf: input)
+            try pipe.fileHandleForWriting.close()
+        }
         process.waitUntilExit()
         return process.terminationStatus
     }

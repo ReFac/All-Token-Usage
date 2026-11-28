@@ -8,10 +8,18 @@ struct CursorCaptureGuide: View {
     let installationChecked: Bool
 
     @State private var copied = false
+    @State private var desktopEnabled: Bool?
+    @State private var desktopError: String?
 
     private var language: AppLanguage { model.language }
 
     var body: some View {
+        desktopCapture
+        Button(language.text("Import Cursor usage CSV…", "导入 Cursor 用量 CSV…")) {
+            model.importProvider = .cursor
+            model.showImporter = true
+        }
+        .font(.caption)
         DisclosureGroup(language.text("Record Cursor CLI usage", "记录 Cursor CLI 用量")) {
             VStack(alignment: .leading, spacing: 8) {
                 Text(language.text(
@@ -37,6 +45,52 @@ struct CursorCaptureGuide: View {
             .padding(.top, 6)
         }
         .font(.caption)
+    }
+
+    private var desktopCapture: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Label(language.text("Cursor desktop capture", "Cursor 桌面端采集"), systemImage: "desktopcomputer")
+                Spacer()
+                if let desktopEnabled {
+                    Button(desktopEnabled ? language.text("Disable", "关闭") : language.text("Enable", "启用")) {
+                        changeDesktopCapture(to: !desktopEnabled)
+                    }
+                    .help(language.text("Change the Cursor user completion hook", "更改 Cursor 用户完成钩子"))
+                }
+            }
+            Text(language.text("Records token counters that Cursor reports for completed desktop turns.",
+                               "记录 Cursor 为已完成的桌面端轮次提供的 Token 计数。"))
+                .foregroundStyle(.secondary)
+            if let desktopError {
+                Text(desktopError).foregroundStyle(.secondary).textSelection(.enabled)
+            }
+        }
+        .font(.caption)
+        .task { readDesktopCapture() }
+    }
+
+    private func readDesktopCapture() {
+        do {
+            desktopEnabled = try CursorHooks.isEnabled()
+        } catch {
+            desktopError = language.text("Couldn't read Cursor hooks.", "无法读取 Cursor 钩子设置。") + " " + error.localizedDescription
+        }
+    }
+
+    private func changeDesktopCapture(to enabled: Bool) {
+        desktopError = nil
+        do {
+            if enabled, let bundled = Bundle.main.resourceURL?.appending(path: "token-usage"),
+               FileManager.default.isExecutableFile(atPath: bundled.path) {
+                _ = try TerminalInstaller.install(bundled: bundled)
+            }
+            try CursorHooks.setEnabled(enabled)
+            desktopEnabled = try CursorHooks.isEnabled()
+            if enabled { model.refreshChecks(for: .cursor, quota: false) }
+        } catch {
+            desktopError = language.text("Couldn't update Cursor hooks.", "无法更新 Cursor 钩子设置。") + " " + error.localizedDescription
+        }
     }
 
     private var captureCommand: String {

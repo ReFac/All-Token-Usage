@@ -75,6 +75,11 @@ private struct NativeAccountCard: View {
                 Button(l.text("Copy launch command", "复制启动命令"), systemImage: "doc.on.doc") {
                     copy("~/.local/bin/token-usage account run \(provider.rawValue) --")
                 }
+                if provider == .cursor, activeID == nil {
+                    Link(l.text("Cursor usage dashboard", "Cursor 用量面板"), destination: URL(string: "https://cursor.com/dashboard/usage")!)
+                    Button(l.text("Use Cursor sign-in…", "使用 Cursor 登录…"), action: model.requestCursorQuotaAccess)
+                        .disabled(model.isRefreshing)
+                }
                 if provider == .claude {
                     Button(l.text("Open Claude in Terminal", "在终端打开 Claude"), systemImage: "terminal", action: openClaude)
                 }
@@ -147,7 +152,10 @@ private struct NativeAccountCard: View {
             Image(systemName: "desktopcomputer").font(.caption).foregroundStyle(.secondary)
             VStack(alignment: .leading, spacing: 4) {
                 Text(l.text("System default", "系统默认")).fontWeight(.medium)
-                Text(l.text("Read-only here. The provider manages this Mac's CLI sign-in.", "此处只读。这台 Mac 上的 CLI 登录由服务商管理。"))
+                Text(provider == .cursor
+                    ? l.text("Use agent login for device sign-in. A Cursor CLI API key is separate from dashboard access.",
+                             "使用 agent login 登录设备。Cursor CLI 的 API 密钥与用量面板访问分开。")
+                    : l.text("The provider manages this Mac's CLI sign-in.", "这台 Mac 上的 CLI 登录由服务商管理。"))
                     .font(.caption).foregroundStyle(.secondary)
             }
             Spacer()
@@ -286,12 +294,15 @@ private struct AddProfileSheet: View {
             Label(language.text("Add \(provider.name) account", "添加 \(provider.name) 账户"), systemImage: "person.crop.circle.badge.plus")
                 .font(.headline)
             TextField(language.text("Profile name", "账户名称"), text: $name)
-            if provider == .antigravity {
+            let offered = AccountProfiles.methods(for: provider)
+            if offered.count > 1 {
                 Picker(language.text("Sign-in method", "登录方式"), selection: $method) {
-                    ForEach([AccountLoginMethod.native, .geminiKey, .gcloud], id: \.self) { option in
+                    ForEach(offered) { option in
                         Text(option.title(language, provider: provider)).tag(option)
                     }
                 }
+            } else if let only = offered.first {
+                Text(only.title(language, provider: provider)).font(.callout)
             }
             Text(language.text("Continue in Terminal to complete the provider's sign-in.", "请在终端中继续完成服务商登录。"))
                 .font(.caption).foregroundStyle(.secondary)
@@ -306,11 +317,13 @@ private struct AddProfileSheet: View {
         }
         .padding(22)
         .frame(width: 430)
+        .onAppear { method = AccountProfiles.methods(for: provider).first ?? .native }
     }
 
     private func submit() {
         do {
-            let profile = try create(name, method)
+            let profile = try create(name, AccountProfiles.methods(for: provider).count == 1
+                                     ? AccountProfiles.methods(for: provider).first ?? method : method)
             dismiss()
             created(profile)
         } catch {
@@ -323,6 +336,7 @@ private struct PlanAccountCard: View {
     let model: UsageAppModel
     let plan: PlanKind
     @State private var status: PlanStatus?
+    @State private var authentication: PlanAuthentication = .automatic
     @State private var region = "global"
     @State private var workspace = ""
     @State private var group = ""
@@ -341,16 +355,24 @@ private struct PlanAccountCard: View {
         VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 9) {
                 ProviderMark(provider: provider)
-                Text(plan.name).font(.headline)
+                Text(plan == .kimi ? l.text("Kimi Membership", "Kimi 会员") : plan.name).font(.headline)
                 Spacer()
-                if plan != .glm { Link(l.text("Account portal", "账户页面"), destination: portal) }
+                Link(plan == .kimi ? l.text("Kimi Membership", "Kimi 会员") : l.text("Account portal", "账户页面"), destination: portal)
                 Button(l.text("Refresh quota", "刷新配额"), systemImage: "arrow.clockwise") { model.refreshQuota(provider) }
                     .disabled(model.isRefreshing)
             }
 
+            Picker(l.text("Quota authentication", "配额认证方式"), selection: $authentication) {
+                Text(l.text("Automatic", "自动")).tag(PlanAuthentication.automatic)
+                Text(l.text("Account", "账户登录")).tag(PlanAuthentication.account)
+                Text(plan == .kimi ? l.text("Kimi Code API key", "Kimi Code API 密钥") : l.text("API key", "API 密钥"))
+                    .tag(PlanAuthentication.apiKey)
+            }
+            if plan == .kimi { kimiShortcuts }
             if plan == .glm { glmShortcuts }
-            if plan == .glm || plan == .minimax {
+            if plan == .kimi || plan == .glm || plan == .minimax {
                 Picker(l.text("Region", "地区"), selection: $region) {
+                    if plan == .kimi { Text(l.text("Automatic", "自动")).tag("auto") }
                     Text(plan == .glm ? "Z.ai" : l.text("Global", "国际站")).tag("global")
                     Text(plan == .glm ? l.text("BigModel China", "智谱中国站") : l.text("Mainland China", "中国大陆")).tag("cn")
                 }
@@ -365,21 +387,31 @@ private struct PlanAccountCard: View {
                 }
             }
 
-            HStack {
-                SecureField(status?.hasAPIKey == true ? l.text("Replace saved API key", "替换已存 API 密钥") : l.text("API key", "API 密钥"), text: $apiKey)
-                if status?.hasAPIKey == true {
-                    Button(l.text("Clear key", "清除密钥")) { prepareRemoval(.apiKey) }
+            if authentication != .account || status?.hasAPIKey == true {
+                HStack {
+                    if authentication != .account {
+                        SecureField(status?.hasAPIKey == true ? l.text("Replace saved API key", "替换已存 API 密钥") : l.text("API key", "API 密钥"), text: $apiKey)
+                    } else {
+                        Text(l.text("Saved API key · Inactive", "已存 API 密钥 · 未启用")).font(.caption).foregroundStyle(.secondary)
+                    }
+                    if status?.hasAPIKey == true {
+                        Button(l.text("Clear key", "清除密钥")) { prepareRemoval(.apiKey) }
+                    }
                 }
             }
-            if plan == .minimax || plan == .opencode {
+            if (plan == .minimax || plan == .opencode) && (authentication != .apiKey || status?.hasCookie == true) {
                 HStack {
-                    SecureField(status?.hasCookie == true ? l.text("Replace saved console cookie", "替换已存控制台 Cookie") : l.text("Console cookie (optional)", "控制台 Cookie（可选）"), text: $cookie)
+                    if authentication != .apiKey {
+                        SecureField(status?.hasCookie == true ? l.text("Replace saved console cookie", "替换已存控制台 Cookie") : l.text("Console cookie (optional)", "控制台 Cookie（可选）"), text: $cookie)
+                    } else {
+                        Text(l.text("Saved console cookie · Inactive", "已存控制台 Cookie · 未启用")).font(.caption).foregroundStyle(.secondary)
+                    }
                     if status?.hasCookie == true {
                         Button(l.text("Clear cookie", "清除 Cookie")) { prepareRemoval(.cookie) }
                     }
                 }
             }
-            if plan == .minimax { miniMaxCookieHelp }
+            if plan == .minimax && authentication != .apiKey { miniMaxCookieHelp }
 
             HStack {
                 Button(l.text("Save", "保存")) { save() }
@@ -405,6 +437,25 @@ private struct PlanAccountCard: View {
                 save(clearing: secret)
             }
             Button(l.text("Cancel", "取消"), role: .cancel) {}
+        }
+    }
+
+    private var kimiShortcuts: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            HStack(spacing: 12) {
+                Link(l.text("Membership credit details", "会员额度详情"),
+                     destination: URL(string: "https://www.kimi.ai/membership/subscription?tab=quota")!)
+                Link(l.text("Kimi Code Console", "Kimi Code 控制台"),
+                     destination: URL(string: "https://www.kimi.ai/code/console")!)
+                if authentication != .apiKey {
+                    Button(l.text("Copy kimi login", "复制 kimi login"), systemImage: "doc.on.doc") {
+                        message = copyCommand("kimi login", language: l)
+                    }
+                }
+            }
+            Text(l.text("Kimi Code reports the rolling five-hour limit, the weekly limit on legacy plans, and shared monthly membership credits when available. Kimi Open Platform keys use separate pay-as-you-go billing.",
+                        "Kimi Code 提供滚动 5 小时上限、旧套餐的每周上限，以及可读取时的每月会员共享额度。Kimi 开放平台密钥采用独立的按量计费。"))
+                .font(.caption).foregroundStyle(.secondary)
         }
     }
 
@@ -446,7 +497,7 @@ private struct PlanAccountCard: View {
         switch plan {
         case .opencode: site = "https://opencode.ai/console"
         case .glm: site = region == "cn" ? "https://bigmodel.cn/" : "https://z.ai/manage-apikey/coding-plan/personal/my-plan"
-        case .kimi: site = "https://www.kimi.com/code/en"
+        case .kimi: site = "https://www.kimi.ai/membership/pricing"
         case .minimax: site = region == "cn" ? "https://platform.minimaxi.com/subscribe/coding-plan" : "https://platform.minimax.io/subscribe/coding-plan"
         }
         return URL(string: site)!
@@ -454,6 +505,8 @@ private struct PlanAccountCard: View {
 
     private var configuration: PlanOptions {
         var settings = PlanOptions()
+        if authentication != .automatic { settings.authentication = authentication }
+        if plan == .kimi, region != "auto" { settings.region = region }
         if plan == .glm || plan == .minimax { settings.region = region }
         if plan == .opencode { settings.workspace = cleaned(workspace) }
         if plan == .minimax {
@@ -466,7 +519,9 @@ private struct PlanAccountCard: View {
     private var hasChanges: Bool {
         let stored = status?.options
         let changedRegion = (plan == .glm || plan == .minimax) && region != (stored?.region ?? "global")
-        return cleaned(apiKey) != nil || cleaned(cookie) != nil || changedRegion
+        let changedKimiRegion = plan == .kimi && configuration.region != stored?.region
+        return (authentication != .account && cleaned(apiKey) != nil) || (authentication != .apiKey && cleaned(cookie) != nil)
+            || authentication != (stored?.authentication ?? .automatic) || changedRegion || changedKimiRegion
             || configuration.workspace != stored?.workspace || configuration.group != stored?.group || configuration.model != stored?.model
     }
 
@@ -479,7 +534,8 @@ private struct PlanAccountCard: View {
         do {
             let saved = try PlanCredentials.status(plan)
             status = saved
-            region = saved.options.region ?? "global"
+            region = saved.options.region ?? (plan == .kimi ? "auto" : "global")
+            authentication = saved.options.authentication ?? .automatic
             workspace = saved.options.workspace ?? ""
             group = saved.options.group ?? ""
             selectedModel = saved.options.model ?? ""
@@ -491,8 +547,8 @@ private struct PlanAccountCard: View {
     private func save(clearing: Secret? = nil) {
         do {
             try PlanCredentials.save(plan, options: clearing == nil ? configuration : status?.options ?? configuration,
-                                     apiKey: clearing == nil ? cleaned(apiKey) : nil,
-                                     cookie: clearing == nil ? cleaned(cookie) : nil,
+                                     apiKey: clearing == nil && authentication != .account ? cleaned(apiKey) : nil,
+                                     cookie: clearing == nil && authentication != .apiKey ? cleaned(cookie) : nil,
                                      clearKey: clearing == .apiKey, clearCookie: clearing == .cookie)
             apiKey = ""
             cookie = ""
@@ -557,6 +613,7 @@ private extension AccountLoginMethod {
     func title(_ l: AppLanguage, provider: Provider) -> String {
         switch self {
         case .native: provider == .antigravity ? l.text("Sign in with Google", "使用 Google 登录") : l.text("Provider sign-in", "服务商登录")
+        case .apiKey: provider == .kimi ? l.text("Kimi Open Platform API key", "Kimi 开放平台 API 密钥") : l.text("API key", "API 密钥")
         case .geminiKey: l.text("Gemini API key", "Gemini API 密钥")
         case .gcloud: l.text("Google Cloud credentials", "Google Cloud 凭证")
         }

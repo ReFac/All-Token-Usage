@@ -7,7 +7,9 @@ public actor UsageEngine {
     private var usageAt: [Provider: Date] = [:]
     private var accountAt: [Provider: Date] = [:]
     private var profileContexts: [String: ScanContext] = [:]
-    private var cursorUsageAt: Date?
+    private var history: (revision: DiskStore.FileRevision, records: [UsageRecord])?
+    private var observedRevisions: [DiskStore.FileRevision?] = []
+    private var nextPoll = Date.distantPast
     private var priceAttemptAt: Date?
     private struct Observations: Codable, Equatable {
         var sources: [String: SourceStatus] = [:]
@@ -15,6 +17,7 @@ public actor UsageEngine {
         var accountSelection: [String: String]?
         var inventory: [ConversationInventoryEntry]?
         var cursorAccountUsage: CursorAccountUsage?
+        var cursorImportedUsage: CursorAccountUsage?
         var cursorAccountUsageMessage: String?
         var remoteStatus: [String: String] = [:]
         var scannedAt: Date?
@@ -31,16 +34,53 @@ public actor UsageEngine {
         context = ScanContext(home: paths.home, environment: environment)
     }
 
+    public func loadSettings() throws -> AppSettings {
+        try store.read("settings.json", default: AppSettings())
+    }
+
+    private func sortedHistory() throws -> [UsageRecord] {
+        let revision = store.revision("usage.json")
+        if let history, history.revision == revision { return history.records }
+        let records = try store.read("usage.json", default: [String: UsageRecord]()).values.sorted(by: UsageRecord.isNewer)
+        history = revision.map { ($0, records) }
+        return records
+    }
+
+    /// The GUI keeps its published snapshot while the shared files and polling deadlines are unchanged.
+    public func pollForChanges() async throws -> UsageSnapshot? {
+        let revisions = ["usage.json", "settings.json", "prices.json", "observations.json", "accounts.json"]
+            .map(store.revision)
+        let now = Date()
+        guard revisions != observedRevisions || now >= nextPoll else { return nil }
+        let snapshot = try await tick()
+        observedRevisions = revisions
+        // Check for newly installed executables even when all scheduled checks are off.
+        nextPoll = now.addingTimeInterval(60)
+        for provider in Provider.allCases {
+            let intervals = snapshot.settings.polling(for: provider)
+            if Provider.usageProviders.contains(provider), let interval = intervals.usageSeconds {
+                nextPoll = min(nextPoll, (usageAt[provider] ?? now).addingTimeInterval(Double(interval)))
+            }
+            if let interval = intervals.quotaSeconds {
+                nextPoll = min(nextPoll, (accountAt[provider] ?? now).addingTimeInterval(Double(interval)))
+            }
+        }
+        return snapshot
+    }
+
     public func load() throws -> UsageSnapshot {
         var snapshot = UsageSnapshot()
-        let records = try store.read("usage.json", default: [String: UsageRecord]())
-        snapshot.records = records.values.sorted(by: UsageRecord.isNewer)
+        snapshot.records = try sortedHistory()
         snapshot.pricing = try store.read("prices.json", default: PricingCatalog())
-        snapshot.settings = try store.read("settings.json", default: AppSettings())
+        snapshot.settings = try loadSettings()
         let observed = try store.read("observations.json", default: Observations())
         snapshot.conversationInventory = observed.inventory ?? []
-        snapshot.cursorAccountUsage = observed.cursorAccountUsage
-        snapshot.cursorAccountUsageMessage = observed.cursorAccountUsageMessage
+        let cursorProfile = try? AccountProfiles.selectedProfile(for: .cursor, paths: paths)
+        let cursorUsesAPIKey = cursorProfile?.loginMethod == .apiKey
+            || context.environment[AccountProfiles.authenticationEnvironment] == AccountLoginMethod.apiKey.rawValue
+        snapshot.cursorAccountUsage = cursorUsesAPIKey ? nil : observed.cursorAccountUsage
+        snapshot.cursorImportedUsage = observed.cursorImportedUsage
+        snapshot.cursorAccountUsageMessage = cursorUsesAPIKey ? CursorAccountUsageProbe.apiKeyMessage : observed.cursorAccountUsageMessage
         snapshot.sources = snapshot.settings.orderedProviders.compactMap { observed.sources[$0.rawValue] }
         snapshot.accounts = snapshot.settings.orderedProviders.map { provider in
             let selected = try? AccountProfiles.activeID(provider, paths: paths)
@@ -125,7 +165,9 @@ public actor UsageEngine {
             var scan = Self.scan(provider, using: context)
             if provider == .cursor {
                 let desktop = CursorIDEAdapter.scan(context)
+                let hasCLIUsage = !scan.records.isEmpty
                 scan.merge(desktop.usage)
+                if !hasCLIUsage, !desktop.usage.records.isEmpty { scan.note = desktop.usage.note }
                 inventory = desktop.inventory
             }
             scan.merge(scanProfiles(for: provider))
@@ -141,21 +183,14 @@ public actor UsageEngine {
         let fetched = await accountResults
         var cursorReading: CursorAccountUsageResult?
         if quotas.contains(.cursor),
-           force || Self.due(cursorUsageAt, interval: 3600, now: now) {
-            cursorUsageAt = now
+           selectedProfiles[.cursor]?.loginMethod != .apiKey,
+           environment[AccountProfiles.authenticationEnvironment] != AccountLoginMethod.apiKey.rawValue {
             let found = inventory ?? ((try? store.read("observations.json", default: Observations()))?.inventory ?? [])
             cursorReading = await CursorAccountUsageProbe.scan(
                 home: home, environment: accountEnvironments[.cursor] ?? environment,
-                localIDEIDs: Set(found.filter { $0.provider == .cursor && $0.source == "ide" }.map(\.conversationID))
+                localIDEIDs: Set(found.filter { $0.provider == .cursor && $0.source == "ide" && $0.origin == nil }.map(\.conversationID))
             )
-            if let cursorReading, !cursorReading.records.isEmpty {
-                let previous = (try? store.read("usage.json", default: [String: UsageRecord]())) ?? [:]
-                let alreadyMeasured = Set((incoming + Array(previous.values)).filter {
-                    $0.provider == .cursor && $0.origin == nil && $0.source == "ide"
-                        && !$0.eventID.hasPrefix("cursor-dashboard:")
-                }.map(\.conversationID))
-                incoming += cursorReading.records.filter { !alreadyMeasured.contains($0.conversationID) }
-            }
+            if let cursorReading { incoming += cursorReading.records }
         }
         let remote = await remoteResults
         var remoteErrors: [String: [String]] = [:]
@@ -171,8 +206,12 @@ public actor UsageEngine {
                 for (provider, source) in sources {
                     observations.sources[provider.rawValue] = source
                 }
-                if let inventory {
-                    observations.inventory = inventory
+                let refreshed = Set(remote.compactMap { $0.inventory == nil ? nil : $0.host })
+                if inventory != nil || !refreshed.isEmpty {
+                    observations.inventory = (observations.inventory ?? []).filter { entry in
+                        guard entry.provider == .cursor, entry.source == "ide" else { return true }
+                        return entry.origin.map { !refreshed.contains($0) } ?? (inventory == nil)
+                    } + (inventory ?? []) + remote.flatMap { $0.inventory ?? [] }
                 }
                 if let cursorReading {
                     if let report = cursorReading.report { observations.cursorAccountUsage = report }
@@ -280,7 +319,8 @@ public actor UsageEngine {
     private static func readRemote(
         _ hosts: [RemoteHost], providers: [Provider], sshConfig: String?
     ) async -> [RemoteScanResult] {
-        await withTaskGroup(of: [RemoteScanResult].self, returning: [RemoteScanResult].self) { group in
+        guard !hosts.isEmpty, !providers.isEmpty else { return [] }
+        return await withTaskGroup(of: [RemoteScanResult].self, returning: [RemoteScanResult].self) { group in
             for host in hosts {
                 group.addTask { await RemoteUsage.fetch(host, providers: providers, sshConfig: sshConfig) }
             }
@@ -294,53 +334,73 @@ public actor UsageEngine {
         guard !incoming.isEmpty else { return 0 }
         var updated = Set<String>()
         _ = try store.mutate("usage.json", default: [String: UsageRecord]()) { existing in
-            let grok = incoming.filter { Self.grokPriority($0) > 0 }
-            var priorities = Dictionary(grouping: grok, by: \.conversation)
-                .mapValues { $0.map(Self.grokPriority).max() ?? 0 }
-            if !priorities.isEmpty {
-                for record in existing.values where priorities[record.conversation] != nil {
-                    priorities[record.conversation] = max(
-                        priorities[record.conversation] ?? 0, Self.grokPriority(record)
-                    )
-                }
-                existing = existing.filter { _, record in
-                    let rank = Self.grokPriority(record)
-                    return rank == 0 || rank >= (priorities[record.conversation] ?? 0)
+            var priorities: [SourceGroup: Int] = [:]
+            for record in incoming {
+                if let (group, rank) = Self.sourcePriority(record) {
+                    priorities[group] = max(priorities[group] ?? 0, rank)
                 }
             }
-            let preciseIDE = Set(incoming.filter {
-                $0.provider == .cursor && $0.source == "ide" && !$0.eventID.hasPrefix("cursor-dashboard:")
-            }.map(\.conversation))
-            if !preciseIDE.isEmpty {
-                existing = existing.filter { _, record in
-                    !preciseIDE.contains(record.conversation) || !record.eventID.hasPrefix("cursor-dashboard:")
+            if !priorities.isEmpty {
+                for record in existing.values {
+                    if let (group, rank) = Self.sourcePriority(record), let current = priorities[group], rank > current {
+                        priorities[group] = rank
+                    }
                 }
+                let obsolete = existing.compactMap { key, record -> String? in
+                    guard let (group, rank) = Self.sourcePriority(record), rank < priorities[group, default: 0] else { return nil }
+                    return key
+                }
+                for key in obsolete { existing.removeValue(forKey: key) }
             }
             for record in incoming {
-                let rank = Self.grokPriority(record)
-                if rank > 0, rank < (priorities[record.conversation] ?? 0) { continue }
-                if preciseIDE.contains(record.conversation), record.eventID.hasPrefix("cursor-dashboard:") { continue }
-                let old = existing[record.id]
-                let enriched = record.withMetadata(title: record.title ?? old?.title)
+                if let (group, rank) = Self.sourcePriority(record), rank < priorities[group, default: 0] { continue }
+                let key = record.id
+                let old = existing[key]
+                guard old != record else { continue }
+                let enriched = record.withMetadata(title: record.title ?? old?.title,
+                                                   parentID: record.parentConversationID ?? old?.parentConversationID,
+                                                   parentTitle: record.parentTitle ?? old?.parentTitle,
+                                                   agentID: record.agentID ?? old?.agentID,
+                                                   automaticReview: record.isAutomaticReview ?? old?.isAutomaticReview)
                 if old != enriched {
-                    existing[record.id] = enriched
-                    updated.insert(record.id)
+                    existing[key] = enriched
+                    updated.insert(key)
                 }
             }
         }
         return updated.count
     }
 
-    private static func grokPriority(_ record: UsageRecord) -> Int {
-        guard record.provider == .grok else { return 0 }
-        if record.eventID.hasPrefix("native-turn:") { return 3 }
-        if record.eventID.hasPrefix("native-update:") { return 2 }
-        if record.eventID.hasPrefix("headless:") { return 1 }
-        return 0
+    private struct SourceGroup: Hashable {
+        let conversation: ConversationKey
+        let utcDay: Double?
+    }
+
+    private static func sourcePriority(_ record: UsageRecord) -> (SourceGroup, Int)? {
+        switch record.provider {
+        case .cursor where record.source == "ide":
+            let group = SourceGroup(conversation: record.conversation,
+                                    utcDay: record.timestamp.map { floor($0.timeIntervalSince1970 / 86_400) })
+            if record.eventID.hasPrefix("cursor-dashboard:") { return (group, 1) }
+            if record.eventID.hasPrefix("cursor-hook:") { return (group, 2) }
+            return (group, 3)
+        case .grok:
+            let group = SourceGroup(conversation: record.conversation, utcDay: nil)
+            if record.eventID.hasPrefix("native-turn:") { return (group, 3) }
+            if record.eventID.hasPrefix("native-update:") { return (group, 2) }
+            if record.eventID.hasPrefix("headless:") { return (group, 1) }
+            return nil
+        default: return nil
+        }
     }
 
     @discardableResult
     public func importFile(_ url: URL, provider: Provider? = nil) throws -> Int {
+        if url.pathExtension.lowercased() == "csv", provider == nil || provider == .cursor {
+            let report = try CursorBillingCSV.read(url)
+            _ = try store.mutate("observations.json", default: Observations()) { $0.cursorImportedUsage = report }
+            return report.buckets.reduce(0) { $0 + $1.events }
+        }
         let records: [UsageRecord]
         do {
             let canonical = try Interchange.decode(Data(contentsOf: url))

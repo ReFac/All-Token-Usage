@@ -2,8 +2,20 @@ import Foundation
 import SQLite3
 
 enum CursorIDEAdapter {
+    private struct Composer {
+        let title: String?
+        let project: String?
+        let created: Date?
+        let updated: Date?
+        let isSubagent: Bool
+        let isDraft: Bool
+        let isBestOfN: Bool
+        let relatedParents: [String]
+    }
+
     static func scan(_ context: ScanContext) -> (usage: SourceScan, inventory: [ConversationInventoryEntry]) {
-        let home = context.directory("Library/Application Support/Cursor/User/globalStorage")
+        let data = context.directory("Library/Application Support/Cursor", environment: "CURSOR_USER_DATA_DIR")
+        let home = data.appending(path: "User/globalStorage")
         let index = home.appending(path: "conversation-search.db")
         let state = home.appending(path: "state.vscdb")
         var result = SourceScan()
@@ -41,8 +53,9 @@ enum CursorIDEAdapter {
             )
         }
 
-        // Use the IDE's composer metadata for its creation date and older desktop versions.
+        // The conversation index includes primary chats. The IDE stores the subagent tree in composer metadata.
         // Conversation bodies, token-window gauges, and empty billing placeholders aren't persisted.
+        var composers: [String: Composer] = [:]
         _ = read(state, query: """
             SELECT substr(key, 14),
                 json_extract(CAST(value AS TEXT), '$.name'),
@@ -54,22 +67,50 @@ enum CursorIDEAdapter {
                 ),
                 json_extract(CAST(value AS TEXT), '$.isDraft'),
                 json_type(CAST(value AS TEXT), '$.subagentInfo'),
-                json_extract(CAST(value AS TEXT), '$.isBestOfNSubcomposer')
+                json_extract(CAST(value AS TEXT), '$.isBestOfNSubcomposer'),
+                json_extract(CAST(value AS TEXT), '$.subagentInfo.parentComposerId'),
+                json_extract(CAST(value AS TEXT), '$.subagentInfo.rootParentConversationId')
             FROM cursorDiskKV
             WHERE key >= 'composerData:' AND key < 'composerData;'
                 AND json_valid(CAST(value AS TEXT))
             """) { row in
-            guard let id = text(row, 0), !id.hasPrefix("bc-"), !indexed || inventory[id] != nil else { return }
-            if !indexed, sqlite3_column_int(row, 5) != 0 || text(row, 6) == "object" || sqlite3_column_int(row, 7) != 0 { return }
+            guard let id = text(row, 0), !id.hasPrefix("bc-") else { return }
+            let parents = [Int32(8), Int32(9)].compactMap { column in
+                sqlite3_column_type(row, column) == SQLITE_TEXT ? text(row, column) : nil
+            }.filter { $0 != id && !$0.hasPrefix("bc-") }
+            composers[id] = Composer(title: text(row, 1), project: text(row, 4), created: date(row, 2), updated: date(row, 3),
+                                     isSubagent: text(row, 6) == "object", isDraft: sqlite3_column_int(row, 5) != 0,
+                                     isBestOfN: sqlite3_column_int(row, 7) != 0, relatedParents: parents)
+        }
+
+        var known = Set(inventory.keys)
+        var childrenByParent: [String: [String]] = [:]
+        for (id, composer) in composers where !composer.isDraft && !composer.isBestOfN {
+            if !indexed && !composer.isSubagent { known.insert(id) }
+            for parent in composer.relatedParents { childrenByParent[parent, default: []].append(id) }
+        }
+        var pending = Array(known)
+        while let parent = pending.popLast() {
+            for child in childrenByParent[parent] ?? [] where known.insert(child).inserted { pending.append(child) }
+        }
+        for id in known {
+            guard let composer = composers[id] else { continue }
             let summary = inventory[id]
+            let lastActive = [summary?.timestamp, composer.updated].compactMap { $0 }.max() ?? composer.created
             inventory[id] = ConversationInventoryEntry(
-                provider: .cursor, conversationID: id, title: summary?.title ?? text(row, 1), project: text(row, 4),
-                timestamp: date(row, 2) ?? summary?.timestamp ?? date(row, 3), source: "ide"
+                provider: .cursor, conversationID: id, title: summary?.title ?? composer.title, project: composer.project,
+                timestamp: lastActive, source: "ide", parentConversationID: composer.relatedParents.first(where: known.contains)
             )
         }
-        if !inventory.isEmpty {
+        var hooks = CursorHooks.scan(context, cursorData: data, localIDEIDs: known)
+        hooks.records = hooks.records.map { row in
+            guard let parent = inventory[row.conversationID]?.parentConversationID else { return row }
+            return row.withMetadata(parentID: parent)
+        }
+        if !inventory.isEmpty, hooks.records.isEmpty {
             result.note = "Cursor IDE conversation metadata is available. Token counts appear only when Cursor reports usage for the conversation."
         }
+        result.merge(hooks)
         return (result, inventory.values.sorted { $0.conversationID < $1.conversationID })
     }
 
@@ -79,8 +120,14 @@ enum CursorIDEAdapter {
     }
 
     private static func date(_ row: OpaquePointer, _ column: Int32) -> Date? {
-        guard sqlite3_column_type(row, column) != SQLITE_NULL else { return nil }
-        let value = sqlite3_column_int64(row, column)
+        let value: Double
+        if sqlite3_column_type(row, column) == SQLITE_TEXT, let raw = text(row, column) {
+            if let timestamp = JSONFields.date(raw) { return timestamp }
+            guard let numeric = Double(raw) else { return nil }
+            value = numeric
+        } else {
+            value = sqlite3_column_double(row, column)
+        }
         return value > 0 ? JSONFields.date(value) : nil
     }
 }

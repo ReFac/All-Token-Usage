@@ -49,6 +49,42 @@ import Testing
     }
 }
 
+@Test func apiKeyProfilesKeepTheSystemCredentialOutOfManagedLaunches() async throws {
+    let root = FileManager.default.temporaryDirectory.appending(path: "api-profile-" + UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let paths = AppPaths(home: root, dataDirectory: root.appending(path: "state"))
+    let cursor = try AccountProfiles.add(.cursor, name: "Work", paths: paths)
+    #expect(cursor.loginMethod == .apiKey)
+    let base = ["CURSOR_API_KEY": "ambient-fixture", "CURSOR_USAGE_COOKIE": "cookie-fixture"]
+    #expect(try AccountProfiles.environment(for: cursor, paths: paths, base: base)["CURSOR_API_KEY"] == nil)
+    let store = try PlanCredentials.securedStore(paths)
+    _ = try store.mutate("profile-api-keys.json", default: [String: String]()) { $0[cursor.id] = "saved-fixture" }
+    let scoped = try AccountProfiles.environment(for: cursor, paths: paths, base: base)
+    #expect(scoped["CURSOR_API_KEY"] == "saved-fixture")
+    #expect(scoped["CURSOR_CONFIG_DIR"]?.contains(cursor.id) == true)
+    let quota = await AccountProbe.scan(provider: .cursor, home: root, environment: scoped)
+    #expect(quota.windows.isEmpty)
+    #expect(quota.message == "Account subscription quota is unavailable for this API or cloud credential.")
+    #expect(throws: UsageError.self) { try AccountProfiles.add(.devin, name: "Work", method: .apiKey, paths: paths) }
+}
+
+@Test func planAuthenticationCanSwitchWithoutDeletingSavedCredentials() throws {
+    let root = FileManager.default.temporaryDirectory.appending(path: "auth-plan-" + UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let paths = AppPaths(home: root, dataDirectory: root.appending(path: "state"))
+    try PlanCredentials.save(.opencode, options: .init(authentication: .account),
+                             apiKey: "fixture-api-key", cookie: "__Host-console_session=fixture-cookie", paths: paths)
+    try PlanCredentials.save(.opencode, options: .init(authentication: .apiKey), paths: paths)
+    let current = try PlanCredentials.status(.opencode, paths: paths)
+    #expect(current.hasAPIKey && current.hasCookie)
+    let env = try PlanCredentials.environment(for: .opencode, paths: paths, base: [:])
+    #expect(PlanAuthentication.selected(in: env) == .apiKey)
+    #expect(!PlanAuthentication.selected(in: env).allowsAccount)
+    #expect(throws: UsageError.self) {
+        try PlanCredentials.save(.kimi, options: .init(), apiKey: "fixture-open-platform-key", paths: paths)
+    }
+}
+
 @Test func providerAndMenuOrderUsePersistedPreferences() throws {
     var settings = AppSettings()
     #expect(Array(settings.orderedProviders.prefix(8)) == [.codex, .claude, .antigravity, .grok, .cursor, .opencode, .zcode, .kimi])
@@ -58,7 +94,7 @@ import Testing
     let restored = try JSONDecoder().decode(AppSettings.self, from: JSONEncoder().encode(settings))
     #expect(Array(restored.orderedProviders.prefix(3)) == [.cursor, .codex, .claude])
     #expect(restored.menuBar.visibleProviders == [.cursor, .codex])
-    #expect(restored.menuBar.measure == .remaining)
+    #expect(restored.menuBar.measure == .used)
     #expect(restored.menuBar.density == .detailed)
 }
 

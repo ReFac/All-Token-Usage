@@ -2,7 +2,17 @@
 
 ## English
 
-Open the Cursor card under **Sources and quota** to check the CLI installation, see the usage source, or expand **Record Cursor CLI usage**. Verify the standalone Cursor CLI with `agent --version` after installation. [Cursor installation instructions](https://cursor.com/docs/cli/installation)
+Open the Cursor card under **Sources and quota** to check the CLI installation, manage desktop capture, or expand **Record Cursor CLI usage**. Verify the standalone Cursor CLI with `agent --version` after installation. [Cursor installation instructions](https://cursor.com/docs/cli/installation)
+
+### Desktop conversations
+
+The app lists local Cursor IDE conversations and reads completed-turn token counters from Cursor's retained desktop hook logs when available. Select **Enable** next to **Cursor desktop capture**, or run `token-usage cursor-hooks enable`, to keep future reported counters independently of Cursor's log rotation. The hook keeps the conversation and generation IDs, reported model, timestamp, and token counts. Existing hooks stay configured. Use **Disable** or `token-usage cursor-hooks disable` to remove this app's hook. [Cursor hooks documentation](https://cursor.com/docs/hooks)
+
+Cursor's desktop completion hook covers the parent agent. Earlier conversation metadata may have no counters, subagent tokens may only appear in request telemetry, and a routed model may appear as **Unknown model**. When sources overlap for one host, conversation, and UTC day, request telemetry takes precedence over desktop turn counters, followed by dashboard-linked records. A day with partial coverage in its higher-priority source can therefore show a partial total. [Cursor support on hook counters](https://forum.cursor.com/t/real-time-cost-governance-using-cursor-hooks/178548)
+
+The SSH collector also reads Cursor desktop conversation and subagent metadata, including conversations with missing token counts. History is kept by SSH host. Older workers still supply their available token usage, and unavailable inventory reads keep the last successful metadata for that host.
+
+### CLI conversations and account exports
 
 Copy the capture command from the card, or run the example below. `--mode ask` uses Cursor's read-only question mode. The app keeps the model when Cursor reports it. Automatically routed requests can still appear under **Unknown model**.
 
@@ -14,11 +24,23 @@ You can also import a saved structured CLI output file from the card. Interactiv
 
 Account quota uses your current Cursor sign-in. If macOS restricts access to Keychain, select **Use Cursor sign-in…** on the card to authorize access in the macOS prompt.
 
+To load an account export, open Cursor **Dashboard → Usage → Export CSV**, then select **Import Cursor usage CSV…** on the Cursor card or run `token-usage import FILE.csv --provider cursor`. View the report under **Cursor account activity** or with `token-usage cursor-usage --imported`. Standard CSV exports contain counts by billing event and model. The imported report is shown separately from live account activity and local conversation totals. [Cursor dashboard export instructions](https://forum.cursor.com/t/new-spending-usage-tabs-no-longer-shows-spent/166548/6)
+
 Cursor Enterprise teams can import OTLP JSON or JSON Lines logs produced by an OpenTelemetry Collector. Enable `model_usage` to collect CLI model-call records. Use one collection source per conversation to avoid overlapping counts. [Cursor OpenTelemetry export](https://cursor.com/docs/enterprise/opentelemetry-export)
 
 ## 简体中文
 
-打开「数据源与配额」中的 Cursor 卡片，可查看 CLI 安装状态、用量来源，以及「记录 Cursor CLI 用量」中的捕获和导入入口。安装独立的 Cursor CLI 后，可用 `agent --version` 验证。 [Cursor 官方安装说明](https://cursor.com/docs/cli/installation)
+打开「数据源与配额」中的 Cursor 卡片，可查看 CLI 安装状态、管理桌面端采集，以及在「记录 Cursor CLI 用量」中查看捕获和导入入口。安装独立的 Cursor CLI 后，可用 `agent --version` 验证。 [Cursor 官方安装说明](https://cursor.com/docs/cli/installation)
+
+### 桌面端对话
+
+应用会列出本机 Cursor IDE 对话，并读取 Cursor 保留的桌面端钩子日志中已完成轮次的 Token 计数。在「Cursor 桌面端采集」旁选择「启用」，或运行 `token-usage cursor-hooks enable`，即可保存之后报告的计数，不受 Cursor 日志轮换影响。钩子只保存对话和生成 ID、报告的模型、时间戳和 Token 计数，并保留现有钩子配置。选择「关闭」或运行 `token-usage cursor-hooks disable` 可移除此应用的钩子。 [Cursor 钩子文档](https://cursor.com/docs/hooks)
+
+桌面端完成钩子覆盖主智能体。旧对话可能只有会话信息，子智能体用量可能只出现在请求级遥测中，路由模型也可能显示为「未知模型」。对于同一主机、对话和 UTC 日期，请求遥测优先于桌面端轮次计数，其次是能匹配对话的账户面板记录。若当天优先来源覆盖不全，显示的总量也可能不完整。 [Cursor 关于钩子计数的说明](https://forum.cursor.com/t/real-time-cost-governance-using-cursor-hooks/178548)
+
+SSH 采集器也会读取 Cursor 桌面端对话和子智能体信息，包括缺少 Token 计数的对话，并按主机保存。旧版采集器仍能提供已有的用量记录。如果暂时无法读取对话信息，应用会保留该主机上次成功读取的结果。
+
+### CLI 对话和账户导出
 
 在终端运行复制的捕获命令，或执行下列示例。`--mode ask` 用于只读提问。CLI 报告模型时，应用会保留它，自动路由仍可能显示为未知模型。
 
@@ -29,5 +51,7 @@ agent -p --mode ask --output-format stream-json '概述这个仓库' | token-usa
 若已有结构化的 Cursor CLI 输出文件，可从卡片导入。普通的交互式历史文件可能只记录对话内容和模型设置，无法从这些文件回溯精确的 Token 用量。
 
 Cursor 账户配额读取当前登录状态。若 macOS 阻止访问钥匙串，可在 Cursor 卡片中选择「使用 Cursor 登录状态…」并完成系统授权。
+
+在 Cursor 的「Dashboard → Usage → Export CSV」导出用量文件后，可在 Cursor 卡片中选择「导入 Cursor 用量 CSV…」，或运行 `token-usage import FILE.csv --provider cursor`。在「Cursor 账户活动」中查看导入的报告，或运行 `token-usage cursor-usage --imported`。标准 CSV 包含计费事件和模型的 Token 计数，导入报告与实时账户以及本机对话用量分开显示。 [Cursor 账户面板导出说明](https://forum.cursor.com/t/new-spending-usage-tabs-no-longer-shows-spent/166548/6)
 
 Cursor Enterprise 团队可以导入 OpenTelemetry Collector 输出的 OTLP JSON 或 JSON Lines 日志。启用 `model_usage`，应用会选取 CLI 的模型调用记录。一个会话选用一种采集来源，以免重叠计数。 [Cursor OpenTelemetry 文档](https://cursor.com/docs/enterprise/opentelemetry-export)

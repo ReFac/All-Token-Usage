@@ -75,12 +75,23 @@ public struct PricingCatalog: Codable, Equatable, Sendable {
         lastAttemptAt = attempt
     }
 
+    struct ModelKey: Hashable {
+        let model: String
+        let vendor: String?
+        let provider: Provider
+    }
+
     func estimate(_ record: UsageRecord) -> Decimal? {
-        guard let raw = record.model, let input = record.tokens.input else { return nil }
-        let model = PricingParser.modelID(raw)
+        guard let model = record.model, let input = record.tokens.input else { return nil }
+        let key = ModelKey(model: model, vendor: record.modelVendor, provider: record.provider)
+        return rates(for: key).first { $0.minimumInput <= input }?.estimate(record)
+    }
+
+    func rates(for key: ModelKey) -> [OfficialRate] {
+        let model = PricingParser.modelID(key.model)
         let fallback = model.replacingOccurrences(of: #"-(?:20\d{2}-\d{2}-\d{2}|20\d{6}|latest)$"#,
                                                   with: "", options: .regularExpression)
-        let owner = record.modelVendor?.lowercased()
+        let owner = key.vendor?.lowercased()
         let vendor = if model.hasPrefix("claude-") { "anthropic" }
             else if model.hasPrefix("gpt-") || model.range(of: #"^o[1-9](?:-|$)"#, options: .regularExpression) != nil { "openai" }
             else if model.hasPrefix("grok-") { "xai" }
@@ -90,18 +101,17 @@ public struct PricingCatalog: Codable, Equatable, Sendable {
             else if model.hasPrefix("composer-") { "cursor" }
             else { owner ?? "" }
 
-        let preferred = record.provider == .cursor ? ["cursor", vendor] : [vendor]
-        for source in preferred {
-            let available = sources.first { $0.id == source }?.rates ?? []
-            for key in [model, fallback] {
-                let candidates = available.filter { $0.model == key }
-                if let best = candidates.filter({ $0.minimumInput <= input })
-                    .max(by: { $0.minimumInput < $1.minimumInput }) {
-                    return best.estimate(record)
-                }
+        var owners = [vendor]
+        if key.provider == .cursor && vendor != "cursor" { owners.insert("cursor", at: 0) }
+        var result: [OfficialRate] = []
+        for owner in owners {
+            let available = sources.first { $0.id == owner }?.rates ?? []
+            for name in model == fallback ? [model] : [model, fallback] {
+                let tiers = available.filter { $0.model == name }.sorted { $0.minimumInput > $1.minimumInput }
+                result.append(contentsOf: tiers)
             }
         }
-        return nil
+        return result
     }
 }
 

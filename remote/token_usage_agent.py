@@ -5,13 +5,18 @@ import argparse
 import contextlib
 import contextvars
 import datetime
+import hashlib
 import json
 import math
 import os
 from pathlib import Path
+import re
 import sqlite3
 import subprocess
 import sys
+import tempfile
+from urllib.parse import urlsplit
+from urllib.request import url2pathname
 
 MAX_COUNT = (1 << 63) - 1
 SCAN_ENVIRONMENT = contextvars.ContextVar("scan_environment", default=None)
@@ -71,7 +76,7 @@ def timestamp(value):
 
 
 def record(provider, conversation, event, counts, *, model=None, time=None, title=None, project=None, vendor=None,
-           cache_write_long=None):
+           cache_write_long=None, parent_conversation=None, parent_title=None, agent_id=None):
     if not isinstance(conversation, str) or not conversation or not isinstance(event, str) or not event:
         return None
     tokens = {key: integer(value) for key, value in counts.items()}
@@ -89,7 +94,8 @@ def record(provider, conversation, event, counts, *, model=None, time=None, titl
         "tokens": {key: value for key, value in tokens.items() if value is not None},
     }
     for key, value in (("model", model), ("timestamp", timestamp(time)), ("title", title),
-                       ("project", project), ("modelVendor", vendor)):
+                       ("project", project), ("modelVendor", vendor), ("parentConversationID", parent_conversation),
+                       ("parentTitle", parent_title), ("agentID", agent_id)):
         if isinstance(value, str) and value:
             result[key] = value
     if integer(cache_write_long) is not None:
@@ -150,7 +156,7 @@ def tables(db):
     return {name for (name,) in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
 
 
-def opencode_usage(session, event, model, vendor, time, title, project, counts, legacy):
+def opencode_usage(session, event, model, vendor, time, title, project, counts, legacy, *, parent=None, parent_title=None):
     cache = obj(counts.get("cache"))
     read = integer(cache.get("read"))
     write = integer(cache.get("write"))
@@ -160,10 +166,13 @@ def opencode_usage(session, event, model, vendor, time, title, project, counts, 
     total = integer(counts.get("total")) if legacy else None
     if total is None or total != token_sum(inp, output):
         output = token_sum(output, reasoning)
+    if not isinstance(parent, str) or not parent or parent == session:
+        parent = parent_title = None
     return record("opencode", session, event, {
         "input": inp, "output": output, "total": total if total is not None else token_sum(inp, output),
         "cachedInput": read, "cacheWrite": write, "reasoning": reasoning,
-    }, model=model, time=time, title=title, project=project, vendor=vendor)
+    }, model=model, time=time, title=title, project=project, vendor=vendor,
+        parent_conversation=parent, parent_title=parent_title)
 
 
 def opencode_db(path):
@@ -182,14 +191,19 @@ def opencode_db(path):
                 "AND (s.fork_session_id IS NULL OR m.time_created >= s.time_created)"
                 if "fork_session_id" in columns else ""
             )
+            lineage_fields, parent_join = "NULL, NULL", ""
+            if "parent_id" in columns:
+                lineage_fields = "s.parent_id, parent.title"
+                parent_join = f"LEFT JOIN {sessions} AS parent ON parent.id=s.parent_id"
             query = f"""
               SELECT m.session_id, m.id, json_extract(m.data, ?), json_extract(m.data, ?),
-                     m.time_created, s.title, s.directory, json_extract(m.data, '$.tokens')
+                     m.time_created, s.title, s.directory, json_extract(m.data, '$.tokens'), {lineage_fields}
               FROM {messages} AS m JOIN {sessions} AS s ON s.id=m.session_id
+              {parent_join}
               WHERE {condition} AND json_type(m.data, '$.tokens')='object' {fork_filter}
             """
-            for *metadata, raw in db.execute(query, fields):
-                yield opencode_usage(*metadata, obj(json.loads(raw)), legacy)
+            for *metadata, raw, parent, parent_title in db.execute(query, fields):
+                yield opencode_usage(*metadata, obj(json.loads(raw)), legacy, parent=parent, parent_title=parent_title)
         if not recognized:
             raise ValueError("Unrecognized OpenCode database schema")
 
@@ -220,12 +234,14 @@ def opencode_sources():
             return
         session_id = message.get("sessionID") or path.parent.name
         session = metadata.get(session_id, {})
+        parent = session.get("parentID")
+        parent_title = metadata.get(parent, {}).get("title") if isinstance(parent, str) else None
         time = obj(message.get("time"))
         yield opencode_usage(
             session_id, message.get("id") or path.stem,
             message.get("modelID"), message.get("providerID"), time.get("completed") or time.get("created"),
             session.get("title"), session.get("directory") or obj(message.get("path")).get("cwd"),
-            message["tokens"], True,
+            message["tokens"], True, parent=parent, parent_title=parent_title,
         )
 
     for path in sorted((storage / "message").glob("*/*.json")):
@@ -233,7 +249,7 @@ def opencode_sources():
             yield path, old_message
 
 
-def kimi_usage(session, event, usage, *, legacy=False, **metadata):
+def kimi_usage(session, event, usage, *, stream, legacy=False, **metadata):
     read = integer(usage.get("input_cache_read" if legacy else "inputCacheRead"))
     write = integer(usage.get("input_cache_creation" if legacy else "inputCacheCreation"))
     inp = token_sum(integer(usage.get("input_other" if legacy else "inputOther")), read, write)
@@ -241,7 +257,8 @@ def kimi_usage(session, event, usage, *, legacy=False, **metadata):
     return record("kimi", session, event, {
         "input": inp, "output": output, "total": token_sum(inp, output),
         "cachedInput": read, "cacheWrite": write,
-    }, **metadata)
+    }, agent_id=stream if stream not in ("main", "root") else None,
+        parent_title=metadata.get("title") if stream not in ("main", "root") else None, **metadata)
 
 
 def kimi_current(path):
@@ -261,6 +278,7 @@ def kimi_current(path):
             continue
         history.append(kimi_usage(
             session.name, f"{agent.name}:{index}", line["usage"], model=line.get("model"),
+            stream=agent.name,
             time=time, title=state.get("title"), project=state.get("cwd"), vendor=line.get("providerID"),
         ))
     yield from history
@@ -282,6 +300,7 @@ def kimi_legacy(path):
         stream = agent.name if is_subagent else "main"
         yield kimi_usage(
             session.name, f"legacy:{stream}:{payload.get('message_id') or index}", usage, legacy=True,
+            stream=stream,
             model=payload.get("model"), time=line.get("timestamp", line.get("time")),
             title=state.get("title"), project=state.get("cwd"), vendor=payload.get("provider"),
         )
@@ -323,7 +342,10 @@ def codex_difference(current, previous):
     return result
 
 
-def codex_file(path, titles):
+def codex_file(path, titles, parents=None):
+    parents = parents or {}
+    parent = None
+    automatic_review = False
     thread = vendor = project = current_model = turn = previous = pending = last_modern = None
     models = {}
     entries = []
@@ -334,6 +356,10 @@ def codex_file(path, titles):
         stamp = line.get("timestamp")
         if kind == "session_meta" and thread is None:
             thread = payload.get("id")
+            subagent = obj(obj(payload.get("source")).get("subagent"))
+            if subagent or payload.get("thread_source") in ("subagent", "guardian_review"):
+                parent = obj(subagent.get("thread_spawn")).get("parent_thread_id") or payload.get("parent_thread_id")
+                automatic_review = subagent.get("other") == "guardian" or payload.get("thread_source") == "guardian_review"
             vendor = payload.get("model_provider")
             project = payload.get("cwd")
             current_model = payload.get("model")
@@ -383,9 +409,22 @@ def codex_file(path, titles):
                 pending = (thread, identity, turn, current_model, stamp, counts)
     if pending:
         entries.append(pending)
+    parent = parents.get(thread, parent)
+    seen = set()
+    while parent in parents and parent not in seen:
+        seen.add(parent)
+        parent = parents[parent]
     for thread, event, turn, model, time, counts in entries:
-        yield record("codex", thread, event, counts, model=models.get(turn, model), time=time,
+        row = record("codex", thread, event, counts, model=models.get(turn, model), time=time,
                      title=titles.get(thread), project=project, vendor=vendor)
+        if row is not None:
+            if parent and parent != thread:
+                row["parentConversationID"] = parent
+                if titles.get(parent):
+                    row["parentTitle"] = titles[parent]
+            if automatic_review:
+                row["isAutomaticReview"] = True
+            yield row
 
 
 def codex_sources():
@@ -397,8 +436,22 @@ def codex_sources():
             if isinstance(line.get("id"), str) and isinstance(line.get("thread_name"), str):
                 titles[line["id"]] = line["thread_name"]
 
+    parents = {}
+    versions = [(int(path.stem[6:]), path) for path in home.glob("state_*.sqlite") if path.stem[6:].isdigit()]
+    if versions:
+        with contextlib.suppress(sqlite3.Error), database(max(versions)[1]) as db:
+            columns = {row[1] for row in db.execute("PRAGMA table_info(threads)")}
+            if "title" in columns:
+                expression = "coalesce(nullif(name,''),title)" if "name" in columns else "title"
+                for identity, name in db.execute("SELECT id, substr(" + expression + ",1,180) FROM threads"):
+                    if name:
+                        titles.setdefault(identity, name)
+            if "thread_spawn_edges" in tables(db):
+                parents = {child: parent for parent, child in db.execute(
+                    "SELECT parent_thread_id, child_thread_id FROM thread_spawn_edges") if parent and child and parent != child}
+
     def parse(path):
-        return codex_file(path, titles)
+        return codex_file(path, titles, parents)
 
     for subdirectory in ("sessions", "archived_sessions"):
         for path in sorted((home / subdirectory).rglob("rollout-*")):
@@ -407,15 +460,25 @@ def codex_sources():
 
 
 def claude_file(path):
-    titles = {}
+    folder = path.parent
+    agent_file = folder.name == "subagents" and path.stem.startswith("agent-")
+    custom_titles, generated_titles, session_by_entry = {}, {}, {}
+    summaries = []
     rows = {}
     for _, line in json_lines(path):
         session = line.get("sessionId")
+        kind = line.get("type")
+        if kind == "summary" and isinstance(line.get("summary"), str) and line["summary"]:
+            summaries.append((session, line.get("leafUuid"), line["summary"]))
         if not isinstance(session, str):
             continue
-        if line.get("type") == "custom-title" and isinstance(line.get("customTitle"), str):
-            titles[session] = line["customTitle"]
-        if line.get("type") != "assistant":
+        if isinstance(line.get("uuid"), str):
+            session_by_entry[line["uuid"]] = session
+        if kind == "custom-title" and isinstance(line.get("customTitle"), str) and line["customTitle"]:
+            custom_titles[session] = line["customTitle"]
+        elif kind == "ai-title" and isinstance(line.get("aiTitle"), str) and line["aiTitle"]:
+            generated_titles[session] = line["aiTitle"]
+        if kind != "assistant":
             continue
         message = obj(line.get("message"))
         if message.get("model") == "<synthetic>":
@@ -437,12 +500,25 @@ def claude_file(path):
             cache_write_long=integer(obj(usage.get("cache_creation")).get("ephemeral_1h_input_tokens")))
         if row is None:
             continue
+        agent_id = line.get("agentId") or (path.stem[6:] if agent_file else None)
+        if agent_id:
+            row["agentID"] = agent_id
+        if agent_file and folder.parent.name != session:
+            row["parentConversationID"] = folder.parent.name
         key = (session, row["eventID"])
         previous = rows.get(key)
         if previous is None or previous["tokens"].get("output", 0) <= (output or 0):
             rows[key] = row
+    file_session = path.stem if any(key[0] == path.stem for key in rows) else None
+    summary_titles = {}
+    for session, leaf, summary in summaries:
+        if not isinstance(session, str):
+            session = (session_by_entry.get(leaf) if isinstance(leaf, str) else None) or file_session
+        if session is not None:
+            summary_titles[session] = summary
     for row in rows.values():
-        title = titles.get(row["conversationID"])
+        session = row["conversationID"]
+        title = custom_titles.get(session) or generated_titles.get(session) or summary_titles.get(session)
         if title:
             row["title"] = title
         yield row
@@ -576,6 +652,143 @@ def cursor_telemetry(resources):
 
 
 CURSOR_IDE_NOTE = "Cursor IDE conversation metadata is available. Token counts appear only when Cursor reports usage for the conversation."
+CURSOR_HOOK_NOTE = "Reads Cursor desktop turn totals from local hooks. Subagent usage and unresolved routed models may be unavailable."
+CURSOR_HOOK_PAYLOAD_LIMIT = 128 * 1024
+CURSOR_HOOK_PREFIX = "cursor-hook:"
+
+
+def cursor_hook_identifier(value):
+    return value if isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9./:_-]{1,160}", value) else None
+
+
+def cursor_hook_row(fields, time):
+    conversation = cursor_hook_identifier(fields.get("conversation_id"))
+    generation = cursor_hook_identifier(fields.get("generation_id"))
+    reported_input = integer(fields.get("input_tokens"))
+    output = integer(fields.get("output_tokens"))
+    if (fields.get("hook_event_name") != "stop" or not conversation or conversation.startswith("bc-")
+            or not generation or not time or reported_input is None or output is None):
+        return None
+    model = cursor_hook_identifier(fields.get("model_id") or fields.get("model"))
+    if model and (model.lower() in {"default", "unknown", "auto", "router", "dynamic", "best", "pro", "thinking"}
+                  or model.lower().startswith("auto-")):
+        model = None
+    row = record("cursor", conversation, CURSOR_HOOK_PREFIX + generation, {
+        "input": reported_input, "output": output, "cachedInput": integer(fields.get("cache_read_tokens")),
+        "cacheWrite": integer(fields.get("cache_write_tokens")),
+    }, model=model, time=time)
+    if row:
+        row["source"] = "ide"
+    return row
+
+
+def cursor_hook_log(path):
+    time = None
+    payload = None
+    stop = False
+    with path.open("rb") as stream:
+        for line in stream:
+            header = re.match(rb"^\[([0-9TZ:+.-]{10,40})\]", line)
+            if header and (stamp := timestamp(header[1].decode("ascii"))):
+                time, payload, stop = stamp, None, False
+                continue
+            message = line.rstrip(b"\r\n")
+            if message == b"stop":
+                stop = True
+            elif message == b"INPUT:" and stop and time:
+                payload, stop = bytearray(), False
+            elif payload is not None:
+                payload.extend(line)
+                if len(payload) > CURSOR_HOOK_PAYLOAD_LIMIT:
+                    payload = None
+                elif line.rstrip(b"\r\n") == b"}":
+                    try:
+                        fields = obj(json.loads(payload))
+                    except (ValueError, UnicodeError):
+                        fields = {}
+                    payload = None
+                    if row := cursor_hook_row(fields, time):
+                        yield row
+
+
+def cursor_hook_write(path, value):
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as stream:
+        staged = Path(stream.name)
+        try:
+            json.dump(value, stream, indent=2, ensure_ascii=False)
+            stream.write("\n")
+        except BaseException:
+            stream.close()
+            staged.unlink(missing_ok=True)
+            raise
+    try:
+        os.replace(staged, path)
+    finally:
+        staged.unlink(missing_ok=True)
+
+
+def cursor_hook_record(data, storage, now=None):
+    if len(data) > CURSOR_HOOK_PAYLOAD_LIMIT:
+        return
+    try:
+        fields = obj(json.loads(data))
+    except (ValueError, UnicodeError):
+        return
+    captured = now or datetime.datetime.now(datetime.timezone.utc).isoformat()
+    row = cursor_hook_row(fields, captured)
+    if not row:
+        return
+    conversation, generation = row["conversationID"], row["eventID"][len(CURSOR_HOOK_PREFIX):]
+    identity = hashlib.sha256((conversation + "\0" + row["eventID"]).encode("utf-8")).hexdigest()
+    kept = {"hook_event_name": "stop", "conversation_id": conversation, "generation_id": generation,
+            "timestamp": row["timestamp"]}
+    if row.get("model"):
+        kept["model_id"] = row["model"]
+    for key, target in (("input", "input_tokens"), ("output", "output_tokens"), ("cachedInput", "cache_read_tokens"),
+                        ("cacheWrite", "cache_write_tokens")):
+        if key in row["tokens"]:
+            kept[target] = row["tokens"][key]
+    destination = storage / (identity + ".json")
+    if destination.is_file():
+        previous = json_object(destination)
+        if {**previous, "timestamp": kept["timestamp"]} == kept:
+            return
+    cursor_hook_write(destination, kept)
+
+
+def cursor_hook_config(command, enabled=None):
+    path = scan_home() / ".cursor" / "hooks.json"
+    if path.is_symlink() or (path.exists() and not path.is_file()):
+        raise ValueError("Cursor hook settings must be a regular JSON file.")
+    original = path.read_bytes() if path.exists() else None
+    try:
+        root = {"version": 1} if original is None else json.loads(original)
+    except (ValueError, UnicodeError) as error:
+        raise ValueError("Cursor hook settings must be a version 1 JSON file.") from error
+    if (not isinstance(root, dict) or type(root.get("version")) is not int or root["version"] != 1
+            or not isinstance(root.get("hooks", {}), dict)):
+        raise ValueError("Cursor hook settings must be a version 1 JSON file.")
+    hooks = root.get("hooks", {})
+    entries = hooks.get("stop", [])
+    if not isinstance(entries, list) or any(not isinstance(entry, dict) for entry in entries):
+        raise ValueError("Cursor stop hooks must be a JSON array of hook objects.")
+    configured = any(entry.get("command") == command for entry in entries)
+    if enabled is None or enabled == configured:
+        return configured
+    if enabled:
+        hooks["stop"] = [*entries, {"command": command}]
+    else:
+        remaining = [entry for entry in entries if entry.get("command") != command]
+        if remaining:
+            hooks["stop"] = remaining
+        else:
+            hooks.pop("stop", None)
+    root["hooks"] = hooks
+    if (path.read_bytes() if path.exists() else None) != original:
+        raise ValueError("Cursor hook settings changed. Try again.")
+    cursor_hook_write(path, root)
+    return enabled
 
 
 def cursor_ide_directory(environment, system=None, home=None):
@@ -591,6 +804,19 @@ def cursor_ide_directory(environment, system=None, home=None):
     else:
         root = Path(environment.get("XDG_CONFIG_HOME") or home / ".config") / "Cursor"
     return root / "User" / "globalStorage"
+
+
+def cursor_hook_storage(environment):
+    home = Path(environment.get("USERPROFILE" if os.name == "nt" else "HOME") or Path.home())
+    if environment.get("TOKEN_USAGE_DATA_DIR"):
+        base = Path(environment["TOKEN_USAGE_DATA_DIR"]).expanduser()
+    elif sys.platform == "darwin":
+        base = home / "Library" / "Application Support" / "CLI Token Usage"
+    elif os.name == "nt":
+        base = Path(environment.get("LOCALAPPDATA", home)) / "CLI Token Usage"
+    else:
+        base = Path(environment.get("XDG_DATA_HOME", home / ".local" / "share")) / "cli-token-usage"
+    return base / "CursorHooks"
 
 
 def scan_cursor_ide(environment=None):
@@ -610,9 +836,9 @@ def scan_cursor_ide(environment=None):
             statuses["failures"] += 1
             return None
 
-    def save(identity, title, project, created):
+    def save(identity, title, project, active, parent=None):
         row = {"provider": "cursor", "conversationID": identity, "source": "ide"}
-        for key, value in (("title", title), ("project", project), ("timestamp", created)):
+        for key, value in (("title", title), ("project", project), ("timestamp", active), ("parentConversationID", parent)):
             if isinstance(value, str) and value:
                 row[key] = value
         result[identity] = row
@@ -630,19 +856,40 @@ def scan_cursor_ide(environment=None):
             COALESCE(json_extract(CAST(value AS TEXT),'$.workspaceIdentifier.uri.fsPath'),
                      json_extract(CAST(value AS TEXT),'$.workspaceIdentifier.configPath.fsPath')),
             json_extract(CAST(value AS TEXT),'$.isDraft'),json_type(CAST(value AS TEXT),'$.subagentInfo'),
-            json_extract(CAST(value AS TEXT),'$.isBestOfNSubcomposer')
+            json_extract(CAST(value AS TEXT),'$.isBestOfNSubcomposer'),
+            json_extract(CAST(value AS TEXT),'$.subagentInfo.parentComposerId'),
+            json_extract(CAST(value AS TEXT),'$.subagentInfo.rootParentConversationId')
         FROM cursorDiskKV WHERE key >= 'composerData:' AND key < 'composerData;'
             AND json_valid(CAST(value AS TEXT))
     """)
-    for identity, title, created, updated, project, draft, subagent, best_of_n in state or ():
+    composers = {}
+    known = set(result)
+    children = {}
+    for identity, title, created, updated, project, draft, subagent, best_of_n, direct, ancestor in state or ():
         if not isinstance(identity, str) or not identity or identity.startswith("bc-"):
             continue
-        saved = result.get(identity)
-        if saved is None and (index is not None or draft or subagent == "object" or best_of_n):
+        parents = [p for p in (direct, ancestor) if isinstance(p, str) and p and p != identity and not p.startswith("bc-")]
+        composers[identity] = title, project, created, updated, parents
+        if not draft and not best_of_n:
+            if index is None and subagent != "object":
+                known.add(identity)
+            for parent in parents:
+                children.setdefault(parent, []).append(identity)
+    pending = list(known)
+    while pending:
+        for child in children.get(pending.pop(), ()):
+            if child not in known:
+                known.add(child)
+                pending.append(child)
+    for identity in known:
+        if identity not in composers:
             continue
-        saved = saved or {}
-        save(identity, saved.get("title") or title, project,
-             timestamp(created) or saved.get("timestamp") or timestamp(updated))
+        title, project, created, updated, parents = composers[identity]
+        saved = result.get(identity, {})
+        updates = [stamp for stamp in (saved.get("timestamp"), timestamp(updated)) if stamp]
+        active = max(updates, key=lambda stamp: datetime.datetime.fromisoformat(stamp.replace("Z", "+00:00")),
+                     default=None) or timestamp(created)
+        save(identity, saved.get("title") or title, project, active, next((p for p in parents if p in known), None))
     if result:
         statuses["note"] = CURSOR_IDE_NOTE
     return [result[key] for key in sorted(result)], statuses
@@ -654,6 +901,23 @@ def cursor_sources():
             yield path, cursor_file
     for path in capture_paths("Cursor"):
         yield path, cursor_file
+    root = cursor_ide_directory(scan_env()).parent.parent
+    for path in sorted((root / "logs").rglob("cursor.hooks.workspaceId-*.log")):
+        if path.is_file():
+            yield path, cursor_hook_log
+    captured = sorted(cursor_hook_storage(scan_env()).glob("*.json"))
+    if captured:
+        inventory, _ = scan_cursor_ide()
+        known = {row["conversationID"] for row in inventory}
+
+        def precise_callback(path):
+            fields = json_object(path)
+            row = cursor_hook_row(fields, timestamp(fields.get("timestamp")))
+            if row and row["conversationID"] in known:
+                yield row
+
+        for path in captured:
+            yield path, precise_callback
 
 
 def grok_result(usage, session, event, time, title=None, project=None, *, inclusive=True, fallback_model=None,
@@ -963,6 +1227,65 @@ def antigravity_vendor(model):
     return None
 
 
+def antigravity_workspace(uri):
+    if isinstance(uri, str):
+        try:
+            parsed = urlsplit(uri)
+            if parsed.scheme == "file" and parsed.path:
+                path = parsed.path
+                if parsed.netloc not in ("", "localhost"):
+                    path = "//" + parsed.netloc + path
+                return url2pathname(path)
+        except ValueError:
+            pass
+    return None
+
+
+def antigravity_summaries(roots):
+    metadata = {}
+    optional = ("title", "workspace_uris", "parent_conversation_id")
+    for root in roots:
+        path = root / "conversation_summaries.db"
+        if not path.is_file():
+            continue
+        with contextlib.suppress(sqlite3.Error), database(path) as db:
+            columns = {col[1] for col in db.execute("PRAGMA table_info(conversation_summaries)")}
+            if "conversation_id" in columns:
+                fields = ", ".join(col if col in columns else "NULL" for col in optional)
+                for identity, title, uris, parent in db.execute(f"SELECT conversation_id, {fields} FROM conversation_summaries"):
+                    if not identity:
+                        continue
+                    values = metadata.setdefault(identity, {})
+                    if isinstance(title, str) and title.strip():
+                        values.setdefault("title", title.strip())
+                    if isinstance(uris, str) and "project" not in values:
+                        with contextlib.suppress(ValueError):
+                            refs = json.loads(uris)
+                            if isinstance(refs, list):
+                                project = next((path for ref in refs if (path := antigravity_workspace(ref))), None)
+                                if project:
+                                    values["project"] = project
+                    if parent and parent != identity:
+                        values.setdefault("parentConversationID", parent)
+            if "conversation_parents" in tables(db):
+                for identity, parent in db.execute("SELECT conversation_id, parent_id FROM conversation_parents"):
+                    if identity and parent and parent != identity:
+                        metadata.setdefault(identity, {}).setdefault("parentConversationID", parent)
+    return metadata
+
+
+def antigravity_labeled(rows, summaries):
+    for row in rows:
+        if row is None:
+            continue
+        for field, value in summaries.get(row["conversationID"], {}).items():
+            row.setdefault(field, value)
+        parent_title = summaries.get(row.get("parentConversationID"), {}).get("title")
+        if parent_title:
+            row["parentTitle"] = parent_title
+        yield row
+
+
 def antigravity_transcript(path):
     conversation = path.parents[2].name
     for _, line in json_lines(path):
@@ -995,6 +1318,12 @@ def antigravity_file(path):
         conversation = meta[0] if meta and meta[0] else path.stem
         names = tables(db)
         enum_names, step_names = antigravity_generations(db, names)
+        project = None
+        if "trajectory_metadata_blob" in names:
+            with contextlib.suppress(sqlite3.Error):
+                entry = db.execute("SELECT data FROM trajectory_metadata_blob WHERE id='main' LIMIT 1").fetchone()
+                if entry:
+                    project = antigravity_workspace(proto_text(proto(proto_value(proto(entry[0]), 1)), 1))
         for step, blob in db.execute("SELECT idx, metadata FROM steps WHERE metadata IS NOT NULL ORDER BY idx"):
             metadata = proto(blob)
             usage = proto(proto_value(metadata, 9))
@@ -1021,26 +1350,34 @@ def antigravity_file(path):
             yield record("antigravity", conversation, str(step), {
                 "input": inp, "output": output, "total": token_sum(inp, output),
                 "cachedInput": cache or 0, "reasoning": reasoning or 0,
-            }, model=model, time=time, vendor=antigravity_vendor(model))
+            }, model=model, time=time, project=project, vendor=antigravity_vendor(model))
 
 
 def antigravity_sources():
-    roots = sorted({
+    roots = tuple(dict.fromkeys((
         directory(".gemini/antigravity-cli", "ANTIGRAVITY_CLI_DIR"),
         scan_home() / ".gemini" / "antigravity",
         scan_home() / ".gemini" / "antigravity-ide",
-    })
-    for root in roots:
+    )))
+    summaries = antigravity_summaries(roots)
+
+    def read_database(path):
+        return antigravity_labeled(antigravity_file(path), summaries)
+
+    def read_transcript(path):
+        return antigravity_labeled(antigravity_transcript(path), summaries)
+
+    for root in sorted(roots):
         for path in sorted((root / "conversations").rglob("*.db")):
             if path.is_file():
-                yield path, antigravity_file
-    for root in roots:
+                yield path, read_database
+    for root in sorted(roots):
         for session in sorted((root / "brain").glob("*")):
             logs = session / ".system_generated" / "logs"
             for name in ("transcript.jsonl", "transcript_full.jsonl"):
                 path = logs / name
                 if path.is_file():
-                    yield path, antigravity_transcript
+                    yield path, read_transcript
 
 
 SOURCES = {
@@ -1097,7 +1434,12 @@ def scan(provider, status=None, environment=None):
                         for field in ("model", "modelVendor", "timestamp", "title", "project"):
                             if field not in old and field in row:
                                 old[field] = row[field]
-        if not os.environ.get("TOKEN_USAGE_SKIP_MANAGED") and name in ("codex", "claude", "antigravity", "opencode"):
+                    elif name == "opencode" and "parentConversationID" in row:
+                        if old.get("parentConversationID", row["parentConversationID"]) == row["parentConversationID"]:
+                            old.setdefault("parentConversationID", row["parentConversationID"])
+                            if "parentTitle" in row:
+                                old.setdefault("parentTitle", row["parentTitle"])
+        if not os.environ.get("TOKEN_USAGE_SKIP_MANAGED") and name in ("codex", "claude", "antigravity", "grok", "cursor", "opencode", "kimi"):
             try:
                 import portable_profiles
                 from token_usage import Store, data_root
@@ -1110,6 +1452,14 @@ def scan(provider, status=None, environment=None):
             for row in profile_rows:
                 key = (row["provider"], row["conversationID"], row["eventID"])
                 result.setdefault(key, row)
+        if name == "cursor":
+            desktop = [row for key, row in result.items() if key[0] == name and row.get("source") == "ide"]
+            if desktop:
+                inventory, _ = scan_cursor_ide()
+                parents = {row["conversationID"]: row["parentConversationID"] for row in inventory if row.get("parentConversationID")}
+                for row in desktop:
+                    if (parent := parents.get(row["conversationID"])) and not row.get("parentConversationID"):
+                        row["parentConversationID"] = parent
         if failures:
             if status is None:
                 print(f"{name}: could not read {failures} usage source(s)", file=sys.stderr)
@@ -1122,6 +1472,8 @@ def scan(provider, status=None, environment=None):
                 "failures": failures,
                 "events": sum(key[0] == name for key in result),
             }
+            if name == "cursor" and any(key[0] == name and key[2].startswith(CURSOR_HOOK_PREFIX) for key in result):
+                status[name]["note"] = CURSOR_HOOK_NOTE
     return list(result.values())
 
 
@@ -1133,7 +1485,12 @@ def main():
     inventory = commands.add_parser("inventory", help="Emit available Cursor IDE conversation metadata as a JSON array")
     inventory.add_argument("--provider", choices=("cursor",), default="cursor")
     args = parser.parse_args()
-    rows = scan_cursor_ide()[0] if args.command == "inventory" else scan(args.provider)
+    if args.command == "inventory":
+        rows, status = scan_cursor_ide()
+        if status["failures"]:
+            raise SystemExit(1)
+    else:
+        rows = scan(args.provider)
     json.dump(rows, sys.stdout, ensure_ascii=True, separators=(",", ":"))
     sys.stdout.write("\n")
 

@@ -94,6 +94,11 @@ private struct GeneralSettings: View {
                     Text(l.text("Dark", "深色")).tag(DisplayTheme.dark)
                 }
                 .frame(maxWidth: 250)
+                Picker(l.text("Provider icons", "服务商图标"), selection: setting(\.providerLogoStyle)) {
+                    Text(l.text("Official logos", "官方标志")).tag(ProviderLogoStyle.official)
+                    Text(l.text("Monochrome", "单色")).tag(ProviderLogoStyle.monochrome)
+                }
+                .frame(maxWidth: 250)
                 Toggle(l.text("Show menu bar icon", "显示菜单栏图标"), isOn: setting(\.showMenuBar))
                 Toggle(l.text("Show Dock icon", "显示程序坞图标"), isOn: setting(\.showDock))
             }

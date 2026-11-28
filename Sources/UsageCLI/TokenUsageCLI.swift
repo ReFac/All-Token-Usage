@@ -5,11 +5,16 @@ import UsageCore
 @main
 struct TokenUsageCLI {
     static func main() async {
+        let arguments = Array(CommandLine.arguments.dropFirst())
         let engine = UsageEngine()
         var language = AppLanguage.english
         do {
-            language = try await engine.load().settings.language
-            let arguments = Array(CommandLine.arguments.dropFirst())
+            if arguments == ["cursor-hooks", "record"] {
+                try CursorHooks.recordFromStandardInput()
+                print("{}")
+                return
+            }
+            language = try await engine.loadSettings().language
             let cli = Terminal(engine: engine, language: language)
             try await cli.run(arguments)
         } catch {
@@ -27,7 +32,7 @@ private struct Terminal {
     func run(_ arguments: [String]) async throws {
         let knownCommands = [
             "overview", "sessions", "models", "sources", "accounts", "refresh", "scan", "watch", "settings",
-            "pricing", "updates", "remote", "import", "export", "capture", "cursor-usage",
+            "pricing", "updates", "remote", "import", "export", "capture", "cursor-usage", "cursor-hooks",
             "account", "plan", "help", "version",
         ]
         let command: String
@@ -96,6 +101,8 @@ private struct Terminal {
             try await AccountCommands(engine: engine, language: language).plans(rest)
         case "cursor-usage":
             try await cursorUsage(rest)
+        case "cursor-hooks":
+            try cursorHooks(rest)
         case "settings":
             try await settings(rest)
         case "pricing":
@@ -169,8 +176,9 @@ private struct Terminal {
         }
 
         func records(in snapshot: UsageSnapshot) -> [UsageRecord] {
-            snapshot.filtered(provider: provider, model: model, search: search, since: since)
-                .filter { session == nil || $0.conversationID == session }
+            let rows = snapshot.filtered(provider: provider, model: model, search: search, since: since)
+            guard let session else { return rows }
+            return ConversationUsage.matching(sessionID: session, records: rows, inventory: snapshot.conversationInventory).records
         }
     }
 
@@ -184,12 +192,13 @@ private struct Terminal {
         let project: String?
         let latest: Date?
         let usage: UsageSummary
+        let members: [String]?
         let models: [Rollup]?
 
         init(
             _ name: String, provider: Provider? = nil, modelVendor: String? = nil, conversationID: String? = nil,
             origin: String? = nil, source: String? = nil, project: String? = nil, latest: Date? = nil,
-            usage: UsageSummary, models: [Rollup]? = nil
+            usage: UsageSummary, models: [Rollup]? = nil, members: [String]? = nil
         ) {
             self.name = name
             self.provider = provider
@@ -201,6 +210,7 @@ private struct Terminal {
             self.latest = latest
             self.usage = usage
             self.models = models
+            self.members = members
         }
     }
 
@@ -225,15 +235,18 @@ private struct Terminal {
         switch command {
         case "sessions":
             title = language.text("Conversation usage", "对话用量")
-            let inventory = query.model == nil ? snapshot.filteredInventory(
+            var inventory = query.model == nil ? snapshot.filteredInventory(
                 provider: query.provider, search: query.search, since: query.since
-            ).filter { query.session == nil || $0.conversationID == query.session } : []
+            ) : []
+            if let id = query.session {
+                inventory = ConversationUsage.matching(sessionID: id, records: records, inventory: inventory).inventory
+            }
             rows = ConversationUsage.group(records, inventory: inventory).map { group in
                 Rollup(
                     group.title, provider: group.id.provider, conversationID: group.id.conversationID,
                     origin: group.id.origin, source: group.source, project: group.project, latest: group.latest,
                     usage: UsageSummary(group.records, pricing: pricing),
-                    models: modelRollups(group.records, pricing: pricing)
+                    models: modelRollups(group.records, pricing: pricing), members: group.members.map(\.conversationID)
                 )
             }
         case "models":
@@ -314,6 +327,9 @@ private struct Terminal {
         if let id = row.conversationID {
             let metadata = [id, row.project, row.latest?.ISO8601Format()].compactMap { $0 }.map(Self.safe)
             print(indent + "  " + metadata.joined(separator: " · "))
+        }
+        if let children = row.members?.filter({ $0 != row.conversationID }), !children.isEmpty {
+            print(indent + "  " + language.text("Agent IDs", "子代理 ID") + " · " + children.map(Self.safe).joined(separator: ", "))
         }
         print(indent + "  " + metricLine(row.usage))
     }
@@ -431,9 +447,10 @@ private struct Terminal {
 
     private func settings(_ arguments: [String]) async throws {
         guard let setting = arguments.first else {
-            let settings = try await engine.load().settings
+            let settings = try await engine.loadSettings()
             print(language.text("Language", "语言") + " · " + settings.language.rawValue)
             print(language.text("Theme", "主题") + " · " + (settings.theme ?? .system).rawValue)
+            print(language.text("Provider logos", "提供商图标") + " · " + settings.providerLogoStyle.rawValue)
             print(language.text("Menu bar", "菜单栏") + " · " + status(settings.showMenuBar))
             print("Dock · " + status(settings.showDock))
             print(language.text("Automatic pricing refresh", "自动刷新价格") + " · " + status(settings.refreshPricesAutomatically))
@@ -456,7 +473,7 @@ private struct Terminal {
             return
         }
         if setting == "--json", arguments.count == 1 {
-            try await writeJSON(engine.load().settings)
+            try await writeJSON(engine.loadSettings())
             return
         }
         let update: @Sendable (inout AppSettings) throws -> Void
@@ -475,6 +492,11 @@ private struct Terminal {
                 throw failure("Theme must be system, light, or dark.", "主题必须为 system、light 或 dark。")
             }
             update = { $0.theme = theme }
+        case "logo-style":
+            guard arguments.count == 2, let style = ProviderLogoStyle(rawValue: arguments[1].lowercased()) else {
+                throw settingsUsage()
+            }
+            update = { $0.providerLogoStyle = style }
         case "claude-switch":
             guard arguments.count == 2, let preference = ClaudeSwitchPreference(rawValue: arguments[1]) else {
                 throw settingsUsage()
@@ -642,7 +664,7 @@ private struct Terminal {
         switch command {
         case "list":
             guard arguments.count <= 1 else { throw remoteUsage() }
-            let hosts = try await engine.load().settings.remoteHosts
+            let hosts = try await engine.loadSettings().remoteHosts
             if hosts.isEmpty { print(language.text("No SSH hosts saved.", "尚未保存 SSH 主机。")) }
             for host in hosts { print(host.destination) }
         case "discover":
@@ -677,25 +699,30 @@ private struct Terminal {
     }
 
     private func cursorUsage(_ arguments: [String]) async throws {
-        guard arguments.allSatisfy({ ["--cached", "--json"].contains($0) }) else {
+        guard arguments.allSatisfy({ ["--cached", "--imported", "--json"].contains($0) }) else {
             throw failure("Run token-usage help cursor-usage.", "请运行 token-usage help cursor-usage。")
         }
-        let snapshot = if arguments.contains("--cached") {
+        let imported = arguments.contains("--imported")
+        let snapshot = if arguments.contains("--cached") || imported {
             try await engine.load()
         } else {
             try await engine.tick(force: true, provider: .cursor, fetch: .quota)
         }
+        let usage = imported ? snapshot.cursorImportedUsage : snapshot.cursorAccountUsage ?? snapshot.cursorImportedUsage
+        let message = imported ? (usage == nil ? language.text("No Cursor usage CSV has been imported.", "尚未导入 Cursor 用量 CSV。") : nil)
+            : snapshot.cursorAccountUsageMessage
         if arguments.contains("--json") {
             struct Report: Encodable {
                 let report: CursorAccountUsage?
                 let message: String?
             }
-            try writeJSON(Report(report: snapshot.cursorAccountUsage, message: snapshot.cursorAccountUsageMessage))
+            try writeJSON(Report(report: usage, message: message))
             return
         }
         print(language.text("Cursor account activity", "Cursor 账户活动"))
-        if let usage = snapshot.cursorAccountUsage {
-            print(language.text("Updated", "更新于") + " · " + usage.fetchedAt.ISO8601Format())
+        if let usage {
+            let dateLabel = usage.importedFromCSV == true ? language.text("CSV imported", "已导入 CSV") : language.text("Updated", "更新于")
+            print(dateLabel + " · " + usage.fetchedAt.ISO8601Format())
             for bucket in usage.buckets {
                 let values = [
                     String(bucket.day.ISO8601Format().prefix(10)), bucket.model ?? language.text("Unknown model", "未知模型"),
@@ -704,9 +731,21 @@ private struct Terminal {
                 print("  " + values.map(Self.safe).joined(separator: " · "))
             }
         }
-        if let message = snapshot.cursorAccountUsageMessage {
+        if let message {
             print(Self.safe(language.accountNote(message)))
         }
+    }
+
+    private func cursorHooks(_ arguments: [String]) throws {
+        switch arguments {
+        case ["enable"]: try CursorHooks.setEnabled(true)
+        case ["disable"]: try CursorHooks.setEnabled(false)
+        case ["status"]: break
+        default: throw failure("Run token-usage help cursor-hooks.", "请运行 token-usage help cursor-hooks。")
+        }
+        print(try CursorHooks.isEnabled()
+            ? language.text("Cursor desktop capture is enabled.", "已启用 Cursor 桌面端采集。")
+            : language.text("Cursor desktop capture is disabled.", "已关闭 Cursor 桌面端采集。"))
     }
 
     private func importUsage(_ arguments: [String]) async throws {
@@ -715,7 +754,10 @@ private struct Terminal {
         }
         let query = try Query(Array(arguments.dropFirst()), language: language)
         let count = try await engine.importFile(URL(filePath: path), provider: query.provider)
-        print(language.text("Usage records updated", "已更新用量记录") + " · " + count.formatted())
+        let accountCSV = URL(filePath: path).pathExtension.lowercased() == "csv"
+        let message = accountCSV ? language.text("Cursor account events imported", "已导入 Cursor 账户事件")
+            : language.text("Usage records updated", "已更新用量记录")
+        print(message + " · " + count.formatted())
     }
 
     private func exportUsage(_ arguments: [String]) async throws {
@@ -822,7 +864,8 @@ private struct Terminal {
           token-usage watch [--provider ID] [--every DISPLAY_SECONDS] [--json]
           token-usage sources [--provider ID] [--json]
           token-usage accounts [--provider ID] [--json]
-          token-usage cursor-usage [--cached] [--json]
+          token-usage cursor-usage [--cached | --imported] [--json]
+          token-usage cursor-hooks enable|disable|status
 
         \(language.text("Account profiles and plans", "账户与套餐"))
           token-usage account list|add|login|use|remove|run …
@@ -834,6 +877,7 @@ private struct Terminal {
           token-usage settings [--json]
           token-usage settings language system|en|zh-CN
           token-usage settings theme system|light|dark
+          token-usage settings logo-style official|monochrome
           token-usage settings claude-switch ask|nextLaunch
           token-usage settings polling PROVIDER|all usage|quota|both MINUTES|off|default
             \(PollingInterval.inputHint(language))
@@ -874,14 +918,16 @@ private struct Terminal {
         case "account":
             print("""
             token-usage account list PROVIDER [--json]
-            token-usage account add PROVIDER NAME [--method native|geminiKey|gcloud] [--login]
+            token-usage account add PROVIDER NAME [--method native|apiKey|geminiKey|gcloud] [--login]
             token-usage account login PROVIDER ID_OR_NAME
             token-usage account use PROVIDER ID_OR_NAME|default
             token-usage account run PROVIDER -- [PROVIDER_ARGUMENTS…]
             token-usage account remove PROVIDER ID_OR_NAME
 
-            \(language.text("Managed providers", "可管理的提供商")) · codex, claude, antigravity, opencode, devin
+            \(language.text("Account and API key profiles", "支持账户与 API 密钥配置")) · codex, claude, grok, opencode, kimi
+            \(language.text("Cursor device sign-in uses agent login. Cursor named profiles use a CLI API key.", "Cursor 设备登录使用 agent login，Cursor 命名配置使用 CLI API 密钥。"))
             \(language.text("Gemini API keys and gcloud apply to Antigravity.", "Gemini API 密钥和 gcloud 适用于 Antigravity。"))
+            \(language.text("Devin uses its own account sign-in.", "Devin 使用自己的账户登录方式。"))
             \(language.text("Account selection applies to new managed commands and quota checks.", "所选账户用于新启动的托管命令和配额检查。"))
             """)
         case "plan":
@@ -889,11 +935,12 @@ private struct Terminal {
             token-usage plan status PLAN [--json]
             token-usage plan check PLAN [--json]
             token-usage plan configure PLAN [--key] [--cookie] [--clear-key] [--clear-cookie]
-                [--region global|cn|-] [--workspace ID|-] [--group ID|-] [--model NAME|-]
+                [--auth automatic|account|apiKey] [--region global|cn|-] [--workspace ID|-] [--group ID|-] [--model NAME|-]
 
             \(language.text("Plan IDs", "套餐标识")) · opencode, kimi, glm, minimax
             \(language.text("Secrets are entered at a hidden terminal prompt. Use - to reset an option.", "凭据在终端的隐藏输入框中填写。用 - 清除选项。"))
             \(language.text("Workspace applies to OpenCode. Group and model apply to MiniMax.", "工作区适用于 OpenCode。组和模型适用于 MiniMax。"))
+            \(language.text("Kimi membership quota uses Kimi Code sign-in or a Code Console key. Kimi Open Platform is billed separately.", "Kimi 会员配额使用 Kimi Code 登录或 Code 控制台密钥。Kimi 开放平台单独计费。"))
             """)
         case "refresh":
             print("""
@@ -939,10 +986,17 @@ private struct Terminal {
             """)
         case "cursor-usage":
             print("""
-            token-usage cursor-usage [--cached] [--json]
+            token-usage cursor-usage [--cached | --imported] [--json]
             token-usage sessions --provider cursor [--cached] [--json]
 
             \(language.text("Cursor account activity is grouped by day and model. Sessions lists the local conversations.", "Cursor 账户活动按日期和模型归组。sessions 列出本机对话。"))
+            \(language.text("Import a Cursor Dashboard usage CSV, then use --imported to read its separate account report.", "导入 Cursor 账户面板的用量 CSV 后，可用 --imported 查看单独的账户报告。"))
+            """)
+        case "cursor-hooks":
+            print("""
+            token-usage cursor-hooks enable|disable|status
+
+            \(language.text("Enable a Cursor desktop completion hook to capture reported token counters. Existing hooks are preserved.", "启用 Cursor 桌面端的完成钩子以采集 Token 计数。保留现有钩子。"))
             """)
         case "pricing", "updates":
             print("""

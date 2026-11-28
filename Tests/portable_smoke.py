@@ -1,5 +1,6 @@
 """Exercise the installed Terminal launcher with local, synthetic data only."""
 
+import datetime as dt
 import json
 import os
 from pathlib import Path
@@ -20,6 +21,93 @@ def invoke(command, env=None):
     return result.stdout
 
 
+def check_session_lineage(agent, root):
+    path = root / "open-code-lineage.db"
+    with sqlite3.connect(path) as db:
+        db.executescript("""
+            CREATE TABLE session (id TEXT, title TEXT, directory TEXT, parent_id TEXT);
+            CREATE TABLE message (session_id TEXT, id TEXT, time_created INTEGER, data TEXT);
+            CREATE TABLE session_v2 (id TEXT, title TEXT, directory TEXT, parent_id TEXT, fork_session_id TEXT, time_created INTEGER);
+            CREATE TABLE session_message (session_id TEXT, id TEXT, time_created INTEGER, type TEXT, data TEXT);
+            INSERT INTO session VALUES ('old-root','Old root','/the-project',NULL), ('old-child','Old child','/the-project','old-root');
+            INSERT INTO message VALUES ('old-child','old-event',1800000010000,'{"role":"assistant","tokens":{"input":8,"output":4}}');
+            INSERT INTO session_v2 VALUES ('new-root','New root','/the-project',NULL,NULL,1800000000000),
+                ('new-child','New child','/the-project','new-root',NULL,1800000000000),
+                ('fork','New fork','/the-project',NULL,'new-root',1800000005000);
+            INSERT INTO session_message VALUES
+                ('new-child','new-event',1800000010000,'assistant','{"tokens":{"input":8,"output":4}}'),
+                ('fork','copy',1800000001000,'assistant','{"tokens":{"input":8,"output":4}}'),
+                ('fork','fork-event',1800000010000,'assistant','{"tokens":{"input":8,"output":4}}');
+        """)
+    rows = {row["eventID"]: row for row in agent.opencode_db(path)}
+    assert set(rows) == {"old-event", "new-event", "fork-event"}
+    assert (rows["old-event"]["parentConversationID"], rows["old-event"]["parentTitle"]) == ("old-root", "Old root")
+    assert (rows["new-event"]["parentConversationID"], rows["new-event"]["parentTitle"]) == ("new-root", "New root")
+    assert "parentConversationID" not in rows["fork-event"]
+
+    session = root / "kimi-lineage" / "kimi-owner"
+    session.mkdir(parents=True)
+    (session / "state.json").write_text('{"title":"Kimi conversation"}', encoding="utf-8")
+    for stream in ("main", "root", "agent-0"):
+        path = session / "agents" / stream / "wire.jsonl"
+        path.parent.mkdir(parents=True)
+        path.write_text('{"type":"usage.record","usage":{"inputOther":8,"output":4}}\n', encoding="utf-8")
+        row, = agent.kimi_current(path)
+        assert row["conversationID"] == "kimi-owner"
+        assert row.get("agentID") == (stream if stream == "agent-0" else None)
+        assert row.get("parentTitle") == ("Kimi conversation" if stream == "agent-0" else None)
+    path = session / "subagents" / "legacy-child" / "wire.jsonl"
+    path.parent.mkdir(parents=True)
+    path.write_text('{"message":{"type":"StatusUpdate","payload":{"token_usage":{"input_other":8,"output":4}}}}\n',
+                    encoding="utf-8")
+    row, = agent.kimi_legacy(path)
+    assert row["agentID"] == "legacy-child"
+    assert row["conversationID"] == "kimi-owner"
+
+
+def check_conversation_labels(agent, root):
+    workspace = root / "Development Space"
+    antigravity = root / "antigravity-workspace-fixture"
+    transcript = antigravity / "brain" / "sample" / ".system_generated" / "logs" / "transcript.jsonl"
+    transcript.parent.mkdir(parents=True)
+    transcript.write_text(json.dumps({"type": "PLANNER_RESPONSE", "step_index": 3, "input_tokens": 5,
+                                      "output_tokens": 7, "content": "Ignore generated text"}) + "\n", encoding="utf-8")
+    with sqlite3.connect(antigravity / "conversation_summaries.db") as db:
+        db.executescript("""
+            CREATE TABLE conversation_summaries (conversation_id TEXT, title TEXT, workspace_uris TEXT, parent_conversation_id TEXT);
+            INSERT INTO conversation_summaries VALUES ('parent','Parent title',NULL,NULL);
+        """)
+        db.execute("INSERT INTO conversation_summaries VALUES (?, ?, ?, ?)",
+                   ("sample", "Stored Antigravity title", json.dumps([workspace.as_uri()]), "parent"))
+    scan_env = {"HOME": str(root / "isolated"), "USERPROFILE": str(root / "isolated"),
+                "ANTIGRAVITY_CLI_DIR": str(antigravity)}
+    scope = agent.SCAN_ENVIRONMENT.set(scan_env)
+    try:
+        (path, parse), = agent.antigravity_sources()
+        row, = parse(path)
+    finally:
+        agent.SCAN_ENVIRONMENT.reset(scope)
+    assert (row["conversationID"], row["eventID"], row["tokens"]["total"]) == ("sample", "3", 12)
+    assert (row["title"], row["project"]) == ("Stored Antigravity title", str(workspace))
+    assert (row["parentConversationID"], row["parentTitle"]) == ("parent", "Parent title")
+
+    claude = root / "claude-title-fixture.jsonl"
+    entries = [
+        {"type": "summary", "summary": "Stored old summary", "leafUuid": "leaf"},
+        {"type": "custom-title", "customTitle": "Saved name", "sessionId": "custom"},
+        {"type": "ai-title", "aiTitle": "Overridden name", "sessionId": "custom"},
+        {"type": "ai-title", "aiTitle": "AI-generated name", "sessionId": "generated"},
+        {"type": "user", "sessionId": "unknown", "message": {"content": "Ignore prompt text"}},
+    ]
+    for name in ("legacy", "custom", "generated", "unknown"):
+        entries.append({"type": "assistant", "sessionId": name, "uuid": "leaf" if name == "legacy" else name,
+                        "message": {"id": name + "-event", "model": "claude-test",
+                                    "usage": {"input_tokens": 1, "output_tokens": 2}}})
+    claude.write_text("".join(json.dumps(entry) + "\n" for entry in entries), encoding="utf-8")
+    titles = {row["conversationID"]: row.get("title") for row in agent.claude_file(claude)}
+    assert titles == {"legacy": "Stored old summary", "custom": "Saved name", "generated": "AI-generated name", "unknown": None}
+
+
 def check_live_polling(root, target):
     runtime = target if os.name == "nt" else target / ".token-usage-runtime"
     sys.path.insert(0, str(runtime))
@@ -27,6 +115,30 @@ def check_live_polling(root, target):
         import token_usage as cli
     finally:
         sys.path.pop(0)
+
+    check_session_lineage(cli.agent, root)
+    check_conversation_labels(cli.agent, root)
+
+    plan = cli.accounts.parse_kimi({"usages": {"limit_5h": {"used_ratio": 0.12},
+                                             "limit_month_total": {"used_ratio": 0.5},
+                                             "limit_month_code": {"used_ratio": 0.2}}})
+    assert [row["name"] for row in plan[0]] == ["Five-hour limit", "Monthly membership credits"]
+    assert [row["usedPercent"] for row in plan[0]] == [12, 50]
+    assert plan[1:] == ("Kimi Membership", None)
+    kimi_home = root / "kimi-auth-fixture"
+    credentials = kimi_home / "credentials"
+    credentials.mkdir(parents=True)
+    expiry = dt.datetime.now(dt.timezone.utc) + dt.timedelta(minutes=2)
+    (credentials / "kimi-code.json").write_text(json.dumps({"access_token": "fixture-account-token",
+                                                          "expires_at": expiry.isoformat()}), encoding="utf-8")
+    with mock.patch.object(cli.accounts, "get_json", return_value={"usages": {"limit_5h": {"used_ratio": 0}}}) as request:
+        base = {"KIMI_CODE_HOME": str(kimi_home), "KIMI_CODE_API_KEY": "sk-kimi-fixture"}
+        assert cli.accounts.kimi({**base, "TOKEN_USAGE_PLAN_AUTHENTICATION": "account"})[0]
+        assert request.call_args.args[1]["Authorization"] == "Bearer fixture-account-token"
+        assert cli.accounts.kimi(base)[0]
+        assert request.call_args.args[1]["Authorization"] == "Bearer fixture-account-token"
+        assert cli.accounts.kimi({**base, "TOKEN_USAGE_PLAN_AUTHENTICATION": "apiKey"})[0]
+        assert request.call_args.args[1]["Authorization"] == "Bearer sk-kimi-fixture"
 
     store = cli.Store(root / "watch-state")
     collector = cli.Collector(store)
@@ -63,6 +175,38 @@ def check_live_polling(root, target):
         clock.return_value = 1_090
         collector.tick("codex", mode="all")
         assert observed == ["usage", "quota", "usage", "quota"]
+
+    store = cli.Store(root / "remote-inventory-state")
+    store.mutate("settings.json", {}, lambda settings: settings.update(remoteHosts=[
+        {"destination": "alpha"}, {"destination": "beta"},
+    ]))
+    collector = cli.Collector(store)
+    primary = {"provider": "cursor", "source": "ide", "conversationID": "same-root"}
+    child = {"provider": "cursor", "source": "ide", "conversationID": "child", "parentConversationID": "same-root",
+             "origin": "untrusted", "timestamp": "2026-11-28T17:30:10.123Z"}
+    answers = {"alpha": [primary, child], "beta": [primary]}
+
+    def fake_ssh(host, command):
+        if "inventory" not in command:
+            return subprocess.CompletedProcess(command, 0, stdout=b"[]")
+        answer = answers[host]
+        return subprocess.CompletedProcess(command, 2 if answer is None else 0,
+                                           stdout=json.dumps(answer).encode())
+
+    with mock.patch.object(cli, "ssh_runner", return_value=["fixture-agent"]), \
+            mock.patch.object(cli, "ssh", side_effect=fake_ssh), \
+            mock.patch.object(cli.agent, "scan", side_effect=scan), \
+            mock.patch.object(cli.agent, "scan_cursor_ide", return_value=([primary], {"files": 0, "failures": 0})):
+        first = collector.tick("cursor", force=True)["inventory"]
+        assert {(row.get("origin"), row["conversationID"]) for row in first} == {
+            (None, "same-root"), ("alpha", "same-root"), ("alpha", "child"), ("beta", "same-root"),
+        }
+        assert next(row for row in first if row["conversationID"] == "child")["parentConversationID"] == "same-root"
+        answers.update(alpha=None, beta=[])
+        second = collector.tick("cursor", force=True)["inventory"]
+        assert {(row.get("origin"), row["conversationID"]) for row in second} == {
+            (None, "same-root"), ("alpha", "same-root"), ("alpha", "child"),
+        }
 
 
 def run():
@@ -136,6 +280,16 @@ def run():
         assert report["summary"]["cacheHitRate"] == 0.25
         exported = json.loads(terminal("export", "-", "--cached"))
         assert len(exported) == 1
+        family = [dict(exported[0], title="Main session"),
+                  dict(exported[0], conversationID="child", parentConversationID="conversation", eventID="child-turn"),
+                  dict(exported[0], conversationID="child", parentConversationID="conversation", agentID="worker", eventID="nested-turn")]
+        fixture.write_text(json.dumps(family), encoding="utf-8")
+        terminal("import", str(fixture))
+        result = json.loads(terminal("sessions", "--cached", "--json"))["rows"]
+        assert len(result) == 1 and result[0]["members"] == ["conversation", "child", "worker"]
+        assert result[0]["usage"]["total"]["sum"] == 315 and result[0]["name"] == "Main session"
+        result = json.loads(terminal("sessions", "--cached", "--session", "worker", "--json"))["summary"]
+        assert result["total"]["sum"] == 105
 
         desktop = root / "Fixture Cursor"
         env["CURSOR_USER_DATA_DIR"] = str(desktop)
@@ -156,7 +310,17 @@ def run():
                 "composerData:metadata-only", json.dumps({"createdAt": 1_795_860_000_000,
                     "workspaceIdentifier": {"uri": {"fsPath": "/fixture/workspace"}}, "tokenCount": {"inputTokens": 0}}),
             ))
+            database.execute("INSERT INTO cursorDiskKV VALUES (?, ?)", (
+                "composerData:metadata-child", json.dumps({"name": "Worker", "createdAt": 1_795_860_000_000,
+                    "lastUpdatedAt": 1_795_868_000_000, "subagentInfo": {"parentComposerId": "metadata-only",
+                    "rootParentConversationId": "metadata-only"}}),
+            ))
         database.close()
+        agent_launcher = target / ("token-usage-agent.cmd" if os.name == "nt" else "token-usage-agent")
+        children = json.loads(invoke([str(agent_launcher), "inventory", "--provider", "cursor"], env))
+        indexed = {row["conversationID"]: row for row in children}
+        assert indexed["metadata-child"]["parentConversationID"] == "metadata-only"
+        assert indexed["metadata-child"]["timestamp"] > indexed["metadata-only"]["timestamp"]
         def attr(key, value, kind="stringValue"):
             return {"key": key, "value": {kind: str(value)}}
         capture = root / "captures" / "Cursor"
@@ -198,15 +362,52 @@ def run():
         assert dashboard["buckets"][0]["day"].startswith("2001-01-01")
         assert dashboard["buckets"][0]["tokens"]["total"] == 23
 
+        dashboard_csv = root / "cursor-usage.csv"
+        dashboard_csv.write_text("Date,User,Model,Input (w/ Cache Write),Input (w/o Cache Write),Cache Read,Output Tokens,Total Tokens\n"
+                                 '2026-11-28T00:15:00Z,"Example, Person",composer-2.5,2,3,7,5,17\n', encoding="utf-8-sig")
+        assert terminal("import", str(dashboard_csv), "--provider", "cursor").startswith("1 Cursor account")
+        imported = json.loads(terminal("cursor-usage", "--imported", "--json"))["report"]
+        assert imported["importedFromCSV"] is True and imported["buckets"][0]["tokens"]["total"] == 17
+        assert json.loads(terminal("cursor-usage", "--cached", "--json"))["report"] == dashboard
+        assert json.loads(terminal("sessions", "--provider", "cursor", "--cached", "--json")) == conversations
+
+        hooks = root / ".cursor" / "hooks.json"
+        hooks.parent.mkdir(exist_ok=True)
+        unrelated = {"version": 1, "hooks": {"stop": [{"command": "existing"}], "afterFileEdit": [{"command": "format"}]}}
+        hooks.write_text(json.dumps(unrelated), encoding="utf-8")
+        assert "enabled" in terminal("cursor-hooks", "enable")
+        terminal("cursor-hooks", "enable")
+        assert len(json.loads(hooks.read_bytes())["hooks"]["stop"]) == 2
+        assert "disabled" in terminal("cursor-hooks", "disable")
+        assert json.loads(hooks.read_bytes()) == unrelated
+
+        payload = {"hook_event_name": "stop", "conversation_id": "measured-ide", "generation_id": "desktop-turn",
+                   "model_id": "grok-4.7", "input_tokens": 100, "output_tokens": 4, "cache_read_tokens": 85,
+                   "cache_write_tokens": 2, "text": "Discard this field"}
+        log = desktop / "logs" / "one" / "cursor.hooks.workspaceId-fixture.log"
+        log.parent.mkdir(parents=True)
+        log.write_text("[2026-11-28T00:01:02.000Z] Hook\nstop\n\nINPUT:\n" + json.dumps(payload, indent=2)
+                       + "\nOUTPUT:\n{}\n", encoding="utf-8")
+        result = subprocess.run(launcher + ["cursor-hooks", "record"], input=json.dumps(payload), text=True,
+                                encoding="utf-8", capture_output=True, check=True, env=env)
+        assert result.stdout.strip() == "{}"
+        discarded = next((root / "state" / "CursorHooks").glob("*.json"))
+        assert "text" not in json.loads(discarded.read_bytes())
+        refreshed = json.loads(terminal("refresh", "--provider", "cursor", "--json"))
+        assert refreshed["summary"]["total"]["sum"] == 123
+        usage = json.loads(terminal("export", "-", "--provider", "cursor", "--cached"))
+        hook_events = [row for row in usage if row["eventID"] == "cursor-hook:desktop-turn"]
+        assert len(hook_events) == 1 and hook_events[0]["timestamp"].startswith("2026-11-28T00:01:02")
+
         identity = terminal("account", "add", "codex", "Fixture").strip()
         terminal("account", "use", "codex", identity)
         profile = json.loads(terminal("account", "list", "codex", "--json"))
         assert profile["active"] == identity
         assert profile["profiles"][0]["name"] == "Fixture"
         terminal("account", "use", "codex", "default")
-        terminal("plan", "configure", "glm", "--region", "cn")
+        terminal("plan", "configure", "glm", "--region", "cn", "--auth", "api-key")
         plan = json.loads(terminal("plan", "status", "glm", "--json"))
-        assert plan == {"options": {"region": "cn"}, "hasAPIKey": False, "hasCookie": False}
+        assert plan == {"options": {"region": "cn", "authentication": "apiKey"}, "hasAPIKey": False, "hasCookie": False}
 
     print(f"Portable Terminal checks passed on {platform.system()} {architecture}.")
 

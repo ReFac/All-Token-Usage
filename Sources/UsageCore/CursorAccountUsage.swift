@@ -21,6 +21,14 @@ public struct CursorAccountUsage: Codable, Equatable, Sendable {
     public let buckets: [CursorAccountUsageBucket]
     public let startAt: Date
     public let fetchedAt: Date
+    public let importedFromCSV: Bool?
+
+    init(buckets: [CursorAccountUsageBucket], startAt: Date, fetchedAt: Date, importedFromCSV: Bool? = nil) {
+        self.buckets = buckets
+        self.startAt = startAt
+        self.fetchedAt = fetchedAt
+        self.importedFromCSV = importedFromCSV
+    }
 }
 
 struct CursorAccountUsageResult: Sendable {
@@ -31,6 +39,7 @@ struct CursorAccountUsageResult: Sendable {
 
 enum CursorAccountUsageProbe {
     static let eventPrefix = "cursor-dashboard:"
+    static let apiKeyMessage = "Account subscription quota is unavailable for this API or cloud credential."
 
     private struct Event {
         let id: String
@@ -41,7 +50,7 @@ enum CursorAccountUsageProbe {
         let tokens: TokenCounts
     }
 
-    private static var utcCalendar: Calendar {
+    static var utcCalendar: Calendar {
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = .gmt
         return calendar
@@ -50,6 +59,9 @@ enum CursorAccountUsageProbe {
     static func scan(
         home: URL, environment: [String: String], localIDEIDs: Set<String>
     ) async -> CursorAccountUsageResult {
+        if environment[AccountProfiles.authenticationEnvironment] == AccountLoginMethod.apiKey.rawValue {
+            return CursorAccountUsageResult(message: apiKeyMessage)
+        }
         let auth = await CursorAccountLogin.lookup(home: home, environment: environment, allowPrompt: false)
         let session: CursorAccountLogin.Session
         switch auth {
@@ -143,12 +155,12 @@ enum CursorAccountUsageProbe {
                      conversationID: conversation?.nilIfEmpty, tokens: tokens)
     }
 
-    private static func resolvedModel(_ candidate: Any?) -> String? {
+    static func resolvedModel(_ candidate: Any?) -> String? {
         guard let model = (candidate as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty else { return nil }
         for prefix in ["auto-balance:", "auto-intelligence:"] where model.hasPrefix(prefix) {
             return String(model.dropFirst(prefix.count)).nilIfEmpty
         }
-        return model.lowercased() == "auto" ? nil : model
+        return ["auto", "default", "unknown"].contains(model.lowercased()) ? nil : model
     }
 
     private static func legacyRecords(
@@ -223,33 +235,39 @@ enum CursorAccountUsageProbe {
     private static func result(
         _ events: [Event], start: Date, now: Date, localIDEIDs: Set<String>
     ) -> CursorAccountUsageResult {
-        let calendar = utcCalendar
         let rows = events.filter { $0.timestamp >= start && $0.timestamp <= now }
-        let groups = Dictionary(grouping: rows) {
-            CursorAccountUsageBucket.ID(day: calendar.startOfDay(for: $0.timestamp), model: $0.model, source: $0.source)
-        }
-        func sum(_ rows: [Event], _ measure: (TokenCounts) -> Int64?) -> Int64? {
-            var total: Int64? = 0
-            for row in rows { total = adding(total, measure(row.tokens)) }
-            return total
-        }
-        let buckets = groups.map { id, rows in
-            CursorAccountUsageBucket(day: id.day, model: id.model, source: id.source, tokens: TokenCounts(
-                input: sum(rows) { $0.input }, output: sum(rows) { $0.output }, total: sum(rows) { $0.resolvedTotal },
-                cachedInput: sum(rows) { $0.cachedInput }, cacheWrite: sum(rows) { $0.cacheWrite },
-                reasoning: sum(rows) { $0.reasoning }
-            ), events: rows.count)
-        }.sorted {
-            if $0.day != $1.day { return $0.day > $1.day }
-            if $0.model != $1.model { return ($0.model ?? "") < ($1.model ?? "") }
-            return ($0.source ?? "") < ($1.source ?? "")
-        }
+        let report = accountReport(rows.map { ($0.timestamp, $0.model, $0.source, $0.tokens) }, start: start, now: now)
         let records = rows.compactMap { event -> UsageRecord? in
             guard let id = event.conversationID, localIDEIDs.contains(id),
                   event.source == nil || event.source == "ide" else { return nil }
             return UsageRecord(provider: .cursor, conversationID: id, eventID: eventPrefix + event.id,
                                model: event.model, timestamp: event.timestamp, tokens: event.tokens, source: "ide")
         }
-        return CursorAccountUsageResult(report: CursorAccountUsage(buckets: buckets, startAt: start, fetchedAt: now), records: records)
+        return CursorAccountUsageResult(report: report, records: records)
+    }
+
+    static func accountReport(
+        _ rows: [(Date, String?, String?, TokenCounts)], start: Date, now: Date, imported: Bool? = nil
+    ) -> CursorAccountUsage {
+        let calendar = utcCalendar
+        let groups = Dictionary(grouping: rows) {
+            CursorAccountUsageBucket.ID(day: calendar.startOfDay(for: $0.0), model: $0.1, source: $0.2)
+        }
+        func sum(_ rows: [(Date, String?, String?, TokenCounts)], _ measure: (TokenCounts) -> Int64?) -> Int64? {
+            var total: Int64? = 0
+            for row in rows { total = adding(total, measure(row.3)) }
+            return total
+        }
+        let buckets = groups.map { id, rows in
+            CursorAccountUsageBucket(day: id.day, model: id.model, source: id.source, tokens: TokenCounts(
+                input: sum(rows, \.input), output: sum(rows, \.output), total: sum(rows, \.resolvedTotal),
+                cachedInput: sum(rows, \.cachedInput), cacheWrite: sum(rows, \.cacheWrite), reasoning: sum(rows, \.reasoning)
+            ), events: rows.count)
+        }.sorted {
+            if $0.day != $1.day { return $0.day > $1.day }
+            if $0.model != $1.model { return ($0.model ?? "") < ($1.model ?? "") }
+            return ($0.source ?? "") < ($1.source ?? "")
+        }
+        return CursorAccountUsage(buckets: buckets, startAt: start, fetchedAt: now, importedFromCSV: imported)
     }
 }

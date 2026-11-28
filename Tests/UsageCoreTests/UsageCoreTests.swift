@@ -36,6 +36,26 @@ import Testing
     #expect(rate.estimate(record) == Decimal(string: "0.00035875"))
 }
 
+@Test func claudePrefersSavedTitlesAndUsesStoredSummariesWithoutPromptText() throws {
+    let log = """
+    {"type":"summary","leafUuid":"leaf-a","summary":"Legacy summary"}
+    {"type":"summary","sessionId":"c","summary":"Summary before generated title"}
+    {"type":"custom-title","sessionId":"b","customTitle":"Preferred custom title"}
+    {"type":"ai-title","sessionId":"b","aiTitle":"Generated later"}
+    {"type":"ai-title","sessionId":"c","aiTitle":"Stored generated title"}
+    {"type":"assistant","sessionId":"a","uuid":"leaf-a","message":{"id":"a1","model":"claude-test","usage":{"input_tokens":2,"output_tokens":1}}}
+    {"type":"assistant","sessionId":"b","uuid":"leaf-b","message":{"id":"b1","model":"claude-test","usage":{"input_tokens":2,"output_tokens":1}}}
+    {"type":"assistant","sessionId":"c","uuid":"leaf-c","message":{"id":"c1","model":"claude-test","usage":{"input_tokens":2,"output_tokens":1}}}
+    {"type":"user","sessionId":"d","message":{"content":"Private prompt text"}}
+    {"type":"assistant","sessionId":"d","message":{"id":"d1","model":"claude-test","usage":{"input_tokens":2,"output_tokens":1}}}
+    """
+    let rows = try withFile(log, extension: "jsonl", ClaudeAdapter.parse)
+    let titles = Dictionary(uniqueKeysWithValues: rows.compactMap { row in row.title.map { (row.eventID, $0) } })
+    #expect(titles == ["a1": "Legacy summary", "b1": "Preferred custom title", "c1": "Stored generated title"])
+    #expect(rows.count == 4)
+    #expect(rows.allSatisfy { $0.tokens.resolvedTotal == 3 })
+}
+
 @Test func officialTablesUseTheCorrectInputTier() throws {
     let pricing = """
     | Model | Base input tokens | 5m cache writes | 1h cache writes | Cache hits and refreshes | Output tokens |

@@ -26,9 +26,9 @@ import token_usage_agent as agent
 import portable_accounts as accounts
 import portable_profiles
 
-VERSION = "1.3.1"
+VERSION = "1.4.0"
 NAMES = {
-    "codex": "Codex", "claude": "Claude Code", "grok": "Grok", "cursor": "Cursor", "antigravity": "Antigravity",
+    "codex": "Codex", "claude": "Claude Code", "antigravity": "Antigravity", "grok": "Grok", "cursor": "Cursor",
     "opencode": "OpenCode", "zcode": "ZCode", "kimi": "Kimi CLI", "devin": "Devin", "minimax": "MiniMax",
 }
 PROVIDERS = tuple(NAMES)
@@ -41,7 +41,7 @@ DEFAULTS = {
     "language": "english", "showMenuBar": True, "showDock": True, "refreshPricesAutomatically": True,
     "polling": {}, "remoteHosts": [],
 }
-MENU_DEFAULTS = {"label": "quota", "density": "compact", "measure": "remaining", "order": "configured"}
+MENU_DEFAULTS = {"label": "quota", "density": "compact", "measure": "used", "order": "configured"}
 RUNTIME_FILES = ("token_usage_agent.py", "token_usage.py", "portable_accounts.py", "portable_profiles.py")
 GITHUB = "https://github.com/ReFac/Clis-Token-Usage"
 GITHUB_RELEASE = "https://api.github.com/repos/ReFac/Clis-Token-Usage/releases/latest"
@@ -148,9 +148,11 @@ def normalize(record):
         raise ValueError("Reasoning counter cannot exceed output")
     result = {key: record[key] for key in ("provider", "conversationID", "eventID")}
     result["tokens"] = clean
-    for key in ("model", "title", "project", "origin", "modelVendor", "source"):
+    for key in ("model", "title", "project", "origin", "modelVendor", "source", "parentConversationID", "parentTitle", "agentID"):
         if isinstance(record.get(key), str) and record[key]:
             result[key] = record[key]
+    if record.get("isAutomaticReview") is True:
+        result["isAutomaticReview"] = True
     if record.get("timestamp") is not None:
         date = agent.timestamp(record["timestamp"])
         if not date:
@@ -170,10 +172,17 @@ def conversation_key(record):
     return record["provider"], record["conversationID"], record.get("origin", "")
 
 
-def grok_rank(record):
-    if record["provider"] != "grok":
-        return 0
-    return {"native-turn": 3, "native-update": 2, "headless": 1}.get(record["eventID"].split(":")[0], 0)
+def source_priority(record):
+    prefix = record["eventID"].partition(":")[0]
+    if record["provider"] == "grok":
+        rank = {"native-turn": 3, "native-update": 2, "headless": 1}.get(prefix)
+        return (conversation_key(record), rank) if rank else None
+    if record["provider"] == "cursor" and record.get("source") == "ide":
+        value = record.get("timestamp")
+        seconds = value if isinstance(value, (int, float)) else storage_date(value) if value else None
+        day = seconds // 86400 if seconds is not None else None
+        return (*conversation_key(record), day), {"cursor-dashboard": 1, "cursor-hook": 2}.get(prefix, 3)
+    return None
 
 
 def records(store):
@@ -193,32 +202,35 @@ def merge(store, incoming):
 
     def edit(existing):
         nonlocal updates
-        grok = {}
+        priorities = {}
         for row in incoming:
-            rank = grok_rank(row)
-            if rank:
-                key = conversation_key(row)
-                grok[key] = max(rank, grok.get(key, 0))
-        if grok:
+            target = source_priority(row)
+            if target:
+                key, rank = target
+                priorities[key] = max(rank, priorities.get(key, 0))
+        if priorities:
             for row in existing.values():
-                key = conversation_key(row)
-                if key in grok:
-                    grok[key] = max(grok_rank(row), grok[key])
-            for key, row in list(existing.items()):
-                rank = grok_rank(row)
-                if rank and rank < grok.get(conversation_key(row), rank):
-                    del existing[key]
+                target = source_priority(row)
+                if target and target[0] in priorities:
+                    key, rank = target
+                    priorities[key] = max(rank, priorities[key])
+            obsolete = [key for key, row in existing.items()
+                        if (target := source_priority(row)) and target[1] < priorities.get(target[0], 0)]
+            for key in obsolete:
+                del existing[key]
         for source in incoming:
             row = normalize(source)
-            rank = grok_rank(row)
-            if rank and rank < grok.get(conversation_key(row), 0):
+            target = source_priority(row)
+            if target and target[1] < priorities.get(target[0], 0):
                 continue
             if row.get("timestamp") is not None:
                 row["timestamp"] = storage_date(row["timestamp"])
             key = record_id(row)
             old = existing.get(key)
-            if old and old.get("title") and not row.get("title"):
-                row["title"] = old["title"]
+            if old:
+                for field in ("title", "parentConversationID", "parentTitle", "agentID", "isAutomaticReview"):
+                    if old.get(field) and field not in row:
+                        row[field] = old[field]
             if old and row["provider"] == "claude" and old["tokens"].get("output", 0) > row["tokens"].get("output", 0):
                 continue
             if old != row:
@@ -423,7 +435,8 @@ runpy.run_path(str(runner),run_name='__main__')
 
 
 def fetch_remote(host, providers):
-    received = []
+    received, runner = [], None
+    status = "Connected"
     try:
         runner = ssh_runner(host)
         for name in providers:
@@ -438,9 +451,39 @@ def fetch_remote(host, providers):
                 if record["provider"] == name:
                     record["origin"] = host
                     received.append(record)
-        return received, "Connected"
     except (OSError, ValueError, subprocess.SubprocessError) as error:
-        return received, safe(error)
+        status = safe(error)
+    inventory = fetch_remote_cursor_inventory(host, runner) if runner and "cursor" in providers else None
+    return received, status, inventory
+
+
+def fetch_remote_cursor_inventory(host, runner):
+    # A legacy worker or a partial inventory failure leaves the last successful host inventory intact.
+    try:
+        reply = ssh(host, [*runner, "inventory", "--provider", "cursor"])
+        if reply.returncode:
+            return None
+        rows = json.loads(reply.stdout)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+    if not isinstance(rows, list):
+        return None
+    inventory = {}
+    for row in rows:
+        if not isinstance(row, dict) or row.get("provider") != "cursor" or row.get("source") != "ide" \
+                or not isinstance(row.get("conversationID"), str) or not row["conversationID"]:
+            return None
+        metadata = {"provider": "cursor", "source": "ide", "conversationID": row["conversationID"], "origin": host}
+        for field in ("title", "project", "parentConversationID"):
+            if isinstance(row.get(field), str) and row[field]:
+                metadata[field] = row[field]
+        if row.get("timestamp") is not None:
+            stamp = agent.timestamp(row["timestamp"])
+            if stamp is None:
+                return None
+            metadata["timestamp"] = stamp
+        inventory[row["conversationID"]] = metadata
+    return [inventory[key] for key in sorted(inventory)]
 
 
 @contextlib.contextmanager
@@ -467,7 +510,7 @@ class Collector:
         config = self.store.settings()
         now = time.monotonic()
         sources, results, remote, observed_accounts = {}, [], {}, {}
-        cursor_inventory = None
+        inventory_by_origin = {}
 
         def due(name, kind):
             field = kind + "Seconds"
@@ -491,9 +534,10 @@ class Collector:
                     local = agent.scan(name, status=sources)
                     if name == "cursor":
                         cursor_inventory, ide_status = agent.scan_cursor_ide()
+                        inventory_by_origin[None] = cursor_inventory
                         for key in ("files", "failures"):
                             sources[name][key] += ide_status[key]
-                        if ide_status.get("note"):
+                        if ide_status.get("note") and not sources[name].get("note"):
                             sources[name]["note"] = ide_status["note"]
                     for profile in profiles:
                         if profile["provider"] != name:
@@ -511,22 +555,26 @@ class Collector:
         if usage:
             for host in config.get("remoteHosts", []):
                 destination = host["destination"]
-                actual, status = fetch_remote(destination, usage)
+                actual, status, inventory = fetch_remote(destination, usage)
                 results.extend(actual)
                 remote[destination] = status
+                if inventory is not None:
+                    inventory_by_origin[destination] = inventory
             merge(self.store, results)
         if usage or quota:
             def edit(state):
                 state.setdefault("sources", {}).update(sources)
                 state.setdefault("accounts", {}).update(observed_accounts)
                 state.setdefault("remoteStatus", {}).update(remote)
-                if cursor_inventory is not None:
+                if inventory_by_origin:
                     remaining = [row for row in state.get("inventory") or []
-                                 if row.get("provider") != "cursor" or row.get("source") != "ide" or row.get("origin")]
-                    for row in cursor_inventory:
-                        if row.get("timestamp"):
-                            row = {**row, "timestamp": storage_date(row["timestamp"])}
-                        remaining.append(row)
+                                 if row.get("provider") != "cursor" or row.get("source") != "ide"
+                                 or row.get("origin") not in inventory_by_origin]
+                    for inventory in inventory_by_origin.values():
+                        for row in inventory:
+                            if row.get("timestamp"):
+                                row = {**row, "timestamp": storage_date(row["timestamp"])}
+                            remaining.append(row)
                     state["inventory"] = remaining
                 if usage:
                     state["scannedAt"] = (dt.datetime.now(dt.timezone.utc) - REFERENCE).total_seconds()
@@ -549,13 +597,6 @@ def record_total(tokens):
     return None
 
 
-def aggregated(values):
-    known = [value for value in values if value is not None]
-    total = sum(known)
-    return {"sum": min(total, agent.MAX_COUNT), "knownEvents": len(known),
-            "missingEvents": len(values) - len(known), "overflowed": total > agent.MAX_COUNT}
-
-
 def measure(row, key):
     tokens = row["tokens"]
     if key == "total":
@@ -573,35 +614,54 @@ def measure(row, key):
 
 def summarize(rows, catalog):
     keys = ("total", "input", "output", "cacheHit", "cacheMiss", "cacheWrite", "cacheTokens", "reasoning")
-    report = {key: aggregated([measure(row, key) for row in rows]) for key in keys}
-    estimate = [cost for row in rows if (cost := accounts.price(row, catalog)) is not None]
-    report["eventCount"] = len(rows)
-    paired = [(row["tokens"]["input"], row["tokens"]["cachedInput"]) for row in rows
-              if row["tokens"].get("input") is not None and row["tokens"].get("cachedInput") is not None]
-    measured_input = sum(value for value, _ in paired)
-    measured_hits = sum(value for _, value in paired)
-    report["cacheHitRateEvents"] = len(paired)
-    report["cacheHitRate"] = measured_hits / measured_input if 0 < measured_input <= agent.MAX_COUNT else None
-    report["cost"] = {"estimatedUSD": float(sum(estimate)), "pricedEvents": len(estimate),
-                      "unpricedEvents": len(rows) - len(estimate)}
+    totals = dict.fromkeys(keys, 0)
+    known = dict.fromkeys(keys, 0)
+    priced_events = eligible = input_sum = hit_sum = 0
+    cost = Decimal(0)
+    for row in rows:
+        for key in keys:
+            value = measure(row, key)
+            if value is not None:
+                totals[key] += value
+                known[key] += 1
+        estimate = accounts.price(row, catalog)
+        if estimate is not None:
+            cost += estimate
+            priced_events += 1
+        inputs = row["tokens"].get("input")
+        hits = row["tokens"].get("cachedInput")
+        if inputs is not None and hits is not None:
+            input_sum += inputs
+            hit_sum += hits
+            eligible += 1
+    count = len(rows)
+    report = {key: {"sum": min(totals[key], agent.MAX_COUNT), "knownEvents": known[key],
+                    "missingEvents": count - known[key], "overflowed": totals[key] > agent.MAX_COUNT}
+              for key in keys}
+    report["eventCount"] = count
+    report["cacheHitRateEvents"] = eligible
+    report["cacheHitRate"] = hit_sum / input_sum if 0 < input_sum <= agent.MAX_COUNT else None
+    report["cost"] = {"estimatedUSD": float(cost), "pricedEvents": priced_events,
+                      "unpricedEvents": count - priced_events}
     return report
 
 
-def select(rows, args):
+def select(rows, args, family=None):
     since = dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=args.days) if args.days else None
     for row in rows:
         if args.provider and row["provider"] != args.provider:
             continue
         if args.model and (row.get("model") or "Unknown model") != args.model:
             continue
-        if args.session and row["conversationID"] != args.session:
+        if (args.session and args.session not in (row["conversationID"], row.get("parentConversationID"), row.get("agentID"))
+                and (family is None or family(row)[1] != args.session)):
             continue
         if since:
             stamp = as_date(row.get("timestamp"))
             if not stamp or stamp < since:
                 continue
         if args.search and not any(args.search.casefold() in row.get(key, "").casefold()
-                                   for key in ("model", "conversationID", "project", "title", "origin")):
+                                   for key in ("model", "conversationID", "project", "title", "origin", "parentConversationID", "parentTitle", "agentID")):
             continue
         yield row
 
@@ -611,6 +671,36 @@ def group(rows, key):
     for row in rows:
         grouped.setdefault(key(row), []).append(row)
     return grouped
+
+
+def conversation_hierarchy(rows, inventory):
+    parents = {}
+    for source in (inventory, rows):
+        for row in source:
+            key = conversation_key(row)
+            parent = row.get("parentConversationID")
+            if parent and parent != key[1]:
+                parents[key] = (key[0], parent, key[2])
+    roots = {}
+
+    def root(key):
+        current = key
+        seen = set()
+        while current in parents and current not in roots and current not in seen:
+            seen.add(current)
+            current = parents[current]
+        resolved = min(seen) if current in seen else roots.get(current, current)
+        for item in seen:
+            roots[item] = resolved
+        return resolved
+
+    def family(row):
+        key = conversation_key(row)
+        if row.get("isAutomaticReview") and key not in parents:
+            return key[0], "unlinked-reviews:" + (row.get("project") or ""), key[2]
+        return root(key)
+
+    return root, family
 
 
 def build_report(command, rows, catalog, order, inventory=()):
@@ -626,21 +716,36 @@ def build_report(command, rows, catalog, order, inventory=()):
         values = models_for(rows)
     elif command == "sessions":
         values = []
-        indexed = {conversation_key(row): row for row in inventory}
-        measured = group(rows, conversation_key)
-        for name, identity, origin in dict.fromkeys([*measured, *indexed]):
-            key = (name, identity, origin)
+        root, family = conversation_hierarchy(rows, inventory)
+        indexed = {}
+        for row in inventory:
+            key = root(conversation_key(row))
+            indexed.setdefault(key, []).append(row)
+        measured = group(rows, family)
+        for key in dict.fromkeys([*measured, *indexed]):
+            name, identity, origin = key
             events = measured.get(key, [])
-            metadata = indexed.get(key, {})
+            entries = indexed.get(key, [])
+            metadata = next((entry for entry in entries if conversation_key(entry) == key), {})
             events.sort(key=lambda value: value.get("timestamp") or "", reverse=True)
+            main = next((row for row in events if row["conversationID"] == identity and not row.get("agentID")), {})
+            reviews = bool(events) and not main and all(row.get("isAutomaticReview") for row in events)
+            title = (metadata.get("title") or main.get("title")
+                     or next((row["parentTitle"] for row in events if row.get("parentTitle")), None)
+                     or ("Automatic reviews" if reviews else identity))
+            members = sorted(({row.get("agentID") or row["conversationID"] for row in events}
+                              | {entry["conversationID"] for entry in entries}) - {identity})
+            if not identity.startswith("unlinked-reviews:"):
+                members.insert(0, identity)
             values.append({
                 "provider": name, "conversationID": identity, "origin": origin or None,
-                "source": next((event["source"] for event in events if event.get("source")), metadata.get("source")),
-                "name": next((event["title"] for event in events if event.get("title")), metadata.get("title") or identity),
-                "project": next((event["project"] for event in events if event.get("project")), metadata.get("project")),
-                "latest": (events[0].get("timestamp") if events else None) or metadata.get("timestamp"),
+                "source": metadata.get("source") or next((row["source"] for row in events if row.get("source")), None),
+                "name": title, "members": members,
+                "project": metadata.get("project") or main.get("project") or next((row["project"] for row in events if row.get("project")), None),
+                "latest": max(max((row.get("timestamp") or "" for row in entries), default=""), (events[0].get("timestamp") or "") if events else "") or None,
                 "usage": summarize(events, catalog) if events else None, "models": models_for(events),
             })
+        values.sort(key=lambda value: value["conversationID"])
         values.sort(key=lambda value: value.get("latest") or "", reverse=True)
     else:
         indexed = group(rows, lambda row: row["provider"])
@@ -682,6 +787,9 @@ def print_report(command, report, zh):
                                     *[safe(row[key]) for key in ("origin", "modelVendor") if row.get(key)]]))
         if row.get("conversationID"):
             print(indent + "  " + safe(row["conversationID"]))
+        children = [safe(member) for member in row.get("members", []) if member != row.get("conversationID")]
+        if children:
+            print(indent + "  " + ("子代理 ID" if zh else "Agent IDs") + " · " + ", ".join(children))
         print(indent + "  " + (counts(row["usage"]) if row["usage"] else
                               ("暂无 Token 用量" if zh else "Token usage unavailable")))
         for model in row.get("models", []):
@@ -750,7 +858,7 @@ def argument_parser():
     cmd.add_argument("--json", action="store_true")
     prefs = cmd.add_subparsers(dest="setting")
     for key, values in (("language", ("system", "en", "zh-CN", "english", "simplifiedChinese")),
-                        ("theme", ("system", "light", "dark")), ("menu-bar", ("on", "off")),
+                        ("logo-style", ("official", "monochrome")), ("theme", ("system", "light", "dark")), ("menu-bar", ("on", "off")),
                         ("dock", ("on", "off")), ("price-auto", ("on", "off")),
                         ("update-auto", ("on", "off")), ("menu-label", ("iconOnly", "tokensToday", "quota")),
                         ("menu-layout", ("compact", "detailed")), ("menu-measure", ("used", "remaining")),
@@ -796,6 +904,9 @@ def argument_parser():
     node.add_argument("--days", type=day_count, metavar="N")
     node.add_argument("--json", action="store_true")
     node.add_argument("--cached", action="store_true", help="Use the saved account report without a dashboard request")
+    node.add_argument("--imported", action="store_true", help="Show the imported Cursor dashboard CSV report")
+    hooks = sub.add_parser("cursor-hooks", help="Manage Cursor desktop turn capture")
+    hooks.add_argument("action", choices=("enable", "disable", "status", "record"))
     node = sub.add_parser("capture", help="Import structured Cursor or Grok results from stdin")
     node.add_argument("provider", choices=("cursor", "grok"))
     sub.add_parser("help", help="Print command help").add_argument("topic", nargs="*")
@@ -810,6 +921,7 @@ def set_preferences(store, args, zh):
         if args.json:
             return show_json(config)
         print(("语言" if zh else "Language") + " · " + config["language"])
+        print(("提供商图标" if zh else "Provider logos") + " · " + (config.get("logoStyle") or "official"))
         print(("主题" if zh else "Theme") + " · " + (config.get("theme") or "system"))
         for label, key, default in (
             (("Menu bar", "菜单栏"), "showMenuBar", True), (("Dock", "程序坞"), "showDock", True),
@@ -863,6 +975,8 @@ def set_preferences(store, args, zh):
             if args.value != "off" and not args.value.startswith("https://"):
                 raise ValueError("The update feed must use HTTPS")
             config["updateManifestURL"] = None if args.value == "off" else args.value
+        elif args.setting == "logo-style":
+            config["logoStyle"] = args.value
         elif args.setting == "theme":
             config["theme"] = args.value
         else:
@@ -884,6 +998,9 @@ def print_sources(state, selected, as_json, zh):
         if source.get("note") == agent.CURSOR_IDE_NOTE:
             print("已读取 Cursor IDE 的会话信息。只有 Cursor 提供该会话的用量时，才显示 Token 计数。"
                   if zh else agent.CURSOR_IDE_NOTE)
+        elif source.get("note") == agent.CURSOR_HOOK_NOTE:
+            print("  " + ("读取 Cursor 桌面端钩子记录的每轮用量。子智能体用量和自动路由的实际模型可能缺失。"
+                  if zh else agent.CURSOR_HOOK_NOTE))
     for host, status in sorted(state["remoteStatus"].items()):
         print(f"{safe(host)} · {safe(status)}")
 
@@ -904,18 +1021,33 @@ def account_rows(state, chosen):
     return values
 
 
-def print_accounts(values, as_json):
+def print_accounts(values, as_json, zh=False):
     if as_json:
         return show_json(values)
+    labels = {
+        "Five-hour limit": "5 小时上限", "Weekly limit": "每周上限", "Monthly limit": "每月上限",
+        "Monthly membership credits": "每月会员共享额度",
+        "Account subscription quota is unavailable for this API or cloud credential.": "此 API 或云端凭证无法读取账户订阅配额。",
+        "Kimi Open Platform is billed separately. Select Kimi Code API key in subscription settings to check membership quota.":
+            "Kimi 开放平台单独计费。如需查询会员配额，请在订阅设置中选择 Kimi Code API 密钥。",
+        "Kimi Code quota requires a Kimi Code Console API key. Open Platform keys are billed separately.":
+            "Kimi Code 配额需要 Kimi Code 控制台的 API 密钥。开放平台密钥单独计费。",
+        "Kimi Code account quota requires a current run of kimi login. View shared credits in Kimi Membership.":
+            "请运行 kimi login 以获取 Kimi Code 账户配额。可在 Kimi 会员页面查看共享额度。",
+        "Kimi Code returned no membership quota. Open Kimi Membership to view available credits.":
+            "Kimi Code 未返回会员配额。请打开 Kimi 会员页面查看可用额度。",
+        "Kimi Code did not return shared monthly credits. View them in Kimi Membership.":
+            "Kimi Code 未返回每月共享额度。请在 Kimi 会员页面查看。",
+    } if zh else {}
     for row in values:
         plan = [safe(row["planName"])] if row.get("planName") else []
         print(" · ".join([NAMES[row["provider"]], *plan]))
         if row.get("executablePath"):
             print("  " + safe(row["executablePath"]))
         for window in row["windows"]:
-            print(f"  {safe(window['name'])} · {window['usedPercent']:.2f}% · {window.get('resetsAt') or '—'}")
+            print(f"  {safe(labels.get(window['name'], window['name']))} · {window['usedPercent']:.2f}% · {window.get('resetsAt') or '—'}")
         if row.get("message"):
-            print("  " + safe(row["message"]))
+            print("  " + safe(labels.get(row["message"], row["message"])))
 
 
 def version_parts(value):
@@ -1064,8 +1196,15 @@ def install_update(release, store):
 def show_cursor_dashboard(store, args, zh):
     state = store.observations()
     report, message = state.get("cursorAccountUsage"), state.get("cursorAccountUsageMessage")
-    if not args.cached:
-        fresh, message = accounts.cursor_dashboard(os.environ)
+    environment = portable_profiles.environment(store, Store(store.root / "Credentials"), "cursor", os.environ)
+    if args.imported:
+        report = state.get("cursorImportedUsage")
+        message = ("No Cursor usage CSV has been imported." if report is None else None)
+    elif environment.get("TOKEN_USAGE_PROFILE_AUTHENTICATION") == "apiKey":
+        report = None
+        message = "Account subscription quota is unavailable for this API or cloud credential."
+    elif not args.cached:
+        fresh, message = accounts.cursor_dashboard(environment)
         if fresh is not None:
             report = fresh
 
@@ -1075,6 +1214,8 @@ def show_cursor_dashboard(store, args, zh):
             observations["cursorAccountUsageMessage"] = message
 
         store.mutate("observations.json", {}, edit)
+    if report is None and not args.imported:
+        report = state.get("cursorImportedUsage")
     output = {}
     if report is not None:
         start = read_storage_date(report.get("startAt"))
@@ -1086,13 +1227,19 @@ def show_cursor_dashboard(store, args, zh):
             if day and (since is None or day[:10] >= since):
                 rows.append({**bucket, "day": day})
         output["report"] = {"startAt": start, "fetchedAt": fetched, "buckets": rows}
+        if report.get("importedFromCSV"):
+            output["report"]["importedFromCSV"] = True
     if message:
         output["message"] = message
     if args.json:
         return show_json(output)
     print("Cursor 账户活动" if zh else "Cursor account activity")
     if report is not None:
-        print(("更新于" if zh else "Updated") + " · " + (fetched or "—"))
+        if report.get("importedFromCSV"):
+            stamp_label = "已导入 CSV" if zh else "CSV imported"
+        else:
+            stamp_label = "更新于" if zh else "Updated"
+        print(stamp_label + " · " + (fetched or "—"))
         sources = {"ide": "IDE", "cli": "CLI", "cloud": "云端" if zh else "Cloud"}
         for row in rows:
             amount = record_total(row["tokens"])
@@ -1105,6 +1252,8 @@ def show_cursor_dashboard(store, args, zh):
             "Sign in to Cursor to load dashboard token usage.": "设置 CURSOR_USAGE_COOKIE 后可读取 Cursor 账户用量。",
             "Cursor dashboard token usage is temporarily unavailable.": "暂时无法读取 Cursor 账户面板的 Token 用量。",
             "Cursor dashboard returned an incomplete usage history.": "Cursor 账户面板返回的用量记录不完整。",
+            "No Cursor usage CSV has been imported.": "尚未导入 Cursor 用量 CSV。",
+            "Account subscription quota is unavailable for this API or cloud credential.": "此 API 或云端凭证无法读取账户订阅配额。",
         }
         print(safe(localized.get(message, message) if zh else message))
 
@@ -1118,7 +1267,7 @@ def run(root, store, args):
     if command in ("account", "plan"):
         def check_quota(provider_id, output_json):
             state = collector.tick(selector=provider_id, mode="quota", force=True)
-            print_accounts(account_rows(state, provider_id), output_json)
+            print_accounts(account_rows(state, provider_id), output_json, zh)
 
         return portable_profiles.run(args, store, Store(store.root / "Credentials"), zh, check_quota=check_quota)
     if command == "version":
@@ -1129,6 +1278,22 @@ def run(root, store, args):
         set_preferences(store, args, zh)
     elif command == "cursor-usage":
         show_cursor_dashboard(store, args, zh)
+    elif command == "cursor-hooks":
+        if args.action == "record":
+            agent.cursor_hook_record(sys.stdin.buffer.read(agent.CURSOR_HOOK_PAYLOAD_LIMIT + 1), store.root / "CursorHooks")
+            print("{}")
+        else:
+            exe, script = sys.executable, str(Path(__file__).resolve())
+            if os.name == "nt":
+                quoted = ["'" + value.replace("'", "''") + "'" for value in (exe, script)]
+                command_line = "& " + " ".join(quoted) + " cursor-hooks record"
+            else:
+                command_line = shlex.join([exe, script, "cursor-hooks", "record"])
+            enabled = agent.cursor_hook_config(command_line, {"enable": True, "disable": False}.get(args.action))
+            if enabled:
+                print("已启用 Cursor 桌面端采集。" if zh else "Cursor desktop capture is enabled.")
+            else:
+                print("已关闭 Cursor 桌面端采集。" if zh else "Cursor desktop capture is disabled.")
     elif command == "refresh":
         state = collector.tick(selector=args.provider, mode="all", force=True, refresh_pricing=False)
         entries = [row for row in records(store) if args.provider is None or row["provider"] == args.provider]
@@ -1141,7 +1306,7 @@ def run(root, store, args):
         print("数据源" if zh else "Usage sources")
         print_sources(state, args.provider, False, zh)
         print("账户配额" if zh else "Account quota")
-        print_accounts(quotas, False)
+        print_accounts(quotas, False, zh)
     elif command in ("overview", "sessions", "models", "scan", "watch", "sources", "accounts", "export"):
         mode = "quota" if command == "accounts" else "all" if command in ("scan", "watch") else "usage"
         while True:
@@ -1150,7 +1315,7 @@ def run(root, store, args):
             if command == "sources":
                 return print_sources(state, args.provider, args.json, zh)
             if command == "accounts":
-                return print_accounts(account_rows(state, args.provider), args.json)
+                return print_accounts(account_rows(state, args.provider), args.json, zh)
             inventory = []
             if command == "sessions":
                 for stored in state.get("inventory") or []:
@@ -1162,14 +1327,27 @@ def run(root, store, args):
                         inventory.append(row)
             metadata = {conversation_key(row): {key: row[key] for key in ("title", "project", "source") if key in row}
                         for row in inventory}
-            rows = list(select(({**metadata.get(conversation_key(row), {}), **row} for row in records(store)), args))
+            stored = records(store)
+            family = conversation_hierarchy(stored, inventory)[1] if args.session else None
+            rows = list(select(({**metadata.get(conversation_key(row), {}), **row} for row in stored), args, family))
             if command == "export":
                 if args.file == "-":
                     return show_json(rows)
                 Path(args.file).write_text(json.dumps(rows, ensure_ascii=True, indent=2) + "\n", encoding="utf-8")
                 print(f"{len(rows)} {'条用量记录已导出' if zh else 'usage records exported'}")
                 return
-            inventory = [] if args.model else list(select(inventory, args))
+            if args.model:
+                inventory = []
+            else:
+                indexed = {conversation_key(row): row for row in inventory}
+                inventory = list(select(inventory, args, family))
+                included = {conversation_key(row) for row in inventory}
+                for entry in inventory:
+                    parent = entry.get("parentConversationID")
+                    key = (entry["provider"], parent, entry.get("origin", ""))
+                    if parent and key in indexed and key not in included:
+                        inventory.append(indexed[key])
+                        included.add(key)
             report = build_report(command, rows, store.read("prices.json", {}), display_order(config), inventory)
             if command == "watch":
                 report["accounts"] = account_rows(state, args.provider)
@@ -1182,6 +1360,12 @@ def run(root, store, args):
                 break
             time.sleep(args.every)
     elif command in ("import", "capture"):
+        if command == "import" and args.file.suffix.lower() == ".csv" and args.provider in (None, "cursor"):
+            report = accounts.cursor_csv_report(args.file)
+            store.mutate("observations.json", {}, lambda state: state.update(cursorImportedUsage=report))
+            count = sum(bucket["events"] for bucket in report["buckets"])
+            print(f"{count} {'条 Cursor 账户事件已导入' if zh else 'Cursor account events imported'}")
+            return
         if command == "capture":
             with tempfile.TemporaryDirectory(prefix="token-usage-capture-") as folder:
                 path = Path(folder) / f"{Path(folder).name}.jsonl"

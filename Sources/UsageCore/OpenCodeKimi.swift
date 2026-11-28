@@ -43,7 +43,7 @@ enum OpenCodeAdapter {
                     sessions[id] = object
                 }
             }
-            let json = context.collect(messages) { url in
+            var json = context.collect(messages) { url in
                 let object = try JSONFields.object(Data(contentsOf: url))
                 guard object["role"] as? String == "assistant",
                       let tokens = object["tokens"] as? JSONObject else { return [] }
@@ -58,19 +58,38 @@ enum OpenCodeAdapter {
                     model: object["modelID"] as? String,
                     vendor: object["providerID"] as? String,
                     timestamp: JSONFields.date(time?["completed"] ?? time?["created"]),
-                    title: session?["title"] as? String,
+                    title: nil,
                     project: session?["directory"] as? String ?? path?["cwd"] as? String,
                     tokens: tokens, legacy: true
                 ).map { [$0] } ?? []
+            }
+            json.records = json.records.map { record in
+                let session = sessions[record.conversationID]
+                let parent = parentID(session?["parentID"] as? String, of: record.conversationID)
+                return record.withMetadata(title: session?["title"] as? String, parentID: parent,
+                                           parentTitle: parent.flatMap { sessions[$0]?["title"] as? String })
             }
             result.merge(json)
         }
 
         // SQLite migrations preserve the original message IDs.
-        var seen: Set<OpenCodeMessageID> = []
-        result.records = result.records.filter {
-            seen.insert(OpenCodeMessageID(session: $0.conversationID, message: $0.eventID)).inserted
+        var indices: [OpenCodeMessageID: Int] = [:]
+        var distinct: [UsageRecord] = []
+        for row in result.records {
+            let id = OpenCodeMessageID(session: row.conversationID, message: row.eventID)
+            if let index = indices[id] {
+                let existing = distinct[index]
+                if (existing.parentConversationID == nil || existing.parentConversationID == row.parentConversationID),
+                   row.parentConversationID != nil {
+                    distinct[index] = existing.withMetadata(parentID: row.parentConversationID,
+                                                            parentTitle: existing.parentTitle ?? row.parentTitle)
+                }
+            } else {
+                indices[id] = distinct.count
+                distinct.append(row)
+            }
         }
+        result.records = distinct
         return result
     }
 
@@ -96,11 +115,13 @@ enum OpenCodeAdapter {
         if !modern.isEmpty && !modernSessions.isEmpty {
             let fork = modernSessions.contains("fork_session_id")
                 ? "AND (s.fork_session_id IS NULL OR m.time_created >= s.time_created)" : ""
+            let parent = lineageSQL(in: "session_v2", columns: modernSessions)
             let sql = """
                 SELECT m.session_id, m.id, m.time_created, s.title, s.directory,
                        json_extract(m.data, '$.model.id'), json_extract(m.data, '$.model.providerID'),
-                       json_extract(m.data, '$.tokens')
+                       json_extract(m.data, '$.tokens'), \(parent.columns)
                 FROM session_message AS m JOIN session_v2 AS s ON s.id = m.session_id
+                \(parent.join)
                 WHERE m.type = 'assistant' AND json_type(m.data, '$.tokens') = 'object'
                 \(fork)
                 """
@@ -110,11 +131,13 @@ enum OpenCodeAdapter {
         if !legacy.isEmpty && !legacySessions.isEmpty {
             let fork = legacySessions.contains("fork_session_id")
                 ? "AND (s.fork_session_id IS NULL OR m.time_created >= s.time_created)" : ""
+            let parent = lineageSQL(in: "session", columns: legacySessions)
             let sql = """
                 SELECT m.session_id, m.id, m.time_created, s.title, s.directory,
                        json_extract(m.data, '$.modelID'), json_extract(m.data, '$.providerID'),
-                       json_extract(m.data, '$.tokens')
+                       json_extract(m.data, '$.tokens'), \(parent.columns)
                 FROM message AS m JOIN session AS s ON s.id = m.session_id
+                \(parent.join)
                 WHERE json_extract(m.data, '$.role') = 'assistant'
                   AND json_type(m.data, '$.tokens') = 'object'
                 \(fork)
@@ -124,6 +147,16 @@ enum OpenCodeAdapter {
         }
         guard recognized else { throw OpenCodeReadError(operation: "recognize schema", code: SQLITE_SCHEMA) }
         return records
+    }
+
+    private static func parentID(_ value: String?, of conversation: String) -> String? {
+        guard let value, !value.isEmpty, value != conversation else { return nil }
+        return value
+    }
+
+    private static func lineageSQL(in table: String, columns: Set<String>) -> (columns: String, join: String) {
+        guard columns.contains("parent_id") else { return ("NULL, NULL", "") }
+        return ("s.parent_id, parent.title", "LEFT JOIN \(table) AS parent ON parent.id = s.parent_id")
     }
 
     private static func columns(in table: String, db: OpaquePointer) throws -> Set<String> {
@@ -145,7 +178,8 @@ enum OpenCodeAdapter {
             if let item = usage(
                 conversationID: conversationID, eventID: eventID,
                 model: column(row, 5), vendor: column(row, 6), timestamp: timestamp,
-                title: column(row, 3), project: column(row, 4), tokens: tokens, legacy: legacy
+                title: column(row, 3), project: column(row, 4), tokens: tokens, legacy: legacy,
+                parentConversationID: parentID(column(row, 8), of: conversationID), parentTitle: column(row, 9)
             ) {
                 records.append(item)
             }
@@ -155,7 +189,8 @@ enum OpenCodeAdapter {
 
     private static func usage(
         conversationID: String, eventID: String, model: String?, vendor: String?, timestamp: Date?,
-        title: String?, project: String?, tokens: JSONObject, legacy: Bool
+        title: String?, project: String?, tokens: JSONObject, legacy: Bool,
+        parentConversationID: String? = nil, parentTitle: String? = nil
     ) -> UsageRecord? {
         let cache = tokens["cache"] as? JSONObject
         let cacheRead = JSONFields.integer(cache?["read"])
@@ -181,7 +216,8 @@ enum OpenCodeAdapter {
                 input: input, output: output, total: total,
                 cachedInput: cacheRead, cacheWrite: cacheWrite, reasoning: reasoning
             ),
-            title: title, project: project, modelVendor: vendor
+            title: title, project: project, modelVendor: vendor, parentConversationID: parentConversationID,
+            parentTitle: parentConversationID == nil ? nil : parentTitle
         )
     }
 
@@ -261,6 +297,7 @@ enum KimiAdapter {
                 usage, camelCase: true,
                 conversationID: session.lastPathComponent,
                 eventID: "\(agent.lastPathComponent):\(index)",
+                stream: agent.lastPathComponent,
                 model: line["model"] as? String,
                 vendor: line["providerID"] as? String,
                 time: time, state: state
@@ -299,6 +336,7 @@ enum KimiAdapter {
             if let record = usageRecord(
                 usage, camelCase: false,
                 conversationID: session.lastPathComponent, eventID: eventID,
+                stream: stream,
                 model: payload["model"] as? String,
                 vendor: payload["provider"] as? String,
                 time: time, state: state
@@ -310,7 +348,7 @@ enum KimiAdapter {
     }
 
     private static func usageRecord(
-        _ usage: JSONObject, camelCase: Bool, conversationID: String, eventID: String,
+        _ usage: JSONObject, camelCase: Bool, conversationID: String, eventID: String, stream: String,
         model: String?, vendor: String?, time: Date?, state: JSONObject
     ) -> UsageRecord? {
         let cacheRead = JSONFields.integer(usage[camelCase ? "inputCacheRead" : "input_cache_read"])
@@ -319,11 +357,13 @@ enum KimiAdapter {
         let output = JSONFields.integer(usage["output"])
         let total = tokenSum(input, output)
         guard [input, output, total].contains(where: { ($0 ?? 0) > 0 }) else { return nil }
+        let agentID = ["main", "root"].contains(stream) ? nil : stream
         return UsageRecord(
             provider: .kimi, conversationID: conversationID, eventID: eventID,
             model: model, timestamp: time,
             tokens: TokenCounts(input: input, output: output, total: total, cachedInput: cacheRead, cacheWrite: cacheWrite),
-            title: state["title"] as? String, project: state["cwd"] as? String, modelVendor: vendor
+            title: state["title"] as? String, project: state["cwd"] as? String, modelVendor: vendor,
+            parentTitle: agentID == nil ? nil : state["title"] as? String, agentID: agentID
         )
     }
 

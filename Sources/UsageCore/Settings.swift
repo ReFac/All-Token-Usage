@@ -25,6 +25,11 @@ public enum DisplayTheme: String, CaseIterable, Codable, Sendable, Identifiable 
     public var id: String { rawValue }
 }
 
+public enum ProviderLogoStyle: String, CaseIterable, Codable, Identifiable, Sendable {
+    case official, monochrome
+    public var id: Self { self }
+}
+
 public enum MenuBarLabelStyle: String, CaseIterable, Codable, Sendable, Identifiable {
     case iconOnly, tokensToday, quota
     public var id: String { rawValue }
@@ -54,7 +59,7 @@ public struct MenuBarPreferences: Codable, Equatable, Sendable {
     public var visibleProviders: [Provider]?
     public var label: MenuBarLabelStyle = .quota
     public var density: MenuBarDensity = .compact
-    public var measure: MenuBarMeasure = .remaining
+    public var measure: MenuBarMeasure = .used
     public var order: MenuBarOrder = .configured
 
     public init() {}
@@ -95,6 +100,11 @@ public struct RemoteHost: Codable, Hashable, Identifiable, Sendable {
 public struct AppSettings: Codable, Equatable, Sendable {
     public var language: AppLanguage = .english
     public var theme: DisplayTheme?
+    private var logoStyle: ProviderLogoStyle?
+    public var providerLogoStyle: ProviderLogoStyle {
+        get { logoStyle ?? .official }
+        set { logoStyle = newValue }
+    }
     public var showMenuBar = true
     public var showDock = true
     public var refreshPricesAutomatically = true

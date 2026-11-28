@@ -54,13 +54,17 @@ enum AccountProbe {
     ) async -> AccountStatus {
         let executable = findExecutable(provider, home: home, environment: environment)
         let reading: Reading
+        let method = environment[AccountProfiles.authenticationEnvironment].flatMap(AccountLoginMethod.init(rawValue:))
         do {
-            switch provider {
-            case .codex:
+            switch (provider, method) {
+            case (.codex, .apiKey), (.claude, .apiKey), (.grok, .apiKey), (.cursor, .apiKey),
+                 (.antigravity, .geminiKey), (.antigravity, .gcloud):
+                reading = Reading(windows: [], message: "Account subscription quota is unavailable for this API or cloud credential.")
+            case (.codex, _):
                 reading = try await codexQuota(executable: executable, environment: environment)
-            case .cursor:
+            case (.cursor, _):
                 reading = try await cursorQuota(home: home, environment: environment, allowPrompt: allowCursorKeychainPrompt)
-            case .opencode, .kimi, .zcode, .minimax:
+            case (.opencode, _), (.kimi, _), (.zcode, _), (.minimax, _):
                 let plan = try await CodingPlanQuotaProbe.scan(provider, home: home, environment: environment)
                 reading = Reading(windows: plan.windows, planName: plan.planName, message: plan.message)
             default:

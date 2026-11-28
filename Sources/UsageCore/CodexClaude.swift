@@ -10,7 +10,18 @@ enum CodexAdapter {
                     && ["jsonl", "zst"].contains($0.pathExtension)
             }
         }
-        return context.collect(files) { try parse($0, titles: names) }
+        var scan = context.collect(files) { try parse($0, titles: names) }
+        let index = CodexHistoryIndex(home: root, titles: names)
+        for i in scan.records.indices {
+            let record = scan.records[i]
+            let parent = index.root(of: index.parents[record.conversationID] ?? record.parentConversationID)
+            let title = index.titles[record.conversationID]
+            let parentName = parent.flatMap { index.titles[$0] }
+            if title != record.title || parent != record.parentConversationID || parentName != record.parentTitle {
+                scan.records[i] = record.withMetadata(title: title, parentID: parent, parentTitle: parentName)
+            }
+        }
+        return scan
     }
 
     static func parse(_ url: URL, titles: [String: String] = [:]) throws -> [UsageRecord] {
@@ -23,6 +34,8 @@ enum CodexAdapter {
             let tokens: TokenCounts
         }
 
+        var parentID: String?
+        var automaticReview: Bool?
         var thread: String?
         var vendor: String?
         var project: String?
@@ -36,11 +49,18 @@ enum CodexAdapter {
 
         try JSONLines.read(url) { object in
             guard let kind = object["type"] as? String, let payload = object["payload"] as? JSONObject else { return }
-            let stamp = JSONFields.date(object["timestamp"])
             switch kind {
             case "session_meta":
                 if let id = payload["id"] as? String, thread == nil {
                     thread = id
+                    let agent = (payload["source"] as? JSONObject)?["subagent"] as? JSONObject
+                    if agent != nil || ["subagent", "guardian_review"].contains(payload["thread_source"] as? String ?? "") {
+                        parentID = (agent?["thread_spawn"] as? JSONObject)?["parent_thread_id"] as? String
+                            ?? payload["parent_thread_id"] as? String
+                        if agent?["other"] as? String == "guardian" || payload["thread_source"] as? String == "guardian_review" {
+                            automaticReview = true
+                        }
+                    }
                     project = payload["cwd"] as? String
                     vendor = payload["model_provider"] as? String
                     currentModel = payload["model"] as? String
@@ -63,7 +83,7 @@ enum CodexAdapter {
                 }
                 rows.append(Pending(
                     identity: id, eventID: "response:" + response, turn: turn, model: currentModel,
-                    stamp: stamp, tokens: tokens
+                    stamp: JSONFields.date(object["timestamp"]), tokens: tokens
                 ))
             case "event_msg":
                 switch payload["type"] as? String {
@@ -91,7 +111,7 @@ enum CodexAdapter {
                     let stampKey = (object["timestamp"] as? String) ?? ""
                     pendingLegacy = Pending(
                         identity: id, eventID: "legacy:\(stampKey):\(counters)", turn: currentTurn,
-                        model: currentModel, stamp: stamp, tokens: tokens
+                        model: currentModel, stamp: JSONFields.date(object["timestamp"]), tokens: tokens
                     )
                 default:
                     break
@@ -107,7 +127,7 @@ enum CodexAdapter {
             return UsageRecord(
                 provider: .codex, conversationID: row.identity, eventID: row.eventID,
                 model: model, timestamp: row.stamp, tokens: row.tokens, title: titles[row.identity],
-                project: project, modelVendor: vendor
+                project: project, modelVendor: vendor, parentConversationID: parentID, isAutomaticReview: automaticReview
             )
         }
     }
@@ -150,6 +170,41 @@ enum CodexAdapter {
     }
 }
 
+private struct CodexHistoryIndex {
+    var titles: [String: String]
+    var parents: [String: String] = [:]
+
+    init(home: URL, titles: [String: String]) {
+        self.titles = titles
+        let files = (try? FileManager.default.contentsOfDirectory(atPath: home.path)) ?? []
+        let versions = files.compactMap { name -> (Int, String)? in
+            guard name.hasPrefix("state_"), name.hasSuffix(".sqlite"),
+                  let version = Int(name.dropFirst(6).dropLast(7)) else { return nil }
+            return (version, name)
+        }
+        guard let latest = versions.max(by: { $0.0 < $1.0 }),
+              let db = try? UsageSourceDatabase(home.appending(path: latest.1)) else { return }
+        var columns = Set<String>()
+        try? db.rows("PRAGMA table_info(threads)") { if let name = $0.text(1) { columns.insert(name) } }
+        let title = columns.contains("name") ? "coalesce(nullif(name,''),title)" : "title"
+        try? db.rows("SELECT id, substr(\(title),1,180) FROM threads") { row in
+            if let id = row.text(0), let name = row.text(1), self.titles[id] == nil {
+                self.titles[id] = name
+            }
+        }
+        try? db.rows("SELECT parent_thread_id, child_thread_id FROM thread_spawn_edges") { row in
+            if let parent = row.text(0), let child = row.text(1), parent != child { parents[child] = parent }
+        }
+    }
+
+    func root(of parent: String?) -> String? {
+        guard var current = parent else { return nil }
+        var visited = Set<String>()
+        while let next = parents[current], visited.insert(current).inserted { current = next }
+        return current
+    }
+}
+
 enum ClaudeAdapter {
     static func scan(_ context: ScanContext) -> SourceScan {
         let home = context.directory(".claude", environment: "CLAUDE_CONFIG_DIR")
@@ -159,14 +214,29 @@ enum ClaudeAdapter {
     }
 
     static func parse(_ url: URL) throws -> [UsageRecord] {
+        let folder = url.deletingLastPathComponent()
+        let isAgentFile = folder.lastPathComponent == "subagents" && url.lastPathComponent.hasPrefix("agent-")
+        let pathAgent = isAgentFile ? String(url.deletingPathExtension().lastPathComponent.dropFirst(6)) : nil
+        let owner = isAgentFile ? folder.deletingLastPathComponent().lastPathComponent : nil
         var rows: [String: UsageRecord] = [:]
-        var names: [String: String] = [:]
+        var customTitles: [String: String] = [:]
+        var generatedTitles: [String: String] = [:]
+        var sessionByEntry: [String: String] = [:]
+        var summaries: [(session: String?, leaf: String?, title: String)] = []
         try JSONLines.read(url) { object in
-            guard let session = object["sessionId"] as? String else { return }
-            if object["type"] as? String == "custom-title", let title = object["customTitle"] as? String {
-                names[session] = title
+            let kind = object["type"] as? String
+            let sessionID = object["sessionId"] as? String
+            if kind == "summary", let title = (object["summary"] as? String)?.nilIfEmpty {
+                summaries.append((sessionID, object["leafUuid"] as? String, title))
             }
-            guard object["type"] as? String == "assistant",
+            guard let session = sessionID else { return }
+            if let entry = object["uuid"] as? String { sessionByEntry[entry] = session }
+            if kind == "custom-title", let title = (object["customTitle"] as? String)?.nilIfEmpty {
+                customTitles[session] = title
+            } else if kind == "ai-title", let title = (object["aiTitle"] as? String)?.nilIfEmpty {
+                generatedTitles[session] = title
+            }
+            guard kind == "assistant",
                   let message = object["message"] as? JSONObject,
                   let id = message["id"] as? String,
                   let usage = message["usage"] as? JSONObject,
@@ -186,12 +256,24 @@ enum ClaudeAdapter {
                         ?? JSONFields.integer(outputDetails?["thinking_tokens"])
                 ),
                 project: object["cwd"] as? String, modelVendor: "anthropic",
-                cacheWriteLong: JSONFields.integer(writeBreakdown?["ephemeral_1h_input_tokens"])
+                cacheWriteLong: JSONFields.integer(writeBreakdown?["ephemeral_1h_input_tokens"]),
+                parentConversationID: owner == session ? nil : owner, agentID: object["agentId"] as? String ?? pathAgent
             )
             if let previous = rows[record.id],
                (previous.tokens.output ?? 0) > (record.tokens.output ?? 0) { return }
             rows[record.id] = record
         }
-        return rows.values.map { $0.withMetadata(title: names[$0.conversationID]) }
+        let basename = url.deletingPathExtension().lastPathComponent
+        let fileSession = rows.values.contains { $0.conversationID == basename } ? basename : nil
+        var summaryTitles: [String: String] = [:]
+        for summary in summaries {
+            if let session = summary.session ?? summary.leaf.flatMap({ sessionByEntry[$0] }) ?? fileSession {
+                summaryTitles[session] = summary.title
+            }
+        }
+        return rows.values.map { row in
+            let session = row.conversationID
+            return row.withMetadata(title: customTitles[session] ?? generatedTitles[session] ?? summaryTitles[session])
+        }
     }
 }
