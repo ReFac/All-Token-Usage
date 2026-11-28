@@ -2,12 +2,13 @@ import SwiftUI
 import UsageCore
 
 enum SettingsPage: String, CaseIterable, Identifiable {
-    case general, accounts, menuBar, checks, remote, pricing
+    case general, layout, accounts, menuBar, checks, remote, pricing
     var id: Self { self }
 
     func title(_ l: AppLanguage) -> String {
         switch self {
         case .general: l.text("General", "通用")
+        case .layout: l.text("Layout", "布局")
         case .accounts: l.text("Accounts", "账户")
         case .menuBar: l.text("Menu bar", "菜单栏")
         case .checks: l.text("Polling", "检测频率")
@@ -35,6 +36,7 @@ struct PreferencesView: View {
 
                 switch model.settingsPage {
                 case .general: GeneralSettings(model: model)
+                case .layout: DashboardLayoutSettingsView(model: model)
                 case .accounts: AccountSettingsView(model: model)
                 case .menuBar: MenuBarSettingsView(model: model)
                 case .checks: polling

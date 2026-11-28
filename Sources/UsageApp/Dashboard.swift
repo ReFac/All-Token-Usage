@@ -58,6 +58,10 @@ struct DashboardView: View {
         model.settings.orderedProviders.filter(Provider.usageProviders.contains)
     }
 
+    private var layoutScope: DashboardLayoutScope { provider == nil ? .overall : .provider }
+
+    private var showsCursorAccount: Bool { provider == .cursor && origin.includes(nil) }
+
     var body: some View {
         NavigationSplitView {
             sidebar
@@ -103,6 +107,12 @@ struct DashboardView: View {
                         }
                         .pickerStyle(.menu)
                         .labelsHidden()
+                    }
+                    if model.page == .overview {
+                        Button(action: openLayoutSettings) {
+                            Label(l.text("Customize layout", "自定义布局"), systemImage: "rectangle.3.group")
+                        }
+                        .help(l.text("Customize layout", "自定义布局"))
                     }
                     Button {
                         model.refresh()
@@ -175,27 +185,106 @@ struct DashboardView: View {
     private var dashboard: some View {
         let visibleRecords = records
         let summary = UsageSummary(visibleRecords, pricing: model.snapshot.pricing)
+        let display = model.settings.dashboardDisplay
+        let layout = display.layout(for: layoutScope)
+        let compact = display.enabled && layout.density == .compact
         let heading = provider.map { l.text("\($0.name) overview", "\($0.name) 概览") }
             ?? l.text("Usage overview", "用量概览")
         return ScrollView {
-            VStack(alignment: .leading, spacing: 18) {
+            VStack(alignment: .leading, spacing: compact ? 10 : 18) {
                 Text(heading).font(.system(size: 29, weight: .semibold))
-                if let provider {
-                    providerOverview(provider, records: visibleRecords, summary: summary)
-                    if provider == .cursor && origin.includes(nil) {
-                        CursorAccountUsageView(model: model, since: window.sinceUTC)
-                    }
+                if display.enabled {
+                    customDashboard(layout, records: visibleRecords, summary: summary, compact: compact)
                 } else {
-                    overallOverview(visibleRecords, summary: summary)
+                    defaultDashboard(visibleRecords, summary: summary)
                 }
-                ModelCostPanel(model: model, records: visibleRecords, expanded: modelCostExpansion)
-                recentPanel
             }
-            .padding(28)
+            .padding(compact ? 18 : 28)
             .frame(maxWidth: 1280)
             .frame(maxWidth: .infinity)
         }
         .id(provider)
+    }
+
+    private func openLayoutSettings() {
+        model.dashboardLayoutScope = layoutScope
+        model.settingsPage = .layout
+        model.page = .settings
+    }
+
+    @ViewBuilder
+    private func defaultDashboard(_ visibleRecords: [UsageRecord], summary: UsageSummary) -> some View {
+        if let provider {
+            providerOverview(provider, records: visibleRecords, summary: summary)
+            if showsCursorAccount { CursorAccountUsageView(model: model, since: window.sinceUTC) }
+        } else {
+            overallOverview(visibleRecords, summary: summary)
+        }
+        ModelCostPanel(model: model, records: visibleRecords, expanded: modelCostExpansion)
+        recentPanel
+    }
+
+    @ViewBuilder
+    private func customDashboard(
+        _ layout: DashboardLayoutPreferences, records events: [UsageRecord], summary: UsageSummary, compact: Bool
+    ) -> some View {
+        let sections = layout.visibleSections(in: layoutScope).filter { $0 != .cursorAccount || showsCursorAccount }
+        if sections.isEmpty {
+            ContentUnavailableView {
+                Label(l.text("No dashboard sections are visible", "暂无可见的仪表盘模块"), systemImage: "rectangle.3.group")
+            } actions: {
+                Button(l.text("Customize layout", "自定义布局"), action: openLayoutSettings)
+            }
+        } else {
+            let minimumWidth: CGFloat? = switch layout.columns {
+            case .automatic: 760
+            case .single: nil
+            case .double: 570
+            }
+            DashboardSectionLayout(twoColumnMinimumWidth: minimumWidth, spacing: compact ? 10 : 16) {
+                ForEach(sections, id: \.self) { section in
+                    dashboardSection(section, records: events, summary: summary)
+                        .layoutValue(key: DashboardFullWidthSection.self, value: section.requiresDashboardWidth)
+                }
+            }
+            .environment(\.compactDashboardSections, compact)
+        }
+    }
+
+    @ViewBuilder
+    private func dashboardSection(_ section: DashboardSectionID, records events: [UsageRecord], summary: UsageSummary) -> some View {
+        switch section {
+        case .activitySummary:
+            activitySummary(events)
+        case .usageSummary:
+            VStack(alignment: .leading, spacing: 14) {
+                analyticsHeader(l.text("Usage summary", "用量概要"), provider: provider)
+                if provider != nil {
+                    providerMetrics(events, summary: summary)
+                } else {
+                    overallMetrics(events, summary: summary)
+                }
+            }
+            .dashboardPanel()
+        case .dailyActivity:
+            DailyHeatmap(records: events, language: l)
+        case .tokenDistribution:
+            TokenDistribution(records: events, language: l)
+        case .providers:
+            providerCards(events)
+        case .dailyUsage:
+            ProviderDailyChart(records: events, language: l)
+        case .byModel:
+            UsageBreakdownPanel(title: l.text("By model", "按模型"), rows: modelBreakdown(events), language: l)
+        case .byProject:
+            UsageBreakdownPanel(title: l.text("By project", "按项目"), rows: projectBreakdown(events), language: l)
+        case .cursorAccount:
+            CursorAccountUsageView(model: model, since: window.sinceUTC)
+        case .modelCosts:
+            ModelCostPanel(model: model, records: events, expanded: modelCostExpansion)
+        case .recentConversations:
+            recentPanel
+        }
     }
 
     private var modelCostExpansion: Binding<Bool> {
@@ -213,26 +302,12 @@ struct DashboardView: View {
     }
 
     private func overallOverview(_ events: [UsageRecord], summary: UsageSummary) -> some View {
-        let conversations = Set(events.map(\.conversation)).union(conversationInventory.map(\.id)).count
-        let models = Set(events.compactMap(\.model)).count
-        let days = Set(events.compactMap(\.timestamp).map { Calendar.current.startOfDay(for: $0) }).count
-        let ratio = summary.cacheHitRate?.formatted(.percent.precision(.fractionLength(0...1)).locale(l.locale)) ?? "—"
-        return VStack(alignment: .leading, spacing: 16) {
-            LazyVGrid(columns: metricColumns(3), spacing: 10) {
-                metric(l.text("Conversations", "对话"), number(conversations), "bubble.left.and.bubble.right", .indigo)
-                metric(l.text("Models", "模型"), number(models), "cpu", .purple)
-                metric(l.text("Usage events", "用量事件"), number(events.count), "waveform.path", .teal)
-            }
+        VStack(alignment: .leading, spacing: 16) {
+            activitySummary(events)
 
             VStack(alignment: .leading, spacing: 14) {
                 analyticsHeader(l.text("Usage summary", "用量概要"))
-                LazyVGrid(columns: metricColumns(2), spacing: 10) {
-                    metric(l.text("Total tokens", "Token 总量"), summary.total.displayText(l.locale), "number", .indigo)
-                    metric(l.text("Est. API cost", "预估 API 成本"), model.costText(summary.cost), "dollarsign", .teal)
-                    metric(l.text("Active days", "活跃天数"), number(days), "calendar", .blue)
-                    metric(l.text("Cache hit rate", "缓存命中率"), ratio, "archivebox", .purple)
-                        .help(l.text("Cache reads as a share of measured input.", "缓存读取量占已记录输入量的比重。"))
-                }
+                overallMetrics(events, summary: summary)
 
                 HStack(alignment: .top, spacing: 12) {
                     DailyHeatmap(records: events, language: l)
@@ -245,19 +320,33 @@ struct DashboardView: View {
         }
     }
 
+    private func activitySummary(_ events: [UsageRecord]) -> some View {
+        let conversations = Set(events.map(\.conversation)).union(conversationInventory.map(\.id)).count
+        let models = Set(events.compactMap(\.model)).count
+        return LazyVGrid(columns: metricColumns(3), spacing: 10) {
+            metric(l.text("Conversations", "对话"), number(conversations), "bubble.left.and.bubble.right", .indigo)
+            metric(l.text("Models", "模型"), number(models), "cpu", .purple)
+            metric(l.text("Usage events", "用量事件"), number(events.count), "waveform.path", .teal)
+        }
+    }
+
+    private func overallMetrics(_ events: [UsageRecord], summary: UsageSummary) -> some View {
+        let days = Set(events.compactMap(\.timestamp).map { Calendar.current.startOfDay(for: $0) }).count
+        let ratio = summary.cacheHitRate?.formatted(.percent.precision(.fractionLength(0...1)).locale(l.locale)) ?? "—"
+        return LazyVGrid(columns: metricColumns(2), spacing: 10) {
+            metric(l.text("Total tokens", "Token 总量"), summary.total.displayText(l.locale), "number", .indigo)
+            metric(l.text("Est. API cost", "预估 API 成本"), model.costText(summary.cost), "dollarsign", .teal)
+            metric(l.text("Active days", "活跃天数"), number(days), "calendar", .blue)
+            metric(l.text("Cache hit rate", "缓存命中率"), ratio, "archivebox", .purple)
+                .help(l.text("Cache reads as a share of measured input.", "缓存读取量占已记录输入量的比重。"))
+        }
+    }
+
     private func providerOverview(_ cli: Provider, records: [UsageRecord], summary: UsageSummary) -> some View {
-        let conversations = Set(records.map(\.conversation)).union(conversationInventory.map(\.id)).count
-        return VStack(alignment: .leading, spacing: 14) {
+        VStack(alignment: .leading, spacing: 14) {
             VStack(alignment: .leading, spacing: 14) {
                 analyticsHeader(l.text("Usage summary", "用量概要"), provider: cli)
-                LazyVGrid(columns: metricColumns(3), spacing: 10) {
-                    metric(l.text("Input tokens", "输入 Token"), summary.input.displayText(l.locale), "arrow.down.left", .blue)
-                    metric(l.text("Output tokens", "输出 Token"), summary.output.displayText(l.locale), "arrow.up.right", .teal)
-                    metric(l.text("Cache tokens", "缓存 Token"), summary.cacheTokens.displayText(l.locale), "archivebox", .orange)
-                    metric(l.text("Reasoning tokens", "推理 Token"), summary.reasoning.displayText(l.locale), "sparkle", .purple)
-                    metric(l.text("Conversations / events", "对话 / 事件"), number(conversations) + " / " + number(records.count), "bubble.left.and.bubble.right", .indigo)
-                    metric(l.text("Est. API cost", "预估 API 成本"), model.costText(summary.cost), "dollarsign", .teal)
-                }
+                providerMetrics(records, summary: summary)
                 ProviderDailyChart(records: records, language: l)
             }
             .dashboardPanel()
@@ -266,6 +355,18 @@ struct DashboardView: View {
                 UsageBreakdownPanel(title: l.text("By model", "按模型"), rows: modelBreakdown(records), language: l)
                 UsageBreakdownPanel(title: l.text("By project", "按项目"), rows: projectBreakdown(records), language: l)
             }
+        }
+    }
+
+    private func providerMetrics(_ records: [UsageRecord], summary: UsageSummary) -> some View {
+        let conversations = Set(records.map(\.conversation)).union(conversationInventory.map(\.id)).count
+        return LazyVGrid(columns: metricColumns(3), spacing: 10) {
+            metric(l.text("Input tokens", "输入 Token"), summary.input.displayText(l.locale), "arrow.down.left", .blue)
+            metric(l.text("Output tokens", "输出 Token"), summary.output.displayText(l.locale), "arrow.up.right", .teal)
+            metric(l.text("Cache tokens", "缓存 Token"), summary.cacheTokens.displayText(l.locale), "archivebox", .orange)
+            metric(l.text("Reasoning tokens", "推理 Token"), summary.reasoning.displayText(l.locale), "sparkle", .purple)
+            metric(l.text("Conversations / events", "对话 / 事件"), number(conversations) + " / " + number(records.count), "bubble.left.and.bubble.right", .indigo)
+            metric(l.text("Est. API cost", "预估 API 成本"), model.costText(summary.cost), "dollarsign", .teal)
         }
     }
 
@@ -862,6 +963,7 @@ private struct ProviderDailyChart: View {
     let records: [UsageRecord]
     let language: AppLanguage
     @State private var visible: Set<TokenSeries> = Set(TokenSeries.allCases)
+    @Environment(\.compactDashboardSections) private var compact
 
     private struct Segment: Identifiable {
         let date: Date
@@ -897,7 +999,7 @@ private struct ProviderDailyChart: View {
             if values.isEmpty {
                 let label = visible.isEmpty ? language.text("Select a token series", "选择 Token 类别")
                     : language.text("No daily token activity", "暂无每日用量")
-                ContentUnavailableView(label, systemImage: "chart.bar.xaxis").frame(height: 185)
+                ContentUnavailableView(label, systemImage: "chart.bar.xaxis").frame(height: compact ? 155 : 185)
             } else {
                 Chart(values) { segment in
                     BarMark(x: .value(language.text("Day", "日期"), segment.date, unit: .day),
@@ -909,7 +1011,7 @@ private struct ProviderDailyChart: View {
                 .chartForegroundStyleScale(domain: TokenSeries.allCases.map(\.rawValue), range: TokenSeries.allCases.map(\.color))
                 .chartLegend(.hidden)
                 .chartYAxis { AxisMarks(position: .leading) }
-                .frame(height: 210)
+                .frame(height: compact ? 180 : 210)
             }
             HStack(spacing: 7) {
                 ForEach(TokenSeries.allCases) { series in
@@ -1185,12 +1287,89 @@ func pageHeading(_ title: String, subtitle: String) -> some View {
     .frame(maxWidth: .infinity, alignment: .leading)
 }
 
-extension View {
-    func dashboardPanel(inset: CGFloat = 16) -> some View {
-        self
-            .padding(inset)
+private extension DashboardSectionID {
+    var requiresDashboardWidth: Bool {
+        switch self {
+        case .dailyActivity, .tokenDistribution, .byModel, .byProject, .recentConversations: false
+        default: true
+        }
+    }
+}
+
+private struct DashboardFullWidthSection: LayoutValueKey {
+    static let defaultValue = true
+}
+
+private struct DashboardSectionLayout: Layout {
+    let twoColumnMinimumWidth: CGFloat?
+    let spacing: CGFloat
+
+    private struct Row {
+        let indices: Range<Int>
+        let columnWidth: CGFloat
+        let height: CGFloat
+    }
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let proposedWidth = proposal.width ?? 760
+        let width = proposedWidth.isFinite ? proposedWidth : 760
+        let rows = rows(at: width, subviews: subviews)
+        let height = rows.reduce(0) { $0 + $1.height } + spacing * CGFloat(max(0, rows.count - 1))
+        return CGSize(width: width, height: height)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        var y = bounds.minY
+        for row in rows(at: bounds.width, subviews: subviews) {
+            for (column, index) in row.indices.enumerated() {
+                let x = bounds.minX + CGFloat(column) * (row.columnWidth + spacing)
+                subviews[index].place(
+                    at: CGPoint(x: x, y: y), anchor: .topLeading,
+                    proposal: ProposedViewSize(width: row.columnWidth, height: nil)
+                )
+            }
+            y += row.height + spacing
+        }
+    }
+
+    private func rows(at width: CGFloat, subviews: Subviews) -> [Row] {
+        let permitsColumns = twoColumnMinimumWidth.map { width >= $0 } ?? false
+        var rows: [Row] = []
+        var index = 0
+        while index < subviews.count {
+            let pair = permitsColumns && index + 1 < subviews.count
+                && !subviews[index][DashboardFullWidthSection.self] && !subviews[index + 1][DashboardFullWidthSection.self]
+            let indices = index..<(index + (pair ? 2 : 1))
+            let columnWidth = pair ? (width - spacing) / 2 : width
+            let height = indices.map { child in
+                subviews[child].sizeThatFits(ProposedViewSize(width: columnWidth, height: nil)).height
+            }.max() ?? 0
+            rows.append(Row(indices: indices, columnWidth: columnWidth, height: height))
+            index = indices.upperBound
+        }
+        return rows
+    }
+}
+
+private extension EnvironmentValues {
+    @Entry var compactDashboardSections = false
+}
+
+private struct DashboardPanel: ViewModifier {
+    let inset: CGFloat
+    @Environment(\.compactDashboardSections) private var compact
+
+    func body(content: Content) -> some View {
+        content
+            .padding(compact ? inset * 0.65 : inset)
             .frame(maxWidth: .infinity, alignment: .topLeading)
             .background(.background, in: RoundedRectangle(cornerRadius: 12))
             .overlay { RoundedRectangle(cornerRadius: 12).strokeBorder(.quaternary, lineWidth: 1) }
+    }
+}
+
+extension View {
+    func dashboardPanel(inset: CGFloat = 16) -> some View {
+        modifier(DashboardPanel(inset: inset))
     }
 }

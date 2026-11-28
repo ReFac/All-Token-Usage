@@ -1,0 +1,76 @@
+public enum DashboardLayoutScope: String, CaseIterable, Codable, Identifiable, Sendable {
+    case overall, provider
+
+    public var id: String { rawValue }
+}
+
+public enum DashboardSectionID: String, Codable, Identifiable, Sendable {
+    case activitySummary, usageSummary, dailyActivity, tokenDistribution, providers
+    case dailyUsage, byModel, byProject, cursorAccount, modelCosts, recentConversations
+
+    public var id: String { rawValue }
+
+    static func defaults(in scope: DashboardLayoutScope) -> [Self] {
+        switch scope {
+        case .overall:
+            [.activitySummary, .usageSummary, .dailyActivity, .tokenDistribution, .providers,
+             .modelCosts, .recentConversations]
+        case .provider:
+            [.usageSummary, .dailyUsage, .byModel, .byProject, .cursorAccount, .modelCosts,
+             .recentConversations]
+        }
+    }
+}
+
+public enum DashboardLayoutDensity: String, CaseIterable, Codable, Identifiable, Sendable {
+    case comfortable, compact
+
+    public var id: String { rawValue }
+}
+
+public enum DashboardLayoutColumns: String, CaseIterable, Codable, Identifiable, Sendable {
+    case automatic, single, double
+
+    public var id: String { rawValue }
+}
+
+public struct DashboardLayoutPreferences: Codable, Equatable, Sendable {
+    public var sectionOrder: [DashboardSectionID] = []
+    public var hiddenSections: [DashboardSectionID] = []
+    public var density: DashboardLayoutDensity = .comfortable
+    public var columns: DashboardLayoutColumns = .automatic
+
+    public init() {}
+
+    public func orderedSections(in scope: DashboardLayoutScope) -> [DashboardSectionID] {
+        let defaults = DashboardSectionID.defaults(in: scope)
+        let supported = Set(defaults)
+        var seen: Set<DashboardSectionID> = []
+        return (sectionOrder + defaults).filter { supported.contains($0) && seen.insert($0).inserted }
+    }
+
+    public func visibleSections(in scope: DashboardLayoutScope) -> [DashboardSectionID] {
+        let hidden = Set(hiddenSections)
+        return orderedSections(in: scope).filter { !hidden.contains($0) }
+    }
+}
+
+public struct DashboardDisplayPreferences: Codable, Equatable, Sendable {
+    public var enabled = false
+    private var overall: DashboardLayoutPreferences?
+    private var provider: DashboardLayoutPreferences?
+
+    public init() {}
+
+    public func layout(for scope: DashboardLayoutScope) -> DashboardLayoutPreferences {
+        (scope == .overall ? overall : provider) ?? DashboardLayoutPreferences()
+    }
+
+    public mutating func setLayout(_ value: DashboardLayoutPreferences, for scope: DashboardLayoutScope) {
+        let stored = value == DashboardLayoutPreferences() ? nil : value
+        switch scope {
+        case .overall: overall = stored
+        case .provider: provider = stored
+        }
+    }
+}

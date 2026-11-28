@@ -94,6 +94,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
     public var installUpdatesAutomatically: Bool?
     public var providerOrder: [Provider]?
     public var menuBarOptions: MenuBarPreferences?
+    public var dashboardOptions: DashboardDisplayPreferences?
     public var claudeSwitchPreference: ClaudeSwitchPreference?
     public var polling: [String: PollingSettings] = [:]
     public var remoteHosts: [RemoteHost] = []
@@ -108,6 +109,10 @@ public struct AppSettings: Codable, Equatable, Sendable {
     public var menuBar: MenuBarPreferences {
         get { menuBarOptions ?? MenuBarPreferences() }
         set { menuBarOptions = newValue }
+    }
+    public var dashboardDisplay: DashboardDisplayPreferences {
+        get { dashboardOptions ?? DashboardDisplayPreferences() }
+        set { dashboardOptions = newValue }
     }
 
     public func polling(for provider: Provider) -> PollingSettings {

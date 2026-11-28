@@ -91,6 +91,7 @@ final class UsageAppModel {
     @ObservationIgnored private var savedSettingsRevision = 0
     var page: DashboardPage = .overview
     var settingsPage: SettingsPage = .general
+    var dashboardLayoutScope: DashboardLayoutScope = .overall
     var snapshot = UsageSnapshot()
     var settings = AppSettings()
     var isRefreshing = false
@@ -446,6 +447,24 @@ private struct SettingsDelta: Sendable {
         if previous.menuBar.order != next.menuBar.order { current.menuBar.order = next.menuBar.order }
         if previous.menuBar.visibleProviders != next.menuBar.visibleProviders {
             current.menuBar.visibleProviders = next.menuBar.visibleProviders
+        }
+        if previous.dashboardDisplay != next.dashboardDisplay {
+            var display = current.dashboardDisplay
+            if previous.dashboardDisplay.enabled != next.dashboardDisplay.enabled {
+                display.enabled = next.dashboardDisplay.enabled
+            }
+            for scope in DashboardLayoutScope.allCases {
+                let before = previous.dashboardDisplay.layout(for: scope)
+                let after = next.dashboardDisplay.layout(for: scope)
+                guard before != after else { continue }
+                var layout = display.layout(for: scope)
+                if before.sectionOrder != after.sectionOrder { layout.sectionOrder = after.sectionOrder }
+                if before.hiddenSections != after.hiddenSections { layout.hiddenSections = after.hiddenSections }
+                if before.density != after.density { layout.density = after.density }
+                if before.columns != after.columns { layout.columns = after.columns }
+                display.setLayout(layout, for: scope)
+            }
+            current.dashboardDisplay = display
         }
         if previous.refreshPricesAutomatically != next.refreshPricesAutomatically {
             current.refreshPricesAutomatically = next.refreshPricesAutomatically

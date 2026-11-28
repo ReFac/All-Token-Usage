@@ -81,6 +81,8 @@ You can import structured Cursor or Grok reports from the app or with `token-usa
 
 Overall shows token activity, composition, provider cards, and costs by model. The model list starts with the three most recently used models. Expand it to see the rest. Select a CLI in the Overview toolbar to get daily usage and costs for that CLI. Click the Input, Output, Cache, or Reasoning legend buttons to show or hide those series.
 
+Open **Customize layout** in the Overview toolbar or **Settings → Layout**. Turn on the custom layout to show, hide, or reorder sections and choose the column layout and spacing. The all-CLI view and individual CLI views have separate layouts. Turning off customization restores the standard view and keeps your saved layouts.
+
 The menu bar shows account usage in compact or detailed views, with used or remaining percentages and reset times. Expand a provider to see each reported window. Settings lets you change provider order, visible providers, the menu bar label, and the default quota view. Cache hit rate is cached input divided by measured input over requests that report both counts.
 
 Counts use reported request telemetry. **Input** includes ordinary input, cache hits, and cache writes. **Cache miss** is input minus cache hits, so it includes any newly written cache tokens. **Cache tokens** combines reported cache reads and writes. **Cache write** and **Reasoning** are component counts. A dash means unavailable and `+` indicates an aggregate with incomplete telemetry.

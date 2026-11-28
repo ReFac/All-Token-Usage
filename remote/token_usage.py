@@ -26,7 +26,7 @@ import token_usage_agent as agent
 import portable_accounts as accounts
 import portable_profiles
 
-VERSION = "1.2.0"
+VERSION = "1.3.0"
 NAMES = {
     "codex": "Codex", "claude": "Claude Code", "grok": "Grok", "cursor": "Cursor", "antigravity": "Antigravity",
     "opencode": "OpenCode", "zcode": "ZCode", "kimi": "Kimi CLI", "devin": "Devin", "minimax": "MiniMax",
