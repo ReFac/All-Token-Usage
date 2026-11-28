@@ -48,7 +48,10 @@ struct DashboardView: View {
         return filters.window
     }
     private var origin: UsageOrigin {
-        widgetHostOverride ? .local : filters.origin.available(in: remoteOrigins)
+        if widgetHostOverride { return .local }
+        let saved = filters.origin
+        guard case .remote = saved else { return saved }
+        return saved.available(in: remoteOrigins)
     }
     private var from: Date? { window == .custom ? customRange?.start : window.since }
     private var until: Date? { window == .custom ? customRange?.end : nil }
@@ -61,10 +64,11 @@ struct DashboardView: View {
     private var records: [UsageRecord] {
         let since = from
         let end = until
+        let host = origin
         let hasRemoved = model.settings.sourceOptions?.values.contains { $0.mode == .removed } == true
-        if !hasRemoved, provider == nil, origin == .all, since == nil, end == nil { return model.snapshot.records }
+        if !hasRemoved, provider == nil, host == .all, since == nil, end == nil { return model.snapshot.records }
         return model.snapshot.records.filter { record in
-            guard (provider == nil || record.provider == provider), origin.includes(record),
+            guard (provider == nil || record.provider == provider), host.includes(record),
                   model.settings.sourcePreference(for: record.provider).mode != .removed else { return false }
             if let since, !(record.timestamp.map { $0 >= since } ?? false) { return false }
             if let end, !(record.timestamp.map { $0 < end } ?? false) { return false }
@@ -81,8 +85,9 @@ struct DashboardView: View {
     }
 
     private var conversationInventory: [ConversationInventoryEntry] {
-        model.snapshot.filteredInventory(provider: provider).filter {
-            origin.includes($0.origin) && model.settings.sourcePreference(for: $0.provider).mode != .removed
+        let host = origin
+        return model.snapshot.filteredInventory(provider: provider).filter {
+            host.includes($0.origin) && model.settings.sourcePreference(for: $0.provider).mode != .removed
         }
     }
 
