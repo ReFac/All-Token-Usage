@@ -45,7 +45,7 @@ enum WidgetAppearance: String, AppEnum {
 
     static let typeDisplayRepresentation: TypeDisplayRepresentation = "Appearance"
     static let caseDisplayRepresentations: [Self: DisplayRepresentation] = [
-        .system: "System", .light: "Light", .dark: "Dark",
+        .system: "Use app theme", .light: "Light", .dark: "Dark",
     ]
 }
 

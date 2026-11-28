@@ -100,7 +100,9 @@ private actor WidgetPublisher {
         guard revision > publishedRevision else { return }
         publishedRevision = revision
         let next = snapshot.widgetSnapshot()
-        guard next.days != previous?.days || next.models != previous?.models || next.accounts != previous?.accounts || next.glass != previous?.glass || next.language != previous?.language else { return }
+        guard next.days != previous?.days || next.models != previous?.models || next.accounts != previous?.accounts
+                || next.glass != previous?.glass || next.darkAppearance != previous?.darkAppearance
+                || next.language != previous?.language else { return }
         do {
             let group = Bundle.main.object(forInfoDictionaryKey: "UsageWidgetAppGroup") as? String
             let directory = UsageWidgetSnapshot.storageDirectory(home: group?.isEmpty == false ? nil : AppPaths().home)
@@ -162,11 +164,7 @@ final class UsageAppModel {
 
     var language: AppLanguage { settings.language }
     var colorScheme: ColorScheme? {
-        switch settings.theme ?? .system {
-        case .system: nil
-        case .light: .light
-        case .dark: .dark
-        }
+        settings.theme?.prefersDark.map { $0 ? .dark : .light }
     }
 
     func start() {
@@ -403,11 +401,7 @@ final class UsageAppModel {
     func updateDock() {
         let desired: NSApplication.ActivationPolicy = settings.showDock ? .regular : .accessory
         if NSApp.activationPolicy() != desired { NSApp.setActivationPolicy(desired) }
-        let appearance: NSAppearance.Name? = switch settings.theme ?? .system {
-        case .system: nil
-        case .light: .aqua
-        case .dark: .darkAqua
-        }
+        let appearance: NSAppearance.Name? = settings.theme?.prefersDark.map { $0 ? .darkAqua : .aqua }
         if NSApp.appearance?.name != appearance {
             NSApp.appearance = appearance.flatMap { NSAppearance(named: $0) }
         }
@@ -564,8 +558,9 @@ private struct SettingsDelta: Sendable {
     let next: AppSettings
 
     func apply(to current: inout AppSettings) {
-        for surface in UsageSurface.allCases where previous.appearance(for: surface) != next.appearance(for: surface) {
-            current.setAppearance(next.appearance(for: surface), for: surface)
+        for surface in UsageSurface.allCases
+        where previous.appearanceOverride(for: surface) != next.appearanceOverride(for: surface) {
+            current.setAppearance(next.appearanceOverride(for: surface), for: surface)
         }
         if previous.menuBar.showsMultipleAccountLabels != next.menuBar.showsMultipleAccountLabels { current.menuBar.showsMultipleAccountLabels = next.menuBar.showsMultipleAccountLabels }
         if previous.menuBar.preferredTab != next.menuBar.preferredTab { current.menuBar.preferredTab = next.menuBar.preferredTab }

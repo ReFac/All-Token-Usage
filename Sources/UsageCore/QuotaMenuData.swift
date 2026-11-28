@@ -2,10 +2,12 @@ import Foundation
 
 public struct QuotaMenuAccount: Identifiable, Sendable {
     public let status: AccountStatus
-    public var codex: CodexAccountQuota?
-    public var label: String?
+    public let codex: CodexAccountQuota?
+    public let profileID: String?
+    public let label: String?
+    public let canRename: Bool
 
-    public var id: String { status.provider.rawValue + ":" + (codex?.id ?? "") }
+    public var id: String { status.provider.rawValue + ":" + (codex?.id ?? profileID ?? "") }
 }
 
 public struct QuotaMenuGroup: Identifiable, Sendable {
@@ -17,38 +19,43 @@ public struct QuotaMenuGroup: Identifiable, Sendable {
 }
 
 public enum QuotaMenuData {
+    public static func rows(for provider: Provider, snapshot: UsageSnapshot, settings: AppSettings) -> [QuotaMenuAccount] {
+        func row(status: AccountStatus, profileID: String?, codex: CodexAccountQuota? = nil) -> QuotaMenuAccount {
+            let identity = snapshot.accountIdentity(for: provider, profileID: profileID)
+            let showsName = snapshot.showsAccountNames(for: provider) && identity != nil
+            return QuotaMenuAccount(
+                status: status, codex: codex, profileID: profileID,
+                label: showsName ? identity?.name(settings: settings, language: settings.language) : nil,
+                canRename: showsName
+            )
+        }
+        if provider == .codex {
+            let checked = snapshot.codexAccounts.filter { !$0.status.windows.isEmpty }
+            if !checked.isEmpty {
+                return checked.map { row(status: $0.status, profileID: $0.profileID, codex: $0) }
+            }
+        }
+        guard let status = snapshot.accounts.first(where: { $0.provider == provider && !$0.windows.isEmpty }) else { return [] }
+        return [row(status: status, profileID: snapshot.activeAccountProfiles[provider]?.id)]
+    }
+
+    public static func trackedGroups(snapshot: UsageSnapshot, settings: AppSettings) -> [QuotaMenuGroup] {
+        settings.orderedProviders.compactMap { provider in
+            guard settings.sourcePreference(for: provider).mode != .removed, settings.polling(for: provider).quotaSeconds != nil
+            else { return nil }
+            let eligible = rows(for: provider, snapshot: snapshot, settings: settings)
+            return eligible.isEmpty ? nil : QuotaMenuGroup(provider: provider, rows: eligible)
+        }
+    }
+
     public static func groups(snapshot: UsageSnapshot, settings preferences: AppSettings, now: Date) -> [QuotaMenuGroup] {
         let settings = preferences.menuBar
         guard settings.showsPlanQuota else { return [] }
         let permitted = settings.visibleProviders.map(Set.init)
-        let codex = snapshot.codexAccounts
-        let candidates = snapshot.accounts.filter { codex.isEmpty || $0.provider != .codex }
-        let tracked = preferences.trackedQuotaAccounts(in: candidates).filter {
+        let groups = trackedGroups(snapshot: snapshot, settings: preferences).filter {
             permitted?.contains($0.provider) ?? true
         }
         let order = Dictionary(uniqueKeysWithValues: preferences.orderedMenuBarProviders.enumerated().map { ($1, $0) })
-        var groups = tracked.filter { $0.provider != .codex }.map { account in
-            let profile = snapshot.activeAccountProfiles[account.provider]
-            let label = preferences.quotaAccountAlias(for: account.provider, profileID: profile?.id) ?? profile?.name
-            return QuotaMenuGroup(provider: account.provider, rows: [QuotaMenuAccount(status: account, label: label)])
-        }
-        if permitted?.contains(.codex) ?? true {
-            let rows: [QuotaMenuAccount]
-            if codex.isEmpty {
-                rows = tracked.filter { $0.provider == .codex }.map {
-                    QuotaMenuAccount(status: $0, label: preferences.codexAccountAlias(profileID: nil))
-                }
-            } else if preferences.sourcePreference(for: .codex).mode != .removed,
-                      preferences.polling(for: .codex).quotaSeconds != nil {
-                rows = codex.filter { !$0.status.windows.isEmpty }.map { account in
-                    let name = preferences.codexAccountAlias(profileID: account.profileID) ?? account.profileName ?? account.maskedLogin
-                    return QuotaMenuAccount(status: account.status, codex: account, label: name)
-                }
-            } else {
-                rows = []
-            }
-            if !rows.isEmpty { groups.append(QuotaMenuGroup(provider: .codex, rows: rows)) }
-        }
         return groups.sorted { left, right in
             guard let lhsStatus = left.preferred?.status, let rhsStatus = right.preferred?.status else { return left.id.rawValue < right.id.rawValue }
             switch settings.order {

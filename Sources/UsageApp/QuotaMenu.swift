@@ -231,6 +231,8 @@ struct QuotaMenu: View {
             else { detailedRow(row, now: now, selected: selected) }
         }
         .buttonStyle(.plain)
+        .accountRenameMenu(model: model, provider: row.status.provider, profileID: row.profileID,
+                           name: row.label ?? row.status.provider.name, enabled: row.canRename)
         .accessibilityAddTraits(selected ? .isSelected : [])
         .accessibilityHint(selected ? l.text("Hide quota details", "隐藏配额详情") : l.text("Show quota details beside the menu", "在菜单旁显示配额详情"))
         .background(selected ? palette.panel : .clear, in: RoundedRectangle(cornerRadius: 8))
@@ -241,7 +243,7 @@ struct QuotaMenu: View {
                             reset: row.codex.map { account in { beginReset(account) } },
                             activate: row.codex.flatMap { account in
                                 account.isSelected ? nil : { closeDetails(); model.useCodexQuotaAccount(account) }
-                            })
+                            }, rename: row.canRename ? { renameAccount(row) } : nil)
             }, selected: selected)
         }
     }
@@ -337,6 +339,12 @@ struct QuotaMenu: View {
     private func closeDetails() {
         selection = nil
         flyout.dismiss()
+    }
+
+    private func renameAccount(_ row: QuotaMenuAccount) {
+        closeDetails()
+        model.renameAccount(provider: row.status.provider, profileID: row.profileID,
+                            name: row.label ?? row.status.provider.name)
     }
 
     private func beginReset(_ account: CodexAccountQuota) {

@@ -107,7 +107,7 @@ enum CodingPlanQuotaProbe {
 
     private static let kimiDefaultBase = "https://api.kimi.com/coding/v1"
 
-    private static func kimiAccountCredential(home: URL, environment: [String: String]) -> (base: String, token: String)? {
+    static func kimiAccountCredential(home: URL, environment: [String: String]) -> (base: String, token: String)? {
         let configuredBase = environment["KIMI_CODE_BASE_URL"]
         let context = ScanContext(home: home, environment: environment)
         let legacy = environment["KIMI_SHARE_DIR"] == nil ? "KIMI_HOME" : "KIMI_SHARE_DIR"

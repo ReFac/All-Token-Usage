@@ -2,9 +2,10 @@ import SwiftUI
 import UsageCore
 
 struct DashboardQuotaPanel: View {
-    let accounts: [AccountStatus]
-    let language: AppLanguage
+    let model: UsageAppModel
+    let accounts: [QuotaMenuAccount]
     @Binding var measure: MenuBarMeasure
+    private var language: AppLanguage { model.language }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -33,11 +34,22 @@ struct DashboardQuotaPanel: View {
         .dashboardPanel()
     }
 
-    private func quotaCard(_ account: AccountStatus) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
+    private func quotaCard(_ row: QuotaMenuAccount) -> some View {
+        let account = row.status
+        return VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 8) {
                 ProviderMark(provider: account.provider, size: 19)
-                Text(account.provider.name).font(.subheadline.weight(.semibold))
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(account.provider.name).font(.subheadline.weight(.semibold))
+                    if let name = row.label {
+                        if row.canRename {
+                            AccountRenameButton(model: model, provider: account.provider, profileID: row.profileID, name: name)
+                                .font(.caption)
+                        } else {
+                            Text(name).font(.caption)
+                        }
+                    }
+                }
                 Spacer(minLength: 0)
                 if let plan = account.planName {
                     Text(plan).font(.caption).foregroundStyle(.secondary).lineLimit(1).help(plan)

@@ -13,7 +13,10 @@ struct UsageWidgetView: View {
         !reduceTransparency && (entry.material == .glass || (entry.material == .app && entry.data?.glass == true))
     }
     private var l: WidgetLanguage { WidgetLanguage(locale: entry.data?.language.map(Locale.init(identifier:)) ?? locale) }
-    private var palette: WidgetPalette { WidgetPalette(appearance: entry.appearance, accent: entry.accent, system: colorScheme) }
+    private var palette: WidgetPalette {
+        let surfaceScheme = entry.data?.darkAppearance.map { $0 ? ColorScheme.dark : .light } ?? colorScheme
+        return WidgetPalette(appearance: entry.appearance, accent: entry.accent, system: surfaceScheme)
+    }
     private var compact: Bool { family == .systemSmall }
     private var expanded: Bool { family == .systemLarge || family == .systemExtraLarge }
     private var providerTitle: String { entry.provider.map(widgetProviderName) ?? l.text("All CLIs", "全部 CLI") }
@@ -209,7 +212,8 @@ struct UsageWidgetView: View {
         let value = window.remainingPercent / 100
         let percent = value.formatted(.percent.precision(.fractionLength(0...1)).locale(l.locale))
         let label = quotaName(window.name)
-        let title = entry.provider == nil ? widgetProviderName(account.provider) + " · " + label : label
+        let owner = account.accountName ?? (entry.provider == nil ? widgetProviderName(account.provider) : nil)
+        let title = owner.map { $0 + " · " + label } ?? label
         return VStack(alignment: .leading, spacing: 3) {
             HStack(spacing: 4) {
                 Text(verbatim: title).lineLimit(1).layoutPriority(1)

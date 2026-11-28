@@ -74,12 +74,14 @@ public struct UsageWidgetWindow: Codable, Equatable, Sendable {
 public struct UsageWidgetAccount: Codable, Equatable, Sendable {
     public let provider: String
     public let planName: String?
+    public let accountName: String?
     public let windows: [UsageWidgetWindow]
     public let checkedAt: Date?
 
-    public init(provider: String, planName: String?, windows: [UsageWidgetWindow], checkedAt: Date?) {
+    public init(provider: String, planName: String?, windows: [UsageWidgetWindow], checkedAt: Date?, accountName: String? = nil) {
         self.provider = provider
         self.planName = planName
+        self.accountName = accountName
         self.windows = windows
         self.checkedAt = checkedAt
     }
@@ -88,14 +90,17 @@ public struct UsageWidgetAccount: Codable, Equatable, Sendable {
 public struct UsageWidgetSnapshot: Codable, Equatable, Sendable {
     public static let filename = "widget-snapshot.json"
     public let glass: Bool?
+    public let darkAppearance: Bool?
     public let language: String?
     public let generatedAt: Date
     public let days: [UsageWidgetDay]
     public let models: [UsageWidgetModelDay]
     public let accounts: [UsageWidgetAccount]
 
-    public init(generatedAt: Date, days: [UsageWidgetDay], models: [UsageWidgetModelDay], accounts: [UsageWidgetAccount], glass: Bool? = nil, language: String? = nil) {
+    public init(generatedAt: Date, days: [UsageWidgetDay], models: [UsageWidgetModelDay], accounts: [UsageWidgetAccount],
+                glass: Bool? = nil, darkAppearance: Bool? = nil, language: String? = nil) {
         self.glass = glass
+        self.darkAppearance = darkAppearance
         self.language = language
         self.generatedAt = generatedAt
         self.days = days

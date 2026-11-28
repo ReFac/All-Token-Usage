@@ -19,6 +19,7 @@ enum CursorAccountLogin {
     private struct DesktopState {
         var storedToken: String?
         var plan: String?
+        var email: String?
     }
 
     private enum Token {
@@ -144,6 +145,29 @@ enum CursorAccountLogin {
         return .active(Session(cookie: "\(sessionCookie)=\(encodedSubject)%3A%3A\(raw)", subject: subject, plan: plan))
     }
 
+    static func visibleSignIn(home: URL, environment: [String: String]) -> (signedIn: Bool, name: String?) {
+        let context = ScanContext(home: home, environment: environment)
+        let configs = [context.directory(".cursor", environment: "CURSOR_CONFIG_DIR"),
+                       context.directory(".config", environment: "XDG_CONFIG_HOME").appending(path: "cursor")]
+        for config in configs {
+            if let data = try? Data(contentsOf: config.appending(path: "auth.json")),
+               let auth = try? JSONFields.object(data),
+               case .active = parseToken((auth["accessToken"] ?? auth["access_token"]) as? String, plan: nil) {
+                return (true, UsageAccountIdentity.safeName(auth["email"]))
+            }
+        }
+        let database = home.appending(path: "Library/Application Support/Cursor/User/globalStorage/state.vscdb")
+        let desktop = readDesktopState(database)
+        if let token = desktop.storedToken {
+            if token.hasPrefix(safeStoragePrefix) { return (true, desktop.email) }
+            if case .active = parseToken(token, plan: desktop.plan) { return (true, desktop.email) }
+        }
+        if CodingPlanQuotaProbe.cookieHeader(environment["CURSOR_USAGE_COOKIE"], requiring: sessionCookie) != nil {
+            return (true, nil)
+        }
+        return (false, nil)
+    }
+
     private static func readDesktopState(_ url: URL) -> DesktopState {
         var state = DesktopState()
         guard FileManager.default.fileExists(atPath: url.path) else { return state }
@@ -153,7 +177,7 @@ enum CursorAccountLogin {
         guard opened == SQLITE_OK else { return state }
         sqlite3_busy_timeout(database, 200)
 
-        let sql = "SELECT key, value FROM ItemTable WHERE key IN ('cursorAuth/accessToken','cursorAuth/stripeMembershipType')"
+        let sql = "SELECT key, value FROM ItemTable WHERE key IN ('cursorAuth/accessToken','cursorAuth/stripeMembershipType','cursorAuth/cachedEmail')"
         var query: OpaquePointer?
         guard sqlite3_prepare_v2(database, sql, -1, &query, nil) == SQLITE_OK else { return state }
         defer { sqlite3_finalize(query) }
@@ -162,6 +186,7 @@ enum CursorAccountLogin {
             switch String(cString: key) {
             case "cursorAuth/accessToken": state.storedToken = String(cString: value)
             case "cursorAuth/stripeMembershipType": state.plan = String(cString: value)
+            case "cursorAuth/cachedEmail": state.email = UsageAccountIdentity.safeName(String(cString: value))
             default: break
             }
         }

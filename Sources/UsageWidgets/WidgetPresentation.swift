@@ -127,7 +127,7 @@ struct WidgetPalette {
     init(appearance: WidgetAppearance, accent: WidgetAccent, system: ColorScheme) {
         dark = appearance == .dark || (appearance == .system && system == .dark)
         self.accent = switch accent {
-        case .blue: dark ? Color(red: 0.35, green: 0.67, blue: 1) : Color(red: 0.15, green: 0.39, blue: 0.82)
+        case .blue: dark ? Color(red: 77 / 255, green: 170 / 255, blue: 252 / 255) : Color(red: 0.15, green: 0.39, blue: 0.82)
         case .mint: dark ? Color(red: 0.31, green: 0.86, blue: 0.73) : Color(red: 0.05, green: 0.53, blue: 0.44)
         case .orange: dark ? Color(red: 1, green: 0.64, blue: 0.34) : Color(red: 0.74, green: 0.32, blue: 0.09)
         case .purple: dark ? Color(red: 0.77, green: 0.63, blue: 1) : Color(red: 0.45, green: 0.27, blue: 0.75)
@@ -135,12 +135,12 @@ struct WidgetPalette {
         }
     }
 
-    var foreground: Color { dark ? Color(white: 0.95) : Color(red: 0.13, green: 0.16, blue: 0.23) }
-    var secondary: Color { dark ? Color(white: 0.72) : Color(red: 0.32, green: 0.37, blue: 0.46) }
+    var foreground: Color { dark ? Color(white: 204 / 255) : Color(red: 0.13, green: 0.16, blue: 0.23) }
+    var secondary: Color { dark ? Color(white: 157 / 255) : Color(red: 0.32, green: 0.37, blue: 0.46) }
     var track: Color { dark ? .white.opacity(0.10) : .black.opacity(0.08) }
     var background: LinearGradient {
-        let start = dark ? Color(red: 0.14, green: 0.17, blue: 0.24) : Color(red: 0.96, green: 0.98, blue: 1)
-        let end = dark ? Color(red: 0.08, green: 0.10, blue: 0.15) : .white
+        let start = dark ? Color(white: 31 / 255) : Color(red: 0.96, green: 0.98, blue: 1)
+        let end = dark ? Color(white: 24 / 255) : .white
         return LinearGradient(colors: [start, end], startPoint: .topLeading, endPoint: .bottomTrailing)
     }
 

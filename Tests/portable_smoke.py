@@ -386,6 +386,12 @@ def run():
         assert json.loads(terminal("settings", "--json"))["menuBarOptions"]["tokenHost"] == "local"
         terminal("settings", "menu-token-host", "all")
         assert "tokenHost" not in json.loads(terminal("settings", "--json"))["menuBarOptions"]
+        terminal("settings", "theme", "glass")
+        terminal("settings", "surface", "widgets", "standard")
+        settings = json.loads(terminal("settings", "--json"))
+        assert settings["theme"] == "glass" and settings["surfaceAppearance"] == {"widgets": "standard"}
+        terminal("settings", "surface", "widgets", "theme")
+        assert not json.loads(terminal("settings", "--json")).get("surfaceAppearance")
 
         fixture = root / "usage.json"
         fixture.write_text(json.dumps([{

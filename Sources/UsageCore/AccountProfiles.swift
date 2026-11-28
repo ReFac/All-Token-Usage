@@ -27,9 +27,16 @@ public enum AccountProfiles {
         }
     }
 
-    private struct Registry: Codable, Equatable {
+    struct Registry: Codable, Equatable {
         var profiles: [AccountProfile] = []
         var active: [String: String] = [:]
+        var signedIn: Set<String>?
+
+        var activeProfiles: [Provider: AccountProfile] {
+            Dictionary(profiles.compactMap { profile in
+                active[profile.provider.rawValue] == profile.id ? (profile.provider, profile) : nil
+            }, uniquingKeysWith: { first, _ in first })
+        }
     }
 
     public static func list(_ provider: Provider, paths: AppPaths = AppPaths()) throws -> [AccountProfile] {
@@ -38,13 +45,6 @@ public enum AccountProfiles {
 
     public static func activeID(_ provider: Provider, paths: AppPaths = AppPaths()) throws -> String? {
         try read(paths).active[provider.rawValue]
-    }
-
-    static func activeProfiles(paths: AppPaths) throws -> [Provider: AccountProfile] {
-        let registry = try read(paths)
-        return Dictionary(registry.profiles.compactMap { profile in
-            registry.active[profile.provider.rawValue] == profile.id ? (profile.provider, profile) : nil
-        }, uniquingKeysWith: { first, _ in first })
     }
 
     public static func add(
@@ -95,6 +95,7 @@ public enum AccountProfiles {
                 throw UsageError.invalidData("This account profile was not found.")
             }
             registry.profiles.removeAll { $0.id == id && $0.provider == provider }
+            registry.signedIn?.remove(id)
             if registry.active[provider.rawValue] == id { registry.active[provider.rawValue] = nil }
         }
     }
@@ -190,8 +191,22 @@ public enum AccountProfiles {
             }
         }
         let exit = try run(executable, arguments: arguments, environment: environment, input: input)
-        if exit == 0 { try selectAfterLogin(profile, paths: paths) }
+        if exit == 0 {
+            if profile.loginMethod == .native && [.claude, .grok, .antigravity, .devin].contains(provider) {
+                try recordSignIn(profile, paths: paths)
+            }
+            try selectAfterLogin(profile, paths: paths)
+        }
         return exit
+    }
+
+    private static func recordSignIn(_ profile: AccountProfile, paths: AppPaths) throws {
+        _ = try DiskStore(paths: paths).mutate("accounts.json", default: Registry()) { registry in
+            guard registry.profiles.contains(profile) else { return }
+            var signedIn = registry.signedIn ?? []
+            signedIn.insert(profile.id)
+            registry.signedIn = signedIn
+        }
     }
 
     private static func selectAfterLogin(_ profile: AccountProfile, paths: AppPaths) throws {
@@ -351,7 +366,7 @@ public enum AccountProfiles {
         return root
     }
 
-    private static func read(_ paths: AppPaths) throws -> Registry {
+    static func read(_ paths: AppPaths) throws -> Registry {
         try DiskStore(paths: paths).read("accounts.json", default: Registry())
     }
 

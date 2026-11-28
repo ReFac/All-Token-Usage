@@ -29,7 +29,7 @@ import portable_profiles
 import extended_scan
 import extended_hooks
 
-VERSION = "1.5.2"
+VERSION = "1.5.3"
 NAMES = {
     "codex": "Codex", "claude": "Claude Code", "antigravity": "Antigravity", "grok": "Grok", "cursor": "Cursor",
     "opencode": "OpenCode", "zcode": "ZCode", "kimi": "KIMI", "devin": "Devin", "minimax": "MiniMax",
@@ -1076,7 +1076,7 @@ def argument_parser():
     cmd.add_argument("--json", action="store_true")
     prefs = cmd.add_subparsers(dest="setting")
     for key, values in (("language", ("system", "en", "zh-CN", "english", "simplifiedChinese")),
-                        ("logo-style", ("official", "monochrome")), ("theme", ("system", "light", "dark")), ("menu-bar", ("on", "off")),
+                        ("logo-style", ("official", "monochrome")), ("theme", ("dark", "light", "glass", "system")), ("menu-bar", ("on", "off")),
                         ("menu-quota", ("on", "off")), ("menu-account-labels", ("on", "off")), ("dock", ("on", "off")), ("price-auto", ("on", "off")),
                         ("update-auto", ("on", "off")), ("menu-label", ("iconOnly", "tokensToday", "spendToday", "spendTotal", "quota")),
                         ("menu-layout", ("compact", "detailed")), ("menu-tab", ("plans", "tokens")), ("menu-trend", ("day", "week", "month", "total")),
@@ -1093,7 +1093,7 @@ def argument_parser():
     option.add_argument("value")
     option = prefs.add_parser("surface", help="Set materials independently for the Mac app, menu or widgets")
     option.add_argument("surface", choices=("app", "menu", "widgets"))
-    option.add_argument("value", choices=("standard", "glass"))
+    option.add_argument("value", choices=("theme", "standard", "glass"))
     option = prefs.add_parser("menu-token-sections", help="Choose which token sections the menu displays")
     option.add_argument("value", help="cards,heatmap,trend,models or all")
     option = prefs.add_parser("menu-token-host", help="Choose the host for the menu's token usage")
@@ -1183,11 +1183,12 @@ def set_preferences(store, args, zh):
                     current["quotaSeconds"] = args.minutes
                 config.setdefault("polling", {})[name] = current
         elif args.setting == "surface":
-            values = config.setdefault("surfaceAppearance", {})
-            if args.value == "standard":
+            values = config.get("surfaceAppearance") or {}
+            if args.value == "theme":
                 values.pop(args.surface, None)
             else:
                 values[args.surface] = args.value
+            config["surfaceAppearance"] = values or None
         elif args.setting == "menu-token-host":
             host = args.value
             if host not in ("all", "local") and (not host.startswith("remote:") or not DESTINATION.fullmatch(host[7:])):

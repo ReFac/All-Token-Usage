@@ -22,9 +22,17 @@ public enum AppLanguage: String, CaseIterable, Codable, Sendable, Identifiable {
 }
 
 public enum DisplayTheme: String, CaseIterable, Codable, Sendable, Identifiable {
-    case system, light, dark
+    case system, light, dark, glass
 
     public var id: String { rawValue }
+
+    public var prefersDark: Bool? {
+        switch self {
+        case .system, .glass: nil
+        case .light: false
+        case .dark: true
+        }
+    }
 }
 
 public enum ProviderLogoStyle: String, CaseIterable, Codable, Identifiable, Sendable {

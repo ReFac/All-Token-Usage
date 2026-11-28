@@ -11,7 +11,10 @@ public actor UsageEngine {
     private var lastInstallationCheck: Date?
     private var history: (revision: DiskStore.FileRevision, records: [UsageRecord])?
     private var loadedRevisions: [DiskStore.FileRevision?] = []
-    private static let snapshotFiles = ["usage.json", "settings.json", "prices.json", "observations.json", "accounts.json"]
+    private static let snapshotFiles = [
+        "usage.json", "settings.json", "prices.json", "observations.json", "accounts.json",
+        "Credentials/profile-api-keys.json", "Credentials/gemini.json",
+    ]
     private var observedRevisions: [DiskStore.FileRevision?] = []
     private var activeHooks: Set<Provider> = []
     private var nextPoll = Date.distantPast
@@ -88,9 +91,12 @@ public actor UsageEngine {
         snapshot.pricing = try store.read("prices.json", default: PricingCatalog())
         snapshot.settings = try loadSettings()
         let observed = try store.read("observations.json", default: Observations())
-        let profiles = (try? AccountProfiles.list(.codex, paths: paths)) ?? []
-        snapshot.activeAccountProfiles = (try? AccountProfiles.activeProfiles(paths: paths)) ?? [:]
-        let codexSelected = try? AccountProfiles.activeID(.codex, paths: paths)
+        let savedRegistry = try? AccountProfiles.read(paths)
+        let registry = savedRegistry ?? AccountProfiles.Registry()
+        snapshot.accountProfiles = Dictionary(grouping: registry.profiles, by: \.provider)
+        snapshot.activeAccountProfiles = registry.activeProfiles
+        let profiles = snapshot.accountProfiles[.codex] ?? []
+        let codexSelected = registry.active[Provider.codex.rawValue]
         let codexReadings = Dictionary((observed.codexAccounts ?? []).map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         snapshot.codexAccounts = ([nil] + profiles.map(Optional.some)).map { profile in
             let status = AccountStatus(provider: .codex, executablePath: nil, windows: [], checkedAt: nil,
@@ -99,8 +105,12 @@ public actor UsageEngine {
                 ?? CodexAccountQuota(profileID: profile?.id, label: "System default", status: status, isSelected: false)
             return reading.displayed(settings: snapshot.settings, profile: profile, selected: codexSelected)
         }
+        snapshot.accountIdentities = AccountProfiles.identities(
+            registry: registry, paths: paths, environment: context.environment, codex: snapshot.codexAccounts,
+            quotas: observed.accounts, quotaSelections: observed.accountSelection ?? [:]
+        )
         snapshot.conversationInventory = observed.inventory ?? []
-        let cursorProfile = try? AccountProfiles.selectedProfile(for: .cursor, paths: paths)
+        let cursorProfile = snapshot.activeAccountProfiles[.cursor]
         let cursorUsesAPIKey = cursorProfile?.loginMethod == .apiKey
             || context.environment[AccountProfiles.authenticationEnvironment] == AccountLoginMethod.apiKey.rawValue
         snapshot.cursorAccountUsage = cursorUsesAPIKey ? nil : observed.cursorAccountUsage
@@ -115,8 +125,8 @@ public actor UsageEngine {
                 return AccountStatus(provider: .codex, executablePath: nil, windows: [], checkedAt: nil,
                                      message: "The selected account configuration is unavailable.")
             }
-            let prior: AccountStatus? = if case .success(let selected) = Result(catching: { try AccountProfiles.activeID(provider, paths: paths) }),
-                                          observed.accountSelection?[provider.rawValue] == selected {
+            let prior: AccountStatus? = if savedRegistry != nil,
+                                          observed.accountSelection?[provider.rawValue] == registry.active[provider.rawValue] {
                 observed.accounts[provider.rawValue]
             } else {
                 nil

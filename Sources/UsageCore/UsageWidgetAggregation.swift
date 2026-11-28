@@ -47,15 +47,15 @@ public extension UsageSnapshot {
                                            cost: dollars(summary.cost), pricedEvents: summary.cost.pricedEvents)
             }
         }
-        let quotas = settings.trackedQuotaAccounts(in: accounts).filter {
-            settings.sourcePreference(for: $0.provider).mode != .removed
-        }.map { account in
-            UsageWidgetAccount(provider: account.provider.rawValue, planName: account.planName, windows: account.windows.map {
+        let quotas = QuotaMenuData.trackedGroups(snapshot: self, settings: settings).flatMap(\.rows).map { row in
+            let account = row.status
+            return UsageWidgetAccount(provider: account.provider.rawValue, planName: account.planName, windows: account.windows.map {
                 UsageWidgetWindow(name: $0.name, usedPercent: $0.usedPercent, resetsAt: $0.resetsAt,
                                   remainingAmount: $0.remainingAmount, limitAmount: $0.limitAmount, unit: $0.unit)
-            }, checkedAt: account.checkedAt)
+            }, checkedAt: account.checkedAt, accountName: row.label)
         }
         return UsageWidgetSnapshot(generatedAt: now, days: days, models: models, accounts: quotas,
-                                   glass: settings.appearance(for: .widgets) == .glass, language: settings.language.locale.identifier)
+                                   glass: settings.appearance(for: .widgets) == .glass,
+                                   darkAppearance: settings.theme?.prefersDark, language: settings.language.locale.identifier)
     }
 }

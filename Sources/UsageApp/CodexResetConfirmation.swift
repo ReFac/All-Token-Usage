@@ -27,8 +27,8 @@ extension UsageAppModel {
         do {
             let review = try await prepareCodexReset(profileID: account.profileID)
             pending = review.id
-            let target = review.account.label == "System default"
-                ? language.text("System default", "系统默认") : review.account.label
+            let target = snapshot.accountTitle(for: .codex, profileID: review.account.profileID,
+                                               settings: settings, language: language)
             let credits = review.account.availableCredits.map { CodexResetPresentation.credits($0, language: language) }
                 ?? language.text("Available reset credits unavailable", "暂无法读取可用重置额度")
             let expiry = CodexResetPresentation.expiry(review.account, language: language)

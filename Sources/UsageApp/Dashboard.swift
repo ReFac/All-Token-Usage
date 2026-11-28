@@ -289,6 +289,9 @@ struct DashboardView: View {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: compact ? 10 : 18) {
                     Text(heading).font(.system(size: 29, weight: .semibold))
+                    if let provider, origin.includes(nil) {
+                        AccountNamesView(model: model, provider: provider)
+                    }
                     if window == .custom, let customRange { dateRangeSummary(customRange) }
                     if display.enabled {
                         if widgetQuotaOpen != nil, !layout.visibleSections(in: layoutScope).contains(.subscriptionQuota) {
@@ -495,10 +498,10 @@ struct DashboardView: View {
     @ViewBuilder
     private var subscriptionQuota: some View {
         if origin.includes(nil) {
-            let accounts = model.settings.trackedQuotaAccounts(in: model.snapshot.accounts)
+            let groups = QuotaMenuData.trackedGroups(snapshot: model.snapshot, settings: model.settings)
             DashboardQuotaPanel(
-                accounts: accounts.filter { provider == nil || $0.provider == provider },
-                language: l,
+                model: model,
+                accounts: groups.filter { provider == nil || $0.provider == provider }.flatMap(\.rows),
                 measure: Binding(get: { model.settings.menuBar.measure }, set: { value in
                     model.modifySettings { $0.menuBar.measure = value }
                 })
@@ -564,14 +567,20 @@ struct DashboardView: View {
             }
             LazyVGrid(columns: metricColumns(2), spacing: 10) {
                 ForEach(sources) { source in
-                    Button {
-                        provider = source.provider
-                    } label: {
-                        providerCard(source, maximum: maximum)
+                    VStack(alignment: .leading, spacing: 9) {
+                        Button {
+                            provider = source.provider
+                        } label: {
+                            providerCard(source, maximum: maximum)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityHint(l.text("Opens the CLI overview", "打开该 CLI 的概览"))
+                        .contextMenu { ProviderMoveActions(provider: source.provider, peers: usageProviders, model: model) }
+                        if origin.includes(nil) {
+                            AccountNamesView(model: model, provider: source.provider)
+                        }
                     }
-                    .buttonStyle(.plain)
-                    .accessibilityHint(l.text("Opens the CLI overview", "打开该 CLI 的概览"))
-                    .contextMenu { ProviderMoveActions(provider: source.provider, peers: usageProviders, model: model) }
+                    .dashboardPanel(inset: 12)
                     .providerOrderTarget(source.provider, peers: usageProviders, model: model)
                 }
             }
@@ -612,7 +621,6 @@ struct DashboardView: View {
                 .accessibilityHidden(true)
         }
         .font(.caption.monospacedDigit())
-        .dashboardPanel(inset: 12)
         .contentShape(RoundedRectangle(cornerRadius: 12))
     }
 

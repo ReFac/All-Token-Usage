@@ -69,7 +69,9 @@ private struct NativeAccountCard: View {
                 .font(.caption).foregroundStyle(.secondary)
 
             systemRow
-            ForEach(profiles, id: \.id) { profile in profileRow(profile) }
+            ForEach(Array(profiles.enumerated()), id: \.element.id) { index, profile in
+                profileRow(profile, position: index + 1)
+            }
 
             HStack {
                 Button(l.text("Copy launch command", "复制启动命令"), systemImage: "doc.on.doc") {
@@ -107,6 +109,7 @@ private struct NativeAccountCard: View {
         .dashboardPanel()
         .onAppear(perform: loadProfiles)
         .onChange(of: account?.checkedAt) { loadProfiles() }
+        .onChange(of: model.snapshot.accountProfiles[provider]) { loadProfiles() }
         .sheet(isPresented: $adding) {
             AddProfileSheet(provider: provider, language: l) { name, method in
                 try AccountProfiles.add(provider, name: name, method: method)
@@ -148,34 +151,48 @@ private struct NativeAccountCard: View {
     }
 
     private var systemRow: some View {
-        HStack(spacing: 8) {
+        let signedIn = hasIdentity(nil)
+        let name = signedIn ? accountTitle(nil) : provider.name
+        let rename = signedIn && showsAccountNames
+        return HStack(spacing: 8) {
             Image(systemName: "desktopcomputer").font(.caption).foregroundStyle(.secondary)
             VStack(alignment: .leading, spacing: 4) {
-                Text(l.text("System default", "系统默认")).fontWeight(.medium)
+                accountLabel(name, profileID: nil, canRename: rename)
                 Text(provider == .cursor
-                    ? l.text("Use agent login for device sign-in. A Cursor CLI API key is separate from dashboard access.",
-                             "使用 agent login 登录设备。Cursor CLI 的 API 密钥与用量面板访问分开。")
-                    : l.text("The provider manages this Mac's CLI sign-in.", "这台 Mac 上的 CLI 登录由服务商管理。"))
+                    ? l.text("System sign-in uses agent login. Dashboard and CLI API key access are configured separately.",
+                             "系统登录使用 agent login。用量面板访问与 CLI API 密钥分别配置。")
+                    : l.text("System sign-in for this Mac.", "此 Mac 的系统登录。"))
                     .font(.caption).foregroundStyle(.secondary)
             }
             Spacer()
             if activeID == nil { selectedLabel }
-            else { Button(l.text("Use", "使用")) { requestSelection(nil, name: l.text("System default", "系统默认")) } }
+            else { Button(l.text("Use", "使用")) { requestSelection(nil, name: name) } }
         }
         .accountRow(active: activeID == nil)
+        .accountRenameMenu(model: model, provider: provider, profileID: nil, name: name, enabled: rename)
     }
 
-    private func profileRow(_ profile: AccountProfile) -> some View {
-        HStack(spacing: 8) {
+    private func profileRow(_ profile: AccountProfile, position: Int) -> some View {
+        let signedIn = hasIdentity(profile.id)
+        let pending = profiles.count == 1 ? l.text("Sign-in pending", "等待登录")
+            : l.text("Profile \(position) · Sign-in pending", "账户配置 \(position) · 等待登录")
+        let name = signedIn ? accountTitle(profile.id) : pending
+        let rename = signedIn && showsAccountNames
+        return HStack(spacing: 8) {
             Image(systemName: "person.crop.circle").font(.caption).foregroundStyle(.secondary)
             VStack(alignment: .leading, spacing: 4) {
-                Text(profile.name).fontWeight(.medium).lineLimit(1)
+                accountLabel(name, profileID: profile.id, canRename: rename)
                 Text(profile.loginMethod.title(l, provider: provider)).font(.caption).foregroundStyle(.secondary)
             }
             Spacer()
             if activeID == profile.id { selectedLabel }
-            else { Button(l.text("Use", "使用")) { requestSelection(profile.id, name: profile.name) } }
+            else { Button(l.text("Use", "使用")) { requestSelection(profile.id, name: name) } }
             Menu {
+                if rename {
+                    Button(l.text("Rename account", "重命名账户"), systemImage: "pencil") {
+                        model.renameAccount(provider: provider, profileID: profile.id, name: name)
+                    }
+                }
                 Button(l.text("Sign in in Terminal", "在终端中登录")) { openLogin(profile) }
                 Button(l.text("Copy sign-in command", "复制登录命令")) { copyLogin(profile) }
                 Divider()
@@ -189,6 +206,27 @@ private struct NativeAccountCard: View {
             .fixedSize().menuStyle(.borderlessButton)
         }
         .accountRow(active: activeID == profile.id)
+        .accountRenameMenu(model: model, provider: provider, profileID: profile.id, name: name, enabled: rename)
+    }
+
+    private var showsAccountNames: Bool { model.snapshot.showsAccountNames(for: provider) }
+
+    private func hasIdentity(_ profileID: String?) -> Bool {
+        model.snapshot.accountIdentities[provider]?.contains { $0.profileID == profileID } == true
+    }
+
+    private func accountTitle(_ profileID: String?) -> String {
+        model.snapshot.accountTitle(for: provider, profileID: profileID, settings: model.settings, language: l)
+    }
+
+    @ViewBuilder
+    private func accountLabel(_ name: String, profileID: String?, canRename: Bool) -> some View {
+        if canRename {
+            AccountRenameButton(model: model, provider: provider, profileID: profileID, name: name)
+                .font(.body.weight(.medium))
+        } else {
+            Text(name).fontWeight(.medium).lineLimit(1)
+        }
     }
 
     private var selectedLabel: some View {
@@ -361,6 +399,7 @@ private struct PlanAccountCard: View {
                 Button(l.text("Refresh quota", "刷新配额"), systemImage: "arrow.clockwise") { model.refreshQuota(provider) }
                     .disabled(model.isRefreshing)
             }
+            AccountNamesView(model: model, provider: provider)
 
             Picker(l.text("Quota authentication", "配额认证方式"), selection: $authentication) {
                 Text(l.text("Automatic", "自动")).tag(PlanAuthentication.automatic)

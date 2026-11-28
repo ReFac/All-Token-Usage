@@ -123,6 +123,7 @@ private struct QuotaFlyoutContent: View {
     let close: () -> Void
     let reset: (() -> Void)?
     let activate: (() -> Void)?
+    let rename: (() -> Void)?
     @Environment(\.appPalette) private var palette
 
     var body: some View {
@@ -131,7 +132,16 @@ private struct QuotaFlyoutContent: View {
             HStack(spacing: 9) {
                 ProviderMark(provider: account.provider, size: 26)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(row.label ?? account.provider.name).font(.headline).lineLimit(1)
+                    let title = row.label ?? account.provider.name
+                    if let rename {
+                        Button(action: rename) {
+                            Label(title, systemImage: "pencil").font(.headline).lineLimit(1)
+                        }
+                        .buttonStyle(.borderless)
+                        .help(language.text("Rename account…", "重命名账户…"))
+                    } else {
+                        Text(title).font(.headline).lineLimit(1)
+                    }
                     let detail = [row.label == nil ? nil : account.provider.name, account.planName]
                         .compactMap { $0 }.filter { !$0.isEmpty }
                     if !detail.isEmpty {
@@ -204,7 +214,7 @@ final class QuotaFlyout {
     func show(
         at view: NSView, account: QuotaMenuAccount, language: AppLanguage, measure: MenuBarMeasure, now: Date,
         colorScheme: ColorScheme, logoStyle: ProviderLogoStyle, surface: SurfaceAppearance = .standard, close: @escaping () -> Void,
-        reset: (() -> Void)?, activate: (() -> Void)?
+        reset: (() -> Void)?, activate: (() -> Void)?, rename: (() -> Void)?
     ) {
         guard let parent = view.window, let screen = parent.screen ?? NSScreen.main else { return }
         if anchor !== view {
@@ -217,7 +227,7 @@ final class QuotaFlyout {
         let height = min(420, visible.height, CGFloat(82 + 72 * account.status.windows.count + extra))
         let size = NSSize(width: min(286, visible.width), height: height)
         let body = QuotaFlyoutContent(row: account, language: language, measure: measure, now: now, size: size,
-                                      close: close, reset: reset, activate: activate)
+                                      close: close, reset: reset, activate: activate, rename: rename)
             .environment(\.providerLogoStyle, logoStyle)
             .environment(\.usageSurfaceStyle, surface)
             .environment(\.colorScheme, colorScheme)

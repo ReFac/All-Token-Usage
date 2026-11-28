@@ -233,14 +233,28 @@ private struct SourceCard: View {
                 CursorCaptureGuide(model: model, executablePath: account?.executablePath, installationChecked: account != nil)
             }
             if supportsQuota {
+                let rows = QuotaMenuData.rows(for: provider, snapshot: model.snapshot, settings: model.settings)
                 Divider()
                 Text(l.text("Account quota", "账户配额")).font(.subheadline.weight(.medium))
-                if let account, !account.windows.isEmpty {
-                    ForEach(account.windows) { window in quota(window) }
+                if !rows.isEmpty {
+                    ForEach(rows) { row in
+                        if let name = row.label {
+                            if row.canRename {
+                                AccountRenameButton(model: model, provider: provider, profileID: row.profileID, name: name)
+                                    .font(.caption.weight(.medium))
+                            } else {
+                                Text(name).font(.caption.weight(.medium))
+                            }
+                        }
+                        ForEach(row.status.windows) { window in quota(window) }
+                    }
                 } else {
                     Text(account?.message.map(l.accountNote) ?? l.text("Waiting for first check", "等待首次检测"))
                         .foregroundStyle(.secondary).font(.caption)
                 }
+                AccountNamesView(model: model, provider: provider, excluding: Set(rows.map { $0.profileID ?? "default" }))
+            } else {
+                AccountNamesView(model: model, provider: provider)
             }
             if provider == .cursor, account?.message == "Allow Cursor sign-in access to load account quota." {
                 Button(l.text("Use Cursor sign-in…", "使用 Cursor 登录状态…")) {

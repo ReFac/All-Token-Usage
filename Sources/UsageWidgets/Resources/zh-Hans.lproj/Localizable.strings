@@ -10,7 +10,7 @@
 "Purple" = "紫色";
 "Pink" = "粉色";
 "Appearance" = "外观";
-"System" = "跟随系统";
+"Use app theme" = "跟随应用主题";
 "Light" = "浅色";
 "Dark" = "深色";
 "CLI" = "CLI";

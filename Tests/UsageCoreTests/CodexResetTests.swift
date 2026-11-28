@@ -33,6 +33,8 @@ import Testing
     let snapshot = try await engine.tick(force: true, provider: .codex, fetch: .quota, checkPricing: false)
     #expect(snapshot.codexAccounts.map(\.availableCredits) == [1, 3])
     #expect(snapshot.codexAccounts.map(\.label) == ["f•••@•••", "Fixture renamed"])
+    #expect(snapshot.accountTitle(for: .codex, profileID: nil, settings: snapshot.settings, language: .english) == "fixture-private")
+    #expect(snapshot.accountTitle(for: .codex, profileID: profile.id, settings: snapshot.settings, language: .english) == "Fixture renamed")
     #expect(snapshot.codexAccounts.map(\.isSelected) == [false, true])
     #expect(snapshot.codexAccounts.last?.nextCreditExpiry?.timeIntervalSince1970 == 1_800_000_900)
     #expect(snapshot.codexAccounts.last?.resetCredits?.last?.expiryReported == true)

@@ -111,13 +111,60 @@ import Testing
     snapshot.accounts = [AccountStatus(provider: .codex, executablePath: "/sensitive-executable", windows: [
         QuotaWindow(name: "Five-hour limit", usedPercent: 25, resetsAt: now.addingTimeInterval(3600)),
     ], checkedAt: now, message: "sensitive-diagnostic", planName: "Plus")]
+    try snapshot.settings.setQuotaAccountAlias("Personal", for: .codex, profileID: nil)
     let widget = snapshot.widgetSnapshot(now: now, calendar: calendar)
     #expect(widget.days.map(\.total) == [5])
     #expect(widget.days.map(\.conversationCount) == [1])
     #expect(widget.models.map(\.model) == ["measured-model"])
     #expect(widget.accounts.first?.windows.first?.remainingPercent == 75)
+    #expect(widget.accounts.first?.accountName == nil)
     let encoded = String(decoding: try JSONEncoder().encode(widget), as: UTF8.self)
     #expect(!encoded.contains("sensitive"))
     #expect(!encoded.contains("remote"))
     #expect(!encoded.contains("outside-window"))
+    #expect(!encoded.contains("Personal"))
+}
+
+@Test func widgetPlanNamesFollowMultipleAccountsAndAliases() throws {
+    let id = UUID().uuidString
+    let account = AccountStatus(provider: .codex, executablePath: nil, windows: [
+        QuotaWindow(name: "Weekly limit", usedPercent: 25, resetsAt: nil),
+    ], checkedAt: nil, message: nil)
+    var snapshot = UsageSnapshot()
+    snapshot.accountIdentities[.codex] = [
+        UsageAccountIdentity(provider: .codex, profileID: nil, isSelected: true, profileName: nil, loginName: "Personal"),
+        UsageAccountIdentity(provider: .codex, profileID: id, isSelected: false, profileName: "Work", loginName: nil),
+    ]
+    snapshot.codexAccounts = [
+        CodexAccountQuota(profileID: nil, label: "Personal", status: account, isSelected: true),
+        CodexAccountQuota(profileID: id, label: "Work", status: account, isSelected: false),
+    ]
+    try snapshot.settings.setQuotaAccountAlias("Studio", for: .codex, profileID: id)
+    #expect(snapshot.widgetSnapshot().accounts.compactMap(\.accountName) == ["Personal", "Studio"])
+}
+
+@Test func themeInheritancePreservesIndependentSurfaceOverridesAndWidgetBrightness() throws {
+    var snapshot = UsageSnapshot()
+    #expect(snapshot.settings.appearance(for: .widgets) == .standard)
+    snapshot.settings.setAppearance(.glass, for: .menu)
+    snapshot.settings.theme = .dark
+    #expect(snapshot.settings.appearance(for: .menu) == .glass)
+    #expect(snapshot.widgetSnapshot().darkAppearance == true)
+
+    snapshot.settings.theme = .glass
+    #expect(snapshot.settings.appearance(for: .app) == .glass)
+    #expect(snapshot.widgetSnapshot().glass == true)
+    #expect(snapshot.widgetSnapshot().darkAppearance == nil)
+    snapshot.settings.setAppearance(.standard, for: .widgets)
+
+    snapshot.settings = try JSONDecoder().decode(AppSettings.self, from: JSONEncoder().encode(snapshot.settings))
+    #expect(snapshot.widgetSnapshot().glass == false)
+    #expect(snapshot.settings.appearance(for: .app) == .glass)
+    snapshot.settings.setAppearance(nil, for: .widgets)
+    #expect(snapshot.widgetSnapshot().glass == true)
+
+    snapshot.settings.theme = .light
+    #expect(snapshot.settings.appearance(for: .app) == .standard)
+    #expect(snapshot.settings.appearance(for: .menu) == .glass)
+    #expect(snapshot.widgetSnapshot().darkAppearance == false)
 }

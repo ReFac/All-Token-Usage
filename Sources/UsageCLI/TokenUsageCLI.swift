@@ -647,7 +647,7 @@ private struct Terminal {
             update = { $0.language = selected }
         case "theme":
             guard arguments.count == 2, let theme = DisplayTheme(rawValue: arguments[1].lowercased()) else {
-                throw failure("Theme must be system, light, or dark.", "主题必须为 system、light 或 dark。")
+                throw failure("Choose dark, light, glass, or system.", "请选择 dark、light、glass 或 system。")
             }
             update = { $0.theme = theme }
         case "logo-style":
@@ -693,8 +693,9 @@ private struct Terminal {
             guard arguments.count == 2, let layout = MenuBarDensity(rawValue: arguments[1]) else { throw settingsUsage() }
             update = { $0.menuBar.density = layout }
         case "surface":
-            guard arguments.count == 3, let surface = UsageSurface(rawValue: arguments[1]),
-                  let style = SurfaceAppearance(rawValue: arguments[2]) else { throw settingsUsage() }
+            guard arguments.count == 3, let surface = UsageSurface(rawValue: arguments[1]) else { throw settingsUsage() }
+            let style = SurfaceAppearance(rawValue: arguments[2])
+            guard style != nil || arguments[2] == "theme" else { throw settingsUsage() }
             update = { $0.setAppearance(style, for: surface) }
         case "menu-account-labels":
             guard arguments.count == 2 else { throw settingsUsage() }
@@ -1073,7 +1074,7 @@ private struct Terminal {
         \(language.text("Shared settings", "共享设置"))
           token-usage settings [--json]
           token-usage settings language system|en|zh-CN
-          token-usage settings theme system|light|dark
+          token-usage settings theme dark|light|glass|system
           token-usage settings logo-style official|monochrome
           token-usage settings claude-switch ask|nextLaunch
           token-usage settings polling PROVIDER|all usage|quota|both MINUTES|off|default
@@ -1089,7 +1090,7 @@ private struct Terminal {
           token-usage settings menu-token-host all|local|remote:SSH_HOST
           token-usage settings menu-token-sections cards,heatmap,trend,models|all
           token-usage settings menu-trend day|week|month|total
-          token-usage settings surface app|menu|widgets standard|glass
+          token-usage settings surface app|menu|widgets theme|standard|glass
           token-usage settings model-columns FIELD,FIELD,…|default
           token-usage settings menu-custom-order ID,ID,…|default
           token-usage settings menu-order configured|mostUsed|nearestReset|name

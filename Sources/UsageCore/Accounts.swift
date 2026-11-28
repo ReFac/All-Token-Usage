@@ -226,7 +226,9 @@ enum AccountProbe {
         let resetCredits: [CodexResetCreditDetail]?
         let ordinaryUsageAllowed: Bool?
         let maskedLogin: String?
+        let loginName: String?
         let fingerprint: String?
+        let authenticated: Bool?
     }
 
     static func parseCodexAccount(limits: JSONObject?, identity: JSONObject?) -> CodexAccountReading {
@@ -248,6 +250,8 @@ enum AccountProbe {
         let meteredID = credential(limits?["accountId"] as? String)
         let email = credential(account?["email"] as? String)
         let login = email?.first.flatMap { $0.isLetter || $0.isNumber ? String($0) + "•••@•••" : nil }
+        let name = UsageAccountIdentity.safeName(account?["displayName"])
+            ?? email?.split(separator: "@", maxSplits: 1).first.flatMap { UsageAccountIdentity.safeName(String($0)) }
         let fingerprint: String?
         if account?["type"] as? String == "chatgpt", let workspace = meteredID ?? accountID,
            accountID == nil || meteredID == nil || accountID == meteredID,
@@ -257,7 +261,8 @@ enum AccountProbe {
         } else { fingerprint = nil }
         return CodexAccountReading(windows: limits.map(parseCodex) ?? [], plan: plan, credits: credits, resetCredits: details,
                                    ordinaryUsageAllowed: limits?["ordinaryUsageAllowed"] as? Bool,
-                                   maskedLogin: login, fingerprint: fingerprint)
+                                   maskedLogin: login, loginName: name, fingerprint: fingerprint,
+                                   authenticated: identity.map { _ in account != nil })
     }
 
     static func checkCodexAccount(executable: URL?, profileID: String?, environment: [String: String], checkedAt: Date) async -> CodexAccountQuota {
@@ -271,7 +276,8 @@ enum AccountProbe {
                 return CodexAccountQuota(profileID: profileID, label: account.maskedLogin ?? "System default", status: status,
                                          availableCredits: account.credits, resetCredits: account.resetCredits,
                                          ordinaryUsageAllowed: account.ordinaryUsageAllowed,
-                                         isSelected: false, maskedLogin: account.maskedLogin, accountFingerprint: account.fingerprint)
+                                         isSelected: false, maskedLogin: account.maskedLogin, accountFingerprint: account.fingerprint,
+                                         authenticated: account.authenticated, loginName: account.loginName)
             } catch {
                 message = "The provider did not return account quota. Check your sign-in or API key."
             }

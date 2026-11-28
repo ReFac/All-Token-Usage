@@ -12,12 +12,16 @@ public enum SurfaceAppearance: String, CaseIterable, Identifiable, Codable, Send
 
 public extension AppSettings {
     func appearance(for surface: UsageSurface) -> SurfaceAppearance {
-        surfaceAppearance?[surface.rawValue] ?? .standard
+        appearanceOverride(for: surface) ?? (theme == .glass ? .glass : .standard)
     }
 
-    mutating func setAppearance(_ appearance: SurfaceAppearance, for surface: UsageSurface) {
+    func appearanceOverride(for surface: UsageSurface) -> SurfaceAppearance? {
+        surfaceAppearance?[surface.rawValue]
+    }
+
+    mutating func setAppearance(_ appearance: SurfaceAppearance?, for surface: UsageSurface) {
         var values = surfaceAppearance ?? [:]
-        values[surface.rawValue] = appearance == .standard ? nil : appearance
+        values[surface.rawValue] = appearance
         surfaceAppearance = values.isEmpty ? nil : values
     }
 }

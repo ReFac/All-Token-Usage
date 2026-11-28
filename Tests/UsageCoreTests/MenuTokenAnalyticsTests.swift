@@ -135,7 +135,7 @@ import Testing
     #expect(QuotaMenuData.statusAccounts(groups, showingMultiple: false).map(\.status.provider) == [.cursor])
     let labels = QuotaMenuData.statusAccounts(groups, showingMultiple: true)
     #expect(labels.map(\.status.provider) == [.cursor, .codex])
-    #expect(labels.map(\.label) == ["Cursor Team", "c•••@example.test"])
+    #expect(labels.allSatisfy { $0.label == nil && !$0.canRename })
     settings.menuBar.order = .mostUsed
     #expect(QuotaMenuData.groups(snapshot: snapshot, settings: settings, now: now).map(\.id) == [.codex, .cursor])
 
@@ -144,11 +144,17 @@ import Testing
         CodexAccountQuota(profileID: nil, label: "System default", status: codex, isSelected: false),
         CodexAccountQuota(profileID: codexTeam, label: "Project", status: codex, isSelected: true, profileName: "Project"),
     ]
+    snapshot.accountIdentities[.codex] = [
+        UsageAccountIdentity(provider: .codex, profileID: nil, isSelected: false, profileName: nil, loginName: "casey"),
+        UsageAccountIdentity(provider: .codex, profileID: codexTeam, isSelected: true, profileName: "Project", loginName: nil),
+    ]
     let ordered = QuotaMenuData.groups(snapshot: snapshot, settings: settings, now: now)
     #expect(QuotaMenuData.statusAccounts(ordered, showingMultiple: true).map(\.id)
             == ["codex:" + codexTeam, "codex:default", "cursor:"])
+    #expect(QuotaMenuData.statusAccounts(ordered, showingMultiple: true).map(\.label) == ["Project", "casey", nil])
     settings.setPollingInterval(nil, kind: .quota, for: .cursor)
     #expect(QuotaMenuData.groups(snapshot: snapshot, settings: settings, now: now).map(\.id) == [.codex])
+    #expect(QuotaMenuData.rows(for: .cursor, snapshot: snapshot, settings: settings).count == 1)
     settings.menuBar.showsPlanQuota = false
     #expect(QuotaMenuData.groups(snapshot: snapshot, settings: settings, now: now).isEmpty)
 }
@@ -159,12 +165,36 @@ import Testing
     let paths = AppPaths(home: home, dataDirectory: home)
     let engine = UsageEngine(paths: paths, environment: [:])
     let named = try AccountProfiles.add(.cursor, name: "Engineering", paths: paths)
+    let other = try AccountProfiles.add(.cursor, name: "Personal", paths: paths)
     try AccountProfiles.select(named.id, provider: .cursor, paths: paths)
     var snapshot = try await engine.load()
     #expect(snapshot.activeAccountProfiles[.cursor]?.id == named.id)
-    snapshot.accounts = [AccountStatus(provider: .cursor, executablePath: nil, windows: [
-        QuotaWindow(name: "Plan", usedPercent: 10, resetsAt: nil),
-    ], checkedAt: nil, message: nil)]
+    #expect(snapshot.accountProfiles[.cursor]?.count == 2)
+    #expect(snapshot.accountIdentities[.cursor]?.isEmpty != false)
+
+    let store = try PlanCredentials.securedStore(paths)
+    _ = try store.mutate("profile-api-keys.json", default: [String: String]()) { $0[named.id] = "fixture-key-a" }
+    snapshot = try await engine.load()
+    #expect(snapshot.accountIdentities[.cursor]?.map(\.id) == [named.id])
+    #expect(snapshot.accountTitle(for: .cursor, profileID: named.id, settings: .init(), language: .english) == "Cursor")
+
+    _ = try store.mutate("profile-api-keys.json", default: [String: String]()) { $0[other.id] = "fixture-key-b" }
+    // The account reader labels a cached quota only when its owner matches the selected profile.
+    let observationFile = home.appending(path: "observations.json")
+    func cacheQuota(owner: String?) throws {
+        try JSONSerialization.data(withJSONObject: [
+            "sources": [:], "remoteStatus": [:], "accountSelection": owner.map { ["cursor": $0] } ?? [:],
+            "accounts": [
+                "cursor": ["provider": "cursor", "windows": [["name": "Plan", "usedPercent": 10]]],
+            ],
+        ]).write(to: observationFile)
+    }
+    try cacheQuota(owner: nil)
+    snapshot = try await engine.load()
+    #expect(snapshot.showsAccountNames(for: .cursor))
+    #expect(QuotaMenuData.rows(for: .cursor, snapshot: snapshot, settings: .init()).isEmpty)
+    try cacheQuota(owner: named.id)
+    snapshot = try await engine.load()
     let now = Date()
 
     let before = AppSettings()
@@ -186,8 +216,11 @@ import Testing
 
     try settings.setQuotaAccountAlias(nil, for: .cursor, profileID: named.id)
     #expect(QuotaMenuData.groups(snapshot: snapshot, settings: settings, now: now).first?.preferred?.label == "Engineering")
-    snapshot.activeAccountProfiles = [:]
+    try AccountProfiles.select(nil, provider: .cursor, paths: paths)
+    try cacheQuota(owner: nil)
+    snapshot = try await engine.load()
     #expect(QuotaMenuData.groups(snapshot: snapshot, settings: settings, now: now).first?.preferred?.label == "Default alias")
     try settings.setQuotaAccountAlias(nil, for: .cursor, profileID: nil)
-    #expect(QuotaMenuData.groups(snapshot: snapshot, settings: settings, now: now).first?.preferred?.label == nil)
+    settings.language = .simplifiedChinese
+    #expect(QuotaMenuData.groups(snapshot: snapshot, settings: settings, now: now).first?.preferred?.label == "系统默认")
 }

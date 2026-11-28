@@ -4,14 +4,15 @@ import UsageCore
 
 struct AppPalette {
     let colorScheme: ColorScheme
+    var translucentSidebar = false
 
     var isDark: Bool { colorScheme == .dark }
     var canvas: Color { isDark ? Color(rgb: 0x1F1F1F) : Color(nsColor: .windowBackgroundColor) }
-    var sidebar: Color { isDark ? Color(rgb: 0x181818) : .clear }
-    var panel: Color { isDark ? Color(rgb: 0x252525) : Color(nsColor: .controlBackgroundColor) }
-    var border: Color { isDark ? Color(rgb: 0x363636) : Color.primary.opacity(0.10) }
-    var accent: Color { isDark ? Color(rgb: 0x3794FF) : .accentColor }
-    var logoBackground: Color { isDark ? Color(rgb: 0x2F2F2F) : Color.primary.opacity(0.05) }
+    var sidebar: Color { isDark && !translucentSidebar ? Color(rgb: 0x181818) : .clear }
+    var panel: Color { isDark ? Color(rgb: 0x202020) : Color(nsColor: .controlBackgroundColor) }
+    var border: Color { isDark ? Color(rgb: 0x2B2B2B) : Color.primary.opacity(0.10) }
+    var accent: Color { isDark ? Color(rgb: 0x0078D4) : .accentColor }
+    var logoBackground: Color { isDark ? Color(rgb: 0x2B2B2B) : Color.primary.opacity(0.05) }
 }
 
 private extension Color {
@@ -27,7 +28,9 @@ private extension Color {
 extension EnvironmentValues {
     @Entry var providerLogoStyle: ProviderLogoStyle = .official
 
-    var appPalette: AppPalette { AppPalette(colorScheme: colorScheme) }
+    var appPalette: AppPalette {
+        AppPalette(colorScheme: colorScheme, translucentSidebar: usageSurfaceStyle == .glass && !accessibilityReduceTransparency)
+    }
 }
 
 struct ProviderMark: View {

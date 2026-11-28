@@ -2,7 +2,7 @@
 
 [简体中文](README.zh-CN.md)
 
-A local macOS dashboard and Terminal tool for tracking AI CLI token usage by conversation and model. The desktop and Terminal editions share the same usage history, settings, prices, and SSH hosts. The interface defaults to English and also supports Simplified Chinese. Choose Light, Dark, or Match macOS in Appearance.
+A local macOS dashboard and Terminal tool for tracking AI CLI token usage by conversation and model. The desktop and Terminal editions share the same usage history, settings, prices, and SSH hosts. The interface defaults to English and also supports Simplified Chinese. Choose Dark, Light, or Liquid Glass in Appearance.
 
 ## Install
 
@@ -71,7 +71,7 @@ Choose **Plans** or **Tokens** at the top of the menu. Plans shows tracked accou
 
 In **Models → Columns**, choose any of the available token, cache, cost and activity columns. Click the same heading three times to cycle through descending, ascending and the original order. Use **Period → Custom** to set an exact interval.
 
-In **Settings → Appearance**, choose the material independently for the window, menu and widgets. Right-click the Mac desktop and select **Edit Widgets → CLIs Token Usage** to add Token Totals, Activity Calendar, Usage Overview, Top Models or Account Quota. Right-click an added widget to edit its options. WidgetKit schedules refreshes from the app’s last local reading.
+In **Settings → Appearance**, set the material of the window, menu and widgets independently. Each can inherit the theme or use its own material. Right-click the Mac desktop and select **Edit Widgets → CLIs Token Usage** to add Token Totals, Activity Calendar, Usage Overview, Top Models or Account Quota. Right-click an added widget to edit its options. WidgetKit schedules refreshes from the app’s last local reading.
 
 The current macOS release uses ad hoc signing. The system registered the widget extension during testing, but its five layouts have not been verified in the desktop gallery. On systems that omit the extension from the gallery, a Developer ID–signed build is needed for further verification.
 

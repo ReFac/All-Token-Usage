@@ -5,12 +5,8 @@ struct MenuBarSettingsView: View {
     let model: UsageAppModel
 
     private var l: AppLanguage { model.language }
-    private var nonCodexQuotaAccounts: [AccountStatus] {
-        let accounts = model.settings.trackedQuotaAccounts(in: model.snapshot.accounts)
-            .filter { $0.provider != .codex }
-        return model.settings.orderedMenuBarProviders.compactMap { provider in
-            accounts.first { $0.provider == provider }
-        }
+    private var namedProviders: [Provider] {
+        model.settings.orderedMenuBarProviders.filter { model.snapshot.showsAccountNames(for: $0) }
     }
 
     var body: some View {
@@ -88,26 +84,22 @@ struct MenuBarSettingsView: View {
             }
             .dashboardPanel()
 
-            if !model.snapshot.codexAccounts.isEmpty {
+            if !namedProviders.isEmpty {
                 VStack(alignment: .leading, spacing: 10) {
-                    Text(l.text("Codex account labels", "Codex 账户标签")).font(.headline)
-                    Text(l.text("Aliases distinguish your Codex accounts in the menu bar.", "使用别名在菜单栏中区分 Codex 账户。"))
-                        .font(.caption).foregroundStyle(.secondary)
-                    ForEach(model.snapshot.codexAccounts) { account in
-                        let label = account.label == "System default" ? l.text("System default", "系统默认") : account.label
-                        QuotaAliasEditor(model: model, provider: .codex, profileID: account.profileID, label: label)
-                    }
-                }
-                .dashboardPanel()
-            }
-            if !nonCodexQuotaAccounts.isEmpty {
-                VStack(alignment: .leading, spacing: 10) {
-                    Text(l.text("Other quota account labels", "其他配额账户标签")).font(.headline)
-                    ForEach(nonCodexQuotaAccounts) { account in
-                        let profile = model.snapshot.activeAccountProfiles[account.provider]
-                        let label = [account.provider.name, profile?.name].compactMap { $0 }.joined(separator: " · ")
-                        QuotaAliasEditor(model: model, provider: account.provider, profileID: profile?.id, label: label)
-                            .id(profile?.id ?? account.provider.rawValue)
+                    Text(l.text("Account display names", "账户显示名称")).font(.headline)
+                    ForEach(namedProviders) { provider in
+                        ForEach(model.snapshot.accountIdentities[provider] ?? []) { account in
+                            HStack(spacing: 8) {
+                                ProviderMark(provider: provider)
+                                Text(provider.name).foregroundStyle(.secondary)
+                                AccountRenameButton(
+                                    model: model, provider: provider, profileID: account.profileID,
+                                    name: model.snapshot.accountTitle(
+                                        for: provider, profileID: account.profileID, settings: model.settings, language: l
+                                    )
+                                )
+                            }
+                        }
                     }
                 }
                 .dashboardPanel()
@@ -193,49 +185,6 @@ extension MenuBarTab {
         switch self {
         case .plans: l.text("Plans", "套餐")
         case .tokens: l.text("Tokens", "用量")
-        }
-    }
-}
-
-private struct QuotaAliasEditor: View {
-    let model: UsageAppModel
-    let provider: Provider
-    let profileID: String?
-    let label: String
-    @State private var alias = ""
-    @State private var error: String?
-
-    private var l: AppLanguage { model.language }
-    private var saved: String { model.settings.quotaAccountAlias(for: provider, profileID: profileID) ?? "" }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            HStack(spacing: 8) {
-                Text(label).lineLimit(1).frame(width: 116, alignment: .leading)
-                TextField(l.text("Account alias", "账户别名"), text: $alias)
-                    .labelsHidden().onSubmit(save)
-                    .accessibilityLabel(l.text("Alias for \(label)", "\(label) 的别名"))
-                Button(l.text("Save", "保存"), action: save)
-                    .disabled(alias == saved)
-            }
-            if let error { Text(error).font(.caption).foregroundStyle(.secondary) }
-        }
-        .onAppear { alias = saved }
-        .onChange(of: saved) { _, value in alias = value }
-    }
-
-    private func save() {
-        do {
-            var draft = model.settings
-            try draft.setQuotaAccountAlias(alias, for: provider, profileID: profileID)
-            model.modifySettings {
-                $0.codexAccountAliases = draft.codexAccountAliases
-                $0.quotaAccountAliases = draft.quotaAccountAliases
-            }
-            alias = draft.quotaAccountAlias(for: provider, profileID: profileID) ?? ""
-            error = nil
-        } catch {
-            self.error = l.text("Enter an account alias of up to 80 characters.", "请输入不超过 80 个字符的账户别名。")
         }
     }
 }

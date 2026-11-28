@@ -85,22 +85,23 @@ private struct GeneralSettings: View {
                     Text("简体中文").tag(AppLanguage.simplifiedChinese)
                 }
                 .frame(maxWidth: 250)
-                Picker(l.text("Theme", "主题"), selection: Binding(
-                    get: { model.settings.theme ?? .system },
-                    set: { theme in model.modifySettings { $0.theme = theme } }
-                )) {
-                    Text(l.text("Match macOS", "跟随系统")).tag(DisplayTheme.system)
-                    Text(l.text("Light", "浅色")).tag(DisplayTheme.light)
-                    Text(l.text("Dark", "深色")).tag(DisplayTheme.dark)
+                LabeledContent(l.text("Theme", "主题")) {
+                    HStack(spacing: 6) {
+                        themeButton(.dark, title: l.text("Dark", "深色"))
+                            .help(l.text("Uses the VS Code Dark Modern palette.", "采用 VS Code Dark Modern 配色。"))
+                        themeButton(.light, title: l.text("Light", "浅色"))
+                        themeButton(.glass, title: l.text("Liquid Glass", "液态玻璃"))
+                    }
                 }
-                .frame(maxWidth: 250)
+                .frame(maxWidth: 320, alignment: .leading)
                 ForEach(UsageSurface.allCases) { surface in
                     Picker(surfaceTitle(surface), selection: Binding(
-                        get: { model.settings.appearance(for: surface) },
+                        get: { model.settings.appearanceOverride(for: surface) },
                         set: { value in model.modifySettings { $0.setAppearance(value, for: surface) } }
                     )) {
-                        Text(l.text("Standard", "标准")).tag(SurfaceAppearance.standard)
-                        Text(l.text("Liquid Glass", "液态玻璃")).tag(SurfaceAppearance.glass)
+                        Text(l.text("Use theme", "跟随主题")).tag(SurfaceAppearance?.none)
+                        Text(l.text("Standard", "标准")).tag(Optional(SurfaceAppearance.standard))
+                        Text(l.text("Liquid Glass", "液态玻璃")).tag(Optional(SurfaceAppearance.glass))
                     }
                     .frame(maxWidth: 330)
                 }
@@ -163,6 +164,20 @@ private struct GeneralSettings: View {
             .dashboardPanel()
         }
         .onAppear { feed = model.settings.updateManifestURL?.absoluteString ?? "" }
+    }
+
+    private func themeButton(_ theme: DisplayTheme, title: String) -> some View {
+        let selected = model.settings.theme == theme
+        return Button {
+            model.modifySettings { $0.theme = theme }
+        } label: {
+            if selected { Label(title, systemImage: "checkmark") }
+            else { Text(title) }
+        }
+        .buttonStyle(.bordered)
+        .controlSize(.small)
+        .fixedSize()
+        .accessibilityAddTraits(selected ? .isSelected : [])
     }
 
     private func surfaceTitle(_ surface: UsageSurface) -> String {
