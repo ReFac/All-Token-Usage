@@ -4,6 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 import csv
 import datetime as dt
 from decimal import Decimal, InvalidOperation
+from html import unescape
 from html.parser import HTMLParser
 from hashlib import sha256
 import json
@@ -767,6 +768,7 @@ PRICE_SOURCES = [
     {"id": "google", "name": "Google Gemini", "url": "https://aistudio.google.com/docs/pricing.md"},
     {"id": "cursor", "name": "Cursor", "url": "https://cursor.com/docs/models-and-pricing"},
     {"id": "zai", "name": "Z.ai", "url": "https://docs.z.ai/guides/overview/pricing"},
+    {"id": "minimax", "name": "MiniMax", "url": "https://platform.minimax.io/docs/pricing/overview.md"},
     {"id": "moonshot", "name": "Moonshot AI", "url": "https://platform.kimi.ai/docs/pricing/chat"},
 ]
 
@@ -822,15 +824,162 @@ def markdown_tables(text):
     return tables
 
 
+def specialized_rates(text, vendor, tables):
+    """Read the vendor's standard text rates when the page uses tiers or hydrated tables."""
+    def money(value):
+        if type(value) in (int, float) and value >= 0:
+            return [value]
+        if not isinstance(value, str):
+            return []
+        if value.strip().casefold() == "free":
+            return [0]
+        return [float(number) for number in re.findall(r"\$\s*(\d+(?:\.\d+)?)", value)]
+
+    rates = {}
+
+    def add(name, inp, out, read=None, write=None, long=None, minimum=0):
+        if not name or inp is None or out is None:
+            return
+        name = model_id(name)
+        record = dict(vendor=vendor, model=name, input=inp, output=out, minimumInput=minimum)
+        for field, value in (("cacheRead", read), ("cacheWrite", write), ("longCacheWrite", long)):
+            if value is not None:
+                record[field] = value
+        rates.setdefault((name, minimum), record)
+
+    def first_price(value):
+        return next(iter(money(value)), None)
+
+    if vendor == "anthropic":
+        for table in markdown_tables(text):
+            for row in table:
+                if len(row) == 6 and row[0].startswith("Claude "):
+                    name = row[0].split(" (", 1)[0]
+                    match = re.search(r"for prompts over ([0-9,]+) tokens", row[0])
+                    minimum = int(match[1].replace(",", "")) + 1 if match else 0
+                    add(name, first_price(row[1]), first_price(row[5]), first_price(row[4]),
+                        first_price(row[2]), first_price(row[3]), minimum)
+    elif vendor == "moonshot":
+        for name, cells in re.findall(r"\x60(kimi-[a-z0-9.\-]+)\x60\}?\)?,((?:\x60\$[0-9.]+\s*/\s*MTok\x60,?){3,5})", text):
+            add(name, *money(cells))
+    elif vendor == "xai":
+        for table in tables:
+            if not table or not any(cell in ("Short context", "Context") for cell in table[0]):
+                continue
+            for row in table:
+                if len(row) < 5 or not row[0].startswith("grok-"):
+                    continue
+                name = row[0].split()[0]
+                add(name, first_price(row[2]), first_price(row[4]), first_price(row[3]))
+                boundary = re.search(r"(\d+)\s*k\s+tokens", row[0], re.I)
+                if len(row) >= 8 and boundary:
+                    add(name, first_price(row[5]), first_price(row[7]), first_price(row[6]),
+                        minimum=int(boundary[1]) * 1000)
+    elif vendor == "minimax":
+        section = re.search(r"^## LLM\s*$(.*?)(?=^## |\Z)", text, re.M | re.S)
+        if section:
+            for line in section[1].split("[tab] Priority", 1)[0].splitlines():
+                row = line.strip("> |").split("|")
+                label = re.match(r"\s*\*\*(MiniMax-[\w.\-]+)\*\*", row[0])
+                if len(row) != 4 or not label:
+                    continue
+                boundary = re.search(r">\s*(\d+)k\s+input", row[0], re.I)
+                if ">" in row[0] and not boundary:
+                    continue
+                amounts = [money(cell) for cell in row[1:]]
+                if all(amounts):
+                    add(label[1], *(amount[-1] for amount in amounts),
+                        minimum=(int(boundary[1]) * 1000 + 1) if boundary else 0)
+    elif vendor == "openai":
+        def astro(value):
+            if not isinstance(value, list) or len(value) != 2 or type(value[0]) is not int:
+                return value
+            tag, data = value
+            if tag == 1 and isinstance(data, list):
+                return [astro(item) for item in data]
+            if tag == 0 and isinstance(data, dict):
+                return {key: astro(item) for key, item in data.items()}
+            return data
+
+        def openai_rows(rows, cache_write_table):
+            for row in rows:
+                if not isinstance(row, list) or len(row) < 4:
+                    continue
+                label = row[0].get("label") if isinstance(row[0], dict) else row[0]
+                if not isinstance(label, str) or not label.strip():
+                    continue
+                boundary = re.search(r"\(\s*(?:≥|>=)\s*(\d+)K", label, re.I)
+                output, cache = (2, 3) if cache_write_table else (len(row) - 1, 2)
+                add(label.split()[0], first_price(row[1]), first_price(row[output]), first_price(row[cache]),
+                    first_price(row[4 if cache_write_table else 3]) if len(row) >= 5 else None,
+                    first_price(row[5]) if cache_write_table and len(row) >= 6 else None,
+                    minimum=int(boundary[1]) * 1000 if boundary else 0)
+
+        for attr in re.findall(r'\sprops="([^"]+)"', text):
+            if "collapsedLatestRowCount" not in attr and "longContextPrices" not in attr:
+                continue
+            try:
+                props = {key: astro(value) for key, value in json.loads(unescape(attr)).items()}
+            except (ValueError, AttributeError):
+                continue
+            if props.get("tier") == "standard":
+                openai_rows(props.get("rows", []), False)
+            elif "30m write" in props.get("headings", []):
+                for group in props.get("groups", []):
+                    if isinstance(group, dict):
+                        openai_rows(group.get("rows", []), True)
+        if not rates and tables and tables[0] and "output" in " ".join(tables[0][0]).lower():
+            openai_rows(tables[0][1:], "output" in tables[0][0][2].lower() if len(tables[0][0]) >= 4 else False)
+    elif vendor == "google":
+        now = dt.datetime.now(dt.timezone.utc)
+        def effective(cell):
+            amounts = money(cell)
+            if not amounts or re.match(r"\s*\$[0-9.]+\s+(?:per|/)\s+(image|video|audio|second|minute)\b", cell):
+                return None
+            start = re.search(r"starting ([A-Z][a-z]+ \d{1,2}, 20\d{2})", cell)
+            if start and len(amounts) > 1:
+                date = dt.datetime.strptime(start[1], "%B %d, %Y")
+                # Pacific midnight, including hosts without an IANA time zone database.
+                spring = dt.datetime(date.year, 3, 8)
+                spring += dt.timedelta(days=(6 - spring.weekday()) % 7)
+                fall = dt.datetime(date.year, 11, 1)
+                fall += dt.timedelta(days=(6 - fall.weekday()) % 7)
+                utc = date.replace(tzinfo=dt.timezone.utc) + dt.timedelta(hours=7 if spring < date <= fall else 8)
+                return amounts[1] if now >= utc else amounts[0]
+            return amounts[0]
+        for section in unescape(text).split("\n## "):
+            name = re.search(r'id="((?:gemini|gemma)-[^"]+)"', section.partition("\n")[0])
+            standard = re.search(r'{%\s*tab title="Standard"\s*%}(.*?){%\s*/tab\s*%}', section, re.S)
+            table = re.search(r"{%\s*table\s*%}(.*?){%\s*/table\s*%}", standard[1] if standard else section, re.S)
+            if not name or not table or "per 1M tokens in USD" not in table[1]:
+                continue
+            cells = {}
+            for row in re.split(r"\n[ \t]*---", table[1]):
+                fields = re.split(r"(?m)^[ \t]*\* ", row)[1:]
+                if len(fields) >= 3:
+                    cells[fields[0].strip().lower()] = fields[-1].strip()
+            raw = [next((v for k, v in cells.items() if k.startswith(key)), "")
+                   for key in ("input price", "output price", "context caching price")]
+            add(name[1], *(effective(cell) for cell in raw))
+            if all("> 200k" in cell and len(money(cell)) >= 2 for cell in raw[:2]):
+                read = money(raw[2])[1] if "> 200k" in raw[2] and len(money(raw[2])) >= 2 else effective(raw[2])
+                add(name[1], money(raw[0])[1], money(raw[1])[1], read, minimum=200001)
+    return list(rates.values())
+
+
 def parse_price_tables(text, vendor):
     html = PriceTables()
     html.feed(text)
+    if vendor in ("openai", "anthropic", "xai", "google", "moonshot", "minimax"):
+        standard = specialized_rates(text, vendor, html.tables)
+        if standard or vendor == "minimax":
+            return standard
     rates = {}
     for table in [*html.tables, *markdown_tables(text)]:
         if not table:
             continue
         header = [cell.lower() for cell in table[0]]
-        model = next((index for index, item in enumerate(header) if "model" in item), None)
+        model = next((index for index, item in enumerate(header) if "model" in item or item == "name"), None)
         inp = next((index for index, item in enumerate(header) if re.search(r"(^|\s)input", item) and "cach" not in item), None)
         output = next((index for index, item in enumerate(header) if "output" in item), None)
         if None in (model, inp, output):
@@ -842,7 +991,7 @@ def parse_price_tables(text, vendor):
             if len(values) <= max(model, inp, output):
                 continue
             name = model_id(values[model])
-            if not re.search(r"[a-z]", name) or not re.search(r"\d", name):
+            if not re.search(r"[a-z]", name) or name in ("name", "model", "total"):
                 continue
 
             def monetary(column):
@@ -918,7 +1067,8 @@ def price(row, catalog):
     base = re.sub(r"-(?:20\d{2}-\d{2}-\d{2}|20\d{6}|latest)$", "", model)
     vendor = row.get("modelVendor")
     for prefix, vendor_id in (("claude-", "anthropic"), ("gpt-", "openai"), ("grok-", "xai"),
-                              ("gemini-", "google"), ("glm-", "zai"), ("kimi-", "moonshot"), ("composer-", "cursor")):
+                              ("gemini-", "google"), ("glm-", "zai"), ("kimi-", "moonshot"), ("moonshot-", "moonshot"),
+                              ("minimax-", "minimax"), ("composer-", "cursor")):
         if model.startswith(prefix):
             vendor = vendor_id
             break

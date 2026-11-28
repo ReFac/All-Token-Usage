@@ -40,6 +40,13 @@ public enum AccountProfiles {
         try read(paths).active[provider.rawValue]
     }
 
+    static func activeProfiles(paths: AppPaths) throws -> [Provider: AccountProfile] {
+        let registry = try read(paths)
+        return Dictionary(registry.profiles.compactMap { profile in
+            registry.active[profile.provider.rawValue] == profile.id ? (profile.provider, profile) : nil
+        }, uniquingKeysWith: { first, _ in first })
+    }
+
     public static func add(
         _ provider: Provider, name: String, method: AccountLoginMethod? = nil, paths: AppPaths = AppPaths()
     ) throws -> AccountProfile {

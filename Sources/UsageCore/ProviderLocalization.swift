@@ -119,6 +119,26 @@ public extension AppLanguage {
             return "已读取 Cursor IDE 的会话信息。只有 Cursor 提供该会话的用量时，才显示 Token 计数。"
         case CursorHooks.usageNote:
             return "读取 Cursor 桌面端钩子记录的每轮用量。子智能体用量和自动路由的实际模型可能缺失。"
+        case "Import an authorized usage export with explicit conversation, model, and token fields.":
+            return "请导入含有对话、模型及 Token 计数的用量文件。"
+        case "Rows without a vendor conversation ID are omitted from conversation usage.":
+            return "只有含服务商对话 ID 的记录才会计入对话用量。"
+        case "Read-only SQLCipher usage for the explicitly configured TRAE database.":
+            return "已从指定的 TRAE 数据库以只读方式获取用量。"
+        case "The TRAE database could not be read with the supplied key and SQLCipher 4 runtime.":
+            return "无法读取 TRAE 数据库，请检查提供的密钥和 SQLCipher 4 运行环境。"
+        case "A compatible TRAE database requires an explicit SQLCipher key and SQLCipher 4 runtime.":
+            return "读取此 TRAE 数据库需要提供密钥并安装 SQLCipher 4。"
+        case "TRAE Enterprise API usage for the explicitly selected Work member.":
+            return "通过 TRAE 企业接口读取所选 Work 成员的用量。"
+        case "TRAE Enterprise usage could not be read. Check the scoped access token and member ID.":
+            return "无法读取 TRAE 企业用量，请检查访问令牌的权限和成员 ID。"
+        case "Kiro usage does not report exact token counts with conversation identifiers in this version.":
+            return "此版本的 Kiro 未提供可关联到对话 ID 的精确 Token 计数。"
+        case "Could not read the configured usage source.":
+            return "无法读取指定的用量来源。"
+        case "The source reader is unavailable.":
+            return "用量采集器不可用。"
         default:
             return message
         }

@@ -9,7 +9,7 @@ struct AccountCommands {
     func accounts(_ arguments: [String]) async throws -> Int32? {
         guard arguments.count >= 2 else { throw invalidUsage("account") }
         let action = arguments[0]
-        let provider = try parseProvider(arguments[1])
+        let provider = try parseProvider(arguments[1], allowSystemQuota: action == "alias")
         let arguments = Array(arguments.dropFirst(2))
         switch action {
         case "quotas":
@@ -43,10 +43,10 @@ struct AccountCommands {
                 }
             }
         case "alias":
-            guard provider == .codex, arguments.count == 2 else { throw invalidUsage("account") }
+            guard arguments.count == 2 else { throw invalidUsage("account") }
             let id = arguments[0] == "default" ? nil : try profileID(arguments[0], provider)
             let alias: String? = arguments[1] == "-" ? nil : arguments[1]
-            _ = try await engine.updateSettings { try $0.setCodexAccountAlias(alias, profileID: id) }
+            _ = try await engine.updateSettings { try $0.setQuotaAccountAlias(alias, for: provider, profileID: id) }
             print(language.text("Account label saved.", "账户标签已保存。"))
         case "reset":
             guard provider == .codex, arguments.count == 1 else { throw invalidUsage("account") }
@@ -201,10 +201,11 @@ struct AccountCommands {
         }
     }
 
-    private func parseProvider(_ value: String) throws -> Provider {
+    private func parseProvider(_ value: String, allowSystemQuota: Bool = false) throws -> Provider {
         let text = value.lowercased()
         if text == "claude-code" || text == "claudecode" { return .claude }
-        guard let provider = Provider(rawValue: text), AccountProfiles.supported.contains(provider) else {
+        guard let provider = Provider(rawValue: text),
+              AccountProfiles.supported.contains(provider) || (allowSystemQuota && SourceCatalog.quotaProviders.contains(provider)) else {
             throw UsageError.invalidData(language.text("This provider has no managed account profiles.", "该提供商没有可管理的账户。"))
         }
         return provider

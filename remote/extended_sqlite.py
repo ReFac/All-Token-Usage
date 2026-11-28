@@ -18,6 +18,8 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import time
+from urllib import request
 
 
 IDS = frozenset({
@@ -26,6 +28,13 @@ IDS = frozenset({
     "claude-science", "kilocode", "roocode", "trae", "trae-cn", "kiro",
 })
 EXPORT_ONLY = frozenset({"trae", "trae-cn"})
+TRAE_DB_SUFFIXES = frozenset({".db", ".sqlite", ".sqlite3"})
+TRAE_EXPORT_SUFFIXES = frozenset({".json", ".jsonl", ".ndjson"})
+TRAE_KEY = "TOKENTRACKER_TRAE_SQLCIPHER_KEY"
+TRAE_CN_TOKEN = "TOKEN_USAGE_TRAE_CN_ACCESS_TOKEN"
+TRAE_CN_MEMBER = "TOKEN_USAGE_TRAE_CN_MEMBER_ID"
+TRAE_PROCESS_ENVIRONMENT = frozenset({TRAE_KEY, TRAE_CN_TOKEN, TRAE_CN_MEMBER})
+TRAE_CN_URL = "https://console.enterprise.trae.cn/openapi/v1/statistics/user_usage_detail"
 WSL_IDS = frozenset({"devin", "claude-science", "kiro", "hermes", "opensquilla", "copilot", "copilot-chat", "goose"})
 EXPORT_NOTE = "Import an authorized usage export with explicit conversation, model, and token fields."
 MISSING_SESSION_NOTE = "Rows without a vendor conversation ID are omitted from conversation usage."
@@ -51,6 +60,23 @@ def _matches(root, pattern):
     yield from sorted(root.glob(pattern))
 
 
+def _trae_db_targets(home, env, desktop, override):
+    selected = env.get("TOKENTRACKER_TRAE_DB")
+    direct = override or (_at(home, selected) if selected else None)
+    if direct is not None and not direct.is_dir():
+        if direct.suffix.lower() in TRAE_DB_SUFFIXES:
+            yield direct
+        return
+    folders = [direct] if direct else [_at(home, env["TOKENTRACKER_TRAE_HOME"])] if env.get("TOKENTRACKER_TRAE_HOME") \
+        else [desktop / "Trae", desktop / "TRAE SOLO"]
+    for folder in folders:
+        for module in ("ai-agent", "ai-chat"):
+            candidate = folder / "ModularData" / module / "database.db"
+            if candidate.is_file():
+                yield candidate
+                break
+
+
 def _targets(name, home, env, override, platform=None):
     platform = sys.platform if platform is None else platform
     data = _path(env, home, "XDG_DATA_HOME", home / ".local/share")
@@ -61,11 +87,13 @@ def _targets(name, home, env, override, platform=None):
     desktop = support if platform == "darwin" else roaming if platform == "win32" else config
     explicit = _at(home, str(override)) if override else None
     if name in EXPORT_ONLY:
-        if explicit and explicit.is_file():
+        if explicit and explicit.is_file() and explicit.suffix.lower() in TRAE_EXPORT_SUFFIXES:
             yield explicit
         elif explicit and explicit.is_dir():
-            yield from _matches(explicit, "*.json")
-            yield from _matches(explicit, "*.jsonl")
+            for suffix in sorted(TRAE_EXPORT_SUFFIXES):
+                yield from _matches(explicit, "*" + suffix)
+        if name == "trae" and env.get(TRAE_KEY):
+            yield from _trae_db_targets(home, env, desktop, explicit)
         return
     if explicit and explicit.is_file():
         yield explicit
@@ -225,13 +253,17 @@ def _files(name, home, environment, override):
 def detect(name, home, environment, override=None):
     if name in EXPORT_ONLY and not override:
         home = Path(home)
+        if name == "trae-cn" and environment.get(TRAE_CN_TOKEN) and environment.get(TRAE_CN_MEMBER):
+            return True
+        if name == "trae" and environment.get(TRAE_KEY) and next(_files(name, home, environment, override), None):
+            return True
         if sys.platform == "darwin":
             desktop = home / "Library/Application Support"
         elif os.name == "nt":
             desktop = _path(environment, home, "APPDATA", home / "AppData/Roaming")
         else:
             desktop = _path(environment, home, "XDG_CONFIG_HOME", home / ".config")
-        versions = ("TRAE", "Trae") if name == "trae" else ("TRAE CN", "Trae CN", "TRAE Work CN")
+        versions = ("TRAE", "Trae", "TRAE SOLO") if name == "trae" else ("TRAE CN", "Trae CN", "TRAE Work CN")
         return any((desktop / app).is_dir() for app in versions)
     return next(_files(name, Path(home), environment, override), None) is not None
 
@@ -861,6 +893,229 @@ def _otel(path, name):
         yield from _otel_records(data)
 
 
+TRAE_COUNTS = ("prompt_tokens", "prompt_tokens_total", "input_tokens", "completion_tokens",
+               "completion_tokens_total", "output_tokens", "total_tokens", "cache_read_input_tokens",
+               "cache_creation_input_tokens", "reasoning_tokens", "reasoning_output_tokens")
+TRAE_MODELS = ("persist_user_message_context.model_info.display_model_name",
+               "persist_user_message_context.model_info.model_name", "persist_user_message_context.model_info.config_name",
+               "model_name", "model", "agent_model", "selected_model.name", "selectedModel.name")
+
+
+def _trae_cipher_runtime(environment):
+    folders = [part for part in environment.get("PATH", os.defpath).split(os.pathsep) if Path(part).is_absolute()]
+    if sys.platform == "darwin":
+        folders.extend(("/opt/homebrew/bin", "/usr/local/bin", "/opt/local/bin"))
+    executable = shutil.which("sqlcipher", path=os.pathsep.join(dict.fromkeys(folders)))
+    return executable if executable and Path(executable).is_absolute() else None
+
+
+def _trae_cipher_query(executable, path, key, sql):
+    if not isinstance(key, str) or not re.fullmatch(r"[0-9a-fA-F]{64}", key):
+        raise ValueError("TRAE SQLCipher requires an explicit 64-character hexadecimal key.")
+    # The SQLite shell starts without user init commands. Feed the user key
+    # through stdin so it is absent from process arguments and output files.
+    preamble = (f'.mode json\nPRAGMA key = "x\'{key}\'";\nPRAGMA cipher_compatibility = 4;\n'
+                'PRAGMA query_only = ON;\nPRAGMA trusted_schema = OFF;\n')
+    environment = {key: value for key, value in os.environ.items() if key not in TRAE_PROCESS_ENVIRONMENT}
+    run = subprocess.run([executable, "-batch", "-bail", "-readonly", "-init", os.devnull, str(path.resolve())],
+                         input=(preamble + sql + ";\n").encode("utf-8"), stdout=subprocess.PIPE,
+                         stderr=subprocess.DEVNULL, env=environment, timeout=20, check=False)
+    if run.returncode or len(run.stdout) > 45_000_000:
+        raise ValueError("TRAE SQLCipher could not read the selected database.")
+    # SQLCipher 4's PRAGMA key may emit a separate JSON acknowledgment.
+    decoder = json.JSONDecoder()
+    result = []
+    remaining = run.stdout.decode("utf-8").lstrip()
+    while remaining:
+        result, end = decoder.raw_decode(remaining)
+        remaining = remaining[end:].lstrip()
+    if not isinstance(result, list) or not all(isinstance(row, dict) for row in result):
+        raise ValueError("TRAE SQLCipher returned an invalid metadata result.")
+    if result == [{"ok": "ok"}]:
+        return []
+    return result
+
+
+def _trae_projection(columns):
+    if not {"session_id", "context"} <= columns or not {"created_at", "updated_at"} & columns:
+        raise ValueError("The TRAE chat_turn usage schema is unavailable.")
+    created = '"created_at"' if "created_at" in columns else '"updated_at"'
+    updated = '"updated_at"' if "updated_at" in columns else created
+    turn = '"turn_id"' if "turn_id" in columns else "NULL"
+    native_id = '"id"' if "id" in columns else "rowid"
+    fields = [f"json_extract(context, '$.token_usage.{name}') AS {name}" for name in TRAE_COUNTS]
+    valid = [f"COALESCE(json_type(context, '$.token_usage.{name}') IN ('integer','real','null'), 1)"
+             for name in TRAE_COUNTS]
+    models = [f"CASE WHEN json_type(context,'$.{path}') = 'text' THEN NULLIF(NULLIF(TRIM(json_extract(context,'$.{path}')),''),'-') END"
+              for path in TRAE_MODELS]
+    return (f"SELECT CAST(session_id AS TEXT) AS session_id, CAST({turn} AS TEXT) AS turn_id, "
+            f"CAST({native_id} AS TEXT) AS local_id, COALESCE({created}, {updated}) AS created_at, {updated} AS updated_at, "
+            f"COALESCE({', '.join(models)}) AS model, {', '.join(fields)} FROM chat_turn "
+            f"WHERE CASE WHEN json_valid(context) THEN json_type(context, '$.token_usage') = 'object' AND {' AND '.join(valid)} "
+            "ELSE 0 END LIMIT 75001")
+
+
+def _trae_exact_tokens(row):
+    values = {}
+    for name in TRAE_COUNTS:
+        value = row.get(name)
+        if value is None:
+            continue
+        if type(value) is float and value.is_integer():
+            value = int(value)
+        if type(value) is not int or _count(value) is None:
+            return None
+        values[name] = value
+    for first, second in (("prompt_tokens", "input_tokens"), ("completion_tokens", "output_tokens"),
+                          ("reasoning_tokens", "reasoning_output_tokens")):
+        if first in values and second in values and values[first] != values[second]:
+            return None
+    inp = _value(values, "prompt_tokens", "input_tokens", "prompt_tokens_total")
+    out = _value(values, "completion_tokens", "output_tokens", "completion_tokens_total")
+    reported = values.get("total_tokens")
+    cached = values.get("cache_read_input_tokens")
+    write = values.get("cache_creation_input_tokens")
+    reasoning = _value(values, "reasoning_tokens", "reasoning_output_tokens")
+    if inp is None or out is None:
+        return (inp, out, reported, None, None, None) if reported is not None else None
+    aggregate_in = values.get("prompt_tokens_total") or inp
+    aggregate_out = values.get("completion_tokens_total") or out
+    if aggregate_in < inp or aggregate_out < out:
+        return None
+    cache_part = cached or 0
+    write_part = write or 0
+    reasoning_part = reasoning or 0
+    if reported is None and (cache_part or write_part or reasoning_part):
+        return None
+    expected = inp + out if reported is None else reported
+    normalized = {(inp - in_delta + cache_part + write_part, out - out_delta + reasoning_part)
+                  for in_delta in (0, cache_part, cache_part + write_part) for out_delta in (0, reasoning_part)
+                  if inp >= in_delta and out >= out_delta
+                  and inp - in_delta + cache_part + write_part + out - out_delta + reasoning_part == expected}
+    if len(normalized) != 1:
+        return None
+    inclusive_input, inclusive_output = normalized.pop()
+    inclusive_input += aggregate_in - inp
+    inclusive_output += aggregate_out - out
+    if not all(_count(value) is not None for value in (inclusive_input, inclusive_output, inclusive_input + inclusive_output)):
+        return None
+    if aggregate_in != inp:
+        cached = write = None  # Cache detail was recorded only for the final request.
+    if aggregate_out != out:
+        reasoning = None
+    return inclusive_input, inclusive_output, inclusive_input + inclusive_output, cached, write, reasoning
+
+
+def _trae_cipher_matches(path, environment):
+    key = environment.get(TRAE_KEY)
+    if not isinstance(key, str) or not re.fullmatch(r"[0-9a-fA-F]{64}", key):
+        raise ValueError("TRAE SQLCipher requires an explicit 64-character hexadecimal key.")
+    executable = _trae_cipher_runtime(environment)
+    if not executable:
+        raise ValueError("TRAE needs a SQLCipher 4 command-line runtime for the selected database.")
+    columns = {row.get("name") for row in _trae_cipher_query(executable, path, key,
+               "SELECT name FROM pragma_table_info('chat_turn')")}
+    rows = _trae_cipher_query(executable, path, key, _trae_projection(columns))
+    if len(rows) > 75000:
+        raise ValueError("The TRAE usage query exceeds the configured row limit.")
+    namespace = hashlib.sha256(os.fsencode(os.path.normcase(str(path.resolve())))).hexdigest()[:20]
+    for value in rows:
+        tokens = _trae_exact_tokens(value)
+        stamp = _when(value.get("created_at"))
+        turn = _id(value.get("turn_id"))
+        local = _id(value.get("local_id"))
+        if not tokens or not stamp or not (turn or local):
+            continue
+        event = "turn:" + turn if turn else "local:" + namespace + ":" + local
+        inp, out, total, cached, write, reasoning = tokens
+        model = value.get("model")
+        if not isinstance(model, str) or len(model) > 256:
+            model = None
+        record = _record("trae", value.get("session_id"), event, inp, out, total=total, cached=cached, write=write,
+                         reasoning=reasoning, model=model, when=stamp, source="trae-sqlcipher")
+        if record:
+            modified = _when(value.get("updated_at")) or stamp
+            yield record, dt.datetime.fromisoformat(modified.replace("Z", "+00:00")).timestamp()
+
+
+def _trae_enterprise_record(name, row, source):
+    usage = _object(row["usage"])
+    model, stamp = row.get("model_name"), row.get("start_time")
+    # Preserve existing export IDs so a saved API response and a live request
+    # for the same measured activity merge together.
+    fields = (row["session_id"], model, stamp, row.get("client"), row.get("consumption_source"))
+    digest = hashlib.sha256(json.dumps(fields, separators=(",", ":")).encode("utf-8")).hexdigest()
+    return _record(name, row["session_id"], "enterprise:" + digest, usage.get("prompt_tokens"),
+                   usage.get("completion_tokens"), total=usage.get("total_tokens"),
+                   cached=usage.get("cache_read_input_tokens"), write=usage.get("cache_creation_input_tokens"),
+                   model=model, when=stamp, source=source)
+
+
+def _trae_enterprise_records(name, rows, source):
+    # The documented API splits a usage group by department before pagination.
+    # Merge exact counters for those fragments without exposing the department.
+    buckets = {}
+    for row in rows:
+        record = _trae_enterprise_record(name, row, source)
+        if not record:
+            continue
+        sections = row.get("departments")
+        ids = (_id(_object(section).get("department_id")) for section in sections) if isinstance(sections, list) else ()
+        section = tuple(sorted(filter(None, ids)))
+        copies = buckets.setdefault((record["conversationID"], record["eventID"]), {})
+        if section in copies and copies[section]["tokens"] != record["tokens"]:
+            raise ValueError("The TRAE Enterprise response contains inconsistent usage for the same activity.")
+        copies[section] = record
+    for copies in buckets.values():
+        parts = list(copies.values())
+        count_sets = [part["tokens"] for part in parts]
+        common = set.intersection(*(set(counts) for counts in count_sets))
+        counts = {field: sum(item[field] for item in count_sets) for field in sorted(common)}
+        if counts and all(_count(amount) is not None for amount in counts.values()):
+            yield {**parts[0], "tokens": counts}
+
+
+class _TraeNoRedirect(request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _trae_cn_fetch(environment):
+    token = environment.get(TRAE_CN_TOKEN, "")
+    member = environment.get(TRAE_CN_MEMBER, "")
+    if not re.fullmatch(r"[!-~]{1,16384}", token) or not re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", member):
+        raise ValueError("TRAE Enterprise needs a scoped access token and one member ID.")
+    opener = request.build_opener(_TraeNoRedirect())
+    now = int(dt.datetime.now(dt.timezone.utc).timestamp())
+    deadline = time.monotonic() + 40
+    rows = []
+    for page in range(1, 41):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise ValueError("TRAE Enterprise usage discovery timed out.")
+        body = {"start_time": now - 30 * 86400, "end_time": now, "user_ids": [member], "page": page, "page_size": 500}
+        api = request.Request(TRAE_CN_URL, data=json.dumps(body).encode("utf-8"), method="POST",
+                              headers={"Authorization": "Bearer " + token, "Content-Type": "application/json",
+                                       "Accept": "application/json"})
+        with opener.open(api, timeout=min(10, remaining)) as response:
+            raw = response.read(4_000_001)
+        if len(raw) > 4_000_000:
+            raise ValueError("TRAE Enterprise returned an oversized usage response.")
+        payload = _object(json.loads(raw))
+        data = _object(payload.get("data"))
+        items, paging = data.get("items"), _object(data.get("pagination"))
+        if payload.get("code") != 0 or not isinstance(items, list) or len(items) > 500:
+            raise ValueError("TRAE Enterprise did not return a supported usage response.")
+        for row in items:
+            if (isinstance(row, dict) and str(row.get("user_id")) == member and _id(row.get("session_id"))
+                    and "usage" in row and row.get("client") in {"solo_desktop_work", "solo_web_work", "solo_mobile_work"}):
+                rows.append(row)
+        pages = _count(paging.get("total_pages"))
+        if not items or (pages is not None and page >= pages) or (pages is None and len(items) < 500):
+            return list(_trae_enterprise_records("trae-cn", rows, "trae-enterprise-api"))
+    raise ValueError("TRAE Enterprise usage requires more pages than the collector can read safely.")
+
+
 def _export(path, name):
     if path.suffix.lower() in (".jsonl", ".ndjson"):
         rows = (data for _, data in _agent().json_lines(path))
@@ -870,20 +1125,14 @@ def _export(path, name):
         rows = value if isinstance(value, list) else ()
         if isinstance(value, dict):
             rows = value.get("records") or _object(value.get("data")).get("items") or ()
+    enterprise_rows = []
     for row in rows:
         if not isinstance(row, dict) or row.get("provider", name) != name:
             continue
         if name in EXPORT_ONLY and "session_id" in row and "usage" in row:
             # TRAE Enterprise's documented statistics response is an explicitly acquired export.
             # It includes identity and billing fields that are irrelevant to token accounting.
-            usage = _object(row["usage"])
-            model, stamp = row.get("model_name"), row.get("start_time")
-            fields = (row["session_id"], model, stamp, row.get("client"), row.get("consumption_source"))
-            digest = hashlib.sha256(json.dumps(fields, separators=(",", ":")).encode("utf-8")).hexdigest()
-            yield _record(name, row["session_id"], "enterprise:" + digest, usage.get("prompt_tokens"),
-                          usage.get("completion_tokens"), total=usage.get("total_tokens"),
-                          cached=usage.get("cache_read_input_tokens"), write=usage.get("cache_creation_input_tokens"),
-                          model=model, when=stamp, source="authorized-export")
+            enterprise_rows.append(row)
             continue
         # Explicit usage exports may contain other details. Carry only canonical metadata.
         counts = _object(row.get("tokens"))
@@ -892,6 +1141,48 @@ def _export(path, name):
                       reasoning=counts.get("reasoning"), model=row.get("model"), vendor=row.get("modelVendor"),
                       when=row.get("timestamp"), project=row.get("project"), parent=row.get("parentConversationID"),
                       source="authorized-export")
+    yield from _trae_enterprise_records(name, enterprise_rows, "authorized-export")
+
+
+def _scan_trae(name, home, environment, override):
+    files = list(_files(name, home, environment, override))
+    exports = [path for path in files if path.suffix.lower() in TRAE_EXPORT_SUFFIXES]
+    selected = exports or files
+    output = {}
+    failures = 0
+    note = EXPORT_NOTE
+
+    def keep(record, revision):
+        identity = record["conversationID"], record["eventID"]
+        prior = output.get(identity)
+        if prior is None or revision > prior[0]:
+            output[identity] = revision, record
+
+    for path in selected:
+        encrypted = path.suffix.lower() in TRAE_DB_SUFFIXES
+        try:
+            rows = _trae_cipher_matches(path, environment) if encrypted else ((row, "") for row in _export(path, name))
+            for row, revision in rows:
+                if row:
+                    keep(row, revision)
+            if encrypted:
+                note = "Read-only SQLCipher usage for the explicitly configured TRAE database."
+        except (ValueError, TypeError, OSError, sqlite3.Error, subprocess.SubprocessError):
+            failures += 1
+    if name == "trae" and failures and not exports:
+        note = "The TRAE database could not be read with the supplied key and SQLCipher 4 runtime."
+    elif name == "trae" and not selected and override and Path(override).suffix.lower() in TRAE_DB_SUFFIXES:
+        note = "A compatible TRAE database requires an explicit SQLCipher key and SQLCipher 4 runtime."
+
+    if name == "trae-cn" and not override and environment.get(TRAE_CN_TOKEN) and environment.get(TRAE_CN_MEMBER):
+        try:
+            for row in _trae_cn_fetch(environment):
+                keep(row, "")
+            note = "TRAE Enterprise API usage for the explicitly selected Work member."
+        except (ValueError, TypeError, OSError):
+            failures += 1
+            note = "TRAE Enterprise usage could not be read. Check the scoped access token and member ID."
+    return [record for _, record in output.values()], len(selected), failures, note
 
 
 SQLITE = {
@@ -900,7 +1191,7 @@ SQLITE = {
     "anythingllm": _anythingllm, "devin": _devin, "kiro": _kiro,
 }
 DIRECT = {"kilo-cli": _fork, "mimo": _fork, "dumate": _fork, "kilocode": _extension, "roocode": _extension,
-          "copilot-chat": _otel, "trae": _export, "trae-cn": _export}
+          "copilot-chat": _otel}
 
 
 def _read(path, name):
@@ -915,6 +1206,8 @@ def _read(path, name):
 
 def scan(name, home, environment, override=None):
     home = Path(home)
+    if name in EXPORT_ONLY:
+        return _scan_trae(name, home, environment, override)
     files = failures = 0
     records = {}
     for path in _files(name, home, environment, override):
@@ -947,9 +1240,7 @@ def scan(name, home, environment, override=None):
             requests.setdefault(key[1], row)
         records = requests
     note = None
-    if name in EXPORT_ONLY:
-        note = EXPORT_NOTE
-    elif name == "kiro" and files and not records:
+    if name == "kiro" and files and not records:
         note = "Kiro usage does not report exact token counts with conversation identifiers in this version."
     elif files and not records:
         note = MISSING_SESSION_NOTE

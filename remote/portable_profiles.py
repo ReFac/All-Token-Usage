@@ -39,7 +39,7 @@ PLAN_ENV = {
 }
 
 
-def add_parsers(parent):
+def add_parsers(parent, quota_providers):
     account = parent.add_parser("account", help="Manage isolated local CLI accounts")
     actions = account.add_subparsers(dest="profile_action", required=True)
     for name, help_text in {
@@ -65,8 +65,8 @@ def add_parsers(parent):
     quotas.add_argument("provider", choices=("codex",))
     quotas.add_argument("--cached", action="store_true")
     quotas.add_argument("--json", action="store_true")
-    alias = actions.add_parser("alias", help="Change the display label of a Codex account")
-    alias.add_argument("provider", choices=("codex",))
+    alias = actions.add_parser("alias", help="Change the display label of a tracked quota account")
+    alias.add_argument("provider", choices=quota_providers)
     alias.add_argument("profile", help="Profile ID, name, or default")
     alias.add_argument("alias", help="Display label, or - to restore the default")
     reset = actions.add_parser("reset", help="Use one Codex reset credit after two confirmations")
@@ -301,11 +301,22 @@ def run(args, store, secrets, zh, check_quota=None):
         return run_plan(args, secrets, zh, check_quota)
     provider = args.provider
     action = args.profile_action
-    if action in ("quotas", "alias", "reset"):
+    if action in ("quotas", "reset"):
         return run_codex_account(args, store, secrets, zh)
     current = registry(store)
     profiles = [row for row in current["profiles"] if row["provider"] == provider]
     active = current["active"].get(provider)
+    if action == "alias":
+        identity = "default"
+        if args.profile != "default":
+            match = next((row for row in profiles if args.profile.casefold() in
+                          (row["id"].casefold(), row["name"].casefold())), None)
+            if match is None:
+                raise ValueError("未找到该账户。" if zh else "Account profile was not found.")
+            identity = match["id"]
+        save_account_alias(store, provider, identity, args.alias, zh)
+        print("账户标签已保存。" if zh else "Account label saved.")
+        return 0
     if action == "list":
         if args.json:
             print(json.dumps({"active": active, "profiles": profiles}, ensure_ascii=True, indent=2))
@@ -682,6 +693,41 @@ def _codex_wire_date(seconds):
     return (REFERENCE + dt.timedelta(seconds=seconds)).isoformat(timespec="seconds").replace("+00:00", "Z")
 
 
+def save_account_alias(store, provider, identity, value, zh):
+    alias = None if value == "-" else value.strip() or None
+    if alias and (len(alias) > 80 or any(unicodedata.category(ch) == "Cc" for ch in alias)):
+        raise ValueError("账户标签最多 80 字符。" if zh else "Enter an account alias up to 80 characters.")
+
+    def set_label(labels):
+        if alias is None:
+            labels.pop(identity, None)
+        else:
+            labels[identity] = alias
+
+    def update_config(settings):
+        if provider == "codex":
+            aliases = settings.get("codexAccountAliases") or {}
+            set_label(aliases)
+            if aliases:
+                settings["codexAccountAliases"] = aliases
+            else:
+                settings.pop("codexAccountAliases", None)
+            return
+        providers = settings.get("quotaAccountAliases") or {}
+        aliases = providers.get(provider) or {}
+        set_label(aliases)
+        if aliases:
+            providers[provider] = aliases
+        else:
+            providers.pop(provider, None)
+        if providers:
+            settings["quotaAccountAliases"] = providers
+        else:
+            settings.pop("quotaAccountAliases", None)
+
+    store.mutate("settings.json", {}, update_config)
+
+
 def run_codex_account(args, store, secrets, zh):
     action = args.profile_action
     if action == "quotas":
@@ -711,26 +757,8 @@ def run_codex_account(args, store, secrets, zh):
     if action == "reset" and not (sys.stdin.isatty() and sys.stderr.isatty()):
         raise ValueError("重置需要在交互式终端中确认两次。" if zh else
                          "Reset requires two confirmations in an interactive terminal.")
-    profile = _codex_profile(store, args.profile, require_native=action == "reset")
+    profile = _codex_profile(store, args.profile, require_native=True)
     identity = profile["id"] if profile else "default"
-    if action == "alias":
-        alias = None if args.alias == "-" else args.alias.strip() or None
-        if alias and (len(alias) > 80 or any(unicodedata.category(ch) == "Cc" for ch in alias)):
-            raise ValueError("账户标签最多 80 字符。" if zh else "Enter a Codex account alias up to 80 characters.")
-
-        def update_config(settings):
-            aliases = settings.get("codexAccountAliases") or {}
-            if alias is None:
-                aliases.pop(identity, None)
-            else:
-                aliases[identity] = alias
-            if aliases:
-                settings["codexAccountAliases"] = aliases
-            else:
-                settings.pop("codexAccountAliases", None)
-        store.mutate("settings.json", {}, update_config)
-        print("账户标签已保存。" if zh else "Account label saved.")
-        return 0
 
     executable = find_executable("codex", os.environ)
     reading, fingerprint = _codex_read(store, secrets, profile, os.environ, executable)

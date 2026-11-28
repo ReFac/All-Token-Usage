@@ -117,7 +117,7 @@ enum ProcessCapture {
     }
 
     static func runBlocking(
-        _ executable: URL, arguments: [String], timeout: TimeInterval, stdin: Data?
+        _ executable: URL, arguments: [String], timeout: TimeInterval, stdin: Data?, environment: [String: String]? = nil
     ) throws -> Result {
         let manager = FileManager.default
         let directory = manager.temporaryDirectory.appending(path: UUID().uuidString)
@@ -139,6 +139,9 @@ enum ProcessCapture {
         let process = Process()
         process.executableURL = executable
         process.arguments = arguments
+        // An SSH config can forward arbitrary environment variables. Keep
+        // opted-in local TRAE credentials on the collector's own machine.
+        process.environment = environment ?? ProcessInfo.processInfo.environment.filter { !ExtendedCollector.localTraeKeys.contains($0.key) }
         process.standardOutput = output
         process.standardError = FileHandle.nullDevice
         process.standardInput = input ?? FileHandle.nullDevice

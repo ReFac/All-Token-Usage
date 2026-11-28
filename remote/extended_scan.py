@@ -258,4 +258,9 @@ def batch(data):
 
 
 if __name__ == "__main__":
-    json.dump(batch(json.load(sys.stdin)), sys.stdout, ensure_ascii=True, separators=(",", ":"))
+    payload = json.load(sys.stdin)
+    private = extended_sqlite.TRAE_PROCESS_ENVIRONMENT
+    environment = {key: value for key, value in (payload.get("environment") or {}).items() if key not in private}
+    environment.update({key: os.environ[key] for key in private if key in os.environ})
+    payload["environment"] = environment
+    json.dump(batch(payload), sys.stdout, ensure_ascii=True, separators=(",", ":"))

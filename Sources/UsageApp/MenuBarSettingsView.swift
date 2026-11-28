@@ -5,6 +5,13 @@ struct MenuBarSettingsView: View {
     let model: UsageAppModel
 
     private var l: AppLanguage { model.language }
+    private var nonCodexQuotaAccounts: [AccountStatus] {
+        let accounts = model.settings.trackedQuotaAccounts(in: model.snapshot.accounts)
+            .filter { $0.provider != .codex }
+        return model.settings.orderedMenuBarProviders.compactMap { provider in
+            accounts.first { $0.provider == provider }
+        }
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -30,7 +37,7 @@ struct MenuBarSettingsView: View {
                 Picker(l.text("Status item label", "状态栏标签"), selection: preference(\.label)) {
                     ForEach(MenuBarLabelStyle.allCases, id: \.self) { label in Text(label.title(l)).tag(label) }
                 }
-                Toggle(l.text("Show multiple Codex accounts in the status item", "在状态栏显示多个 Codex 账户"),
+                Toggle(l.text("Show multiple accounts in the status item", "在状态栏显示多个账户"),
                        isOn: preference(\.showsMultipleAccountLabels))
                     .disabled(!model.settings.menuBar.showsPlanQuota || model.settings.menuBar.label != .quota)
                 Group {
@@ -83,11 +90,23 @@ struct MenuBarSettingsView: View {
             if !model.snapshot.codexAccounts.isEmpty {
                 VStack(alignment: .leading, spacing: 10) {
                     Text(l.text("Codex account labels", "Codex 账户标签")).font(.headline)
-                    Text(l.text("Aliases distinguish accounts in the menu when more than one Codex account is tracked.",
-                                "跟踪多个 Codex 账户时，使用别名在菜单中区分账户。"))
+                    Text(l.text("Aliases distinguish your Codex accounts in the menu bar.", "使用别名在菜单栏中区分 Codex 账户。"))
                         .font(.caption).foregroundStyle(.secondary)
                     ForEach(model.snapshot.codexAccounts) { account in
-                        CodexQuotaAliasEditor(model: model, account: account)
+                        let label = account.label == "System default" ? l.text("System default", "系统默认") : account.label
+                        QuotaAliasEditor(model: model, provider: .codex, profileID: account.profileID, label: label)
+                    }
+                }
+                .dashboardPanel()
+            }
+            if !nonCodexQuotaAccounts.isEmpty {
+                VStack(alignment: .leading, spacing: 10) {
+                    Text(l.text("Other quota account labels", "其他配额账户标签")).font(.headline)
+                    ForEach(nonCodexQuotaAccounts) { account in
+                        let profile = model.snapshot.activeAccountProfiles[account.provider]
+                        let label = [account.provider.name, profile?.name].compactMap { $0 }.joined(separator: " · ")
+                        QuotaAliasEditor(model: model, provider: account.provider, profileID: profile?.id, label: label)
+                            .id(profile?.id ?? account.provider.rawValue)
                     }
                 }
                 .dashboardPanel()
@@ -160,17 +179,16 @@ extension MenuBarTab {
     }
 }
 
-private struct CodexQuotaAliasEditor: View {
+private struct QuotaAliasEditor: View {
     let model: UsageAppModel
-    let account: CodexAccountQuota
+    let provider: Provider
+    let profileID: String?
+    let label: String
     @State private var alias = ""
     @State private var error: String?
 
     private var l: AppLanguage { model.language }
-    private var saved: String { model.settings.codexAccountAlias(profileID: account.profileID) ?? "" }
-    private var label: String {
-        account.label == "System default" ? l.text("System default", "系统默认") : account.label
-    }
+    private var saved: String { model.settings.quotaAccountAlias(for: provider, profileID: profileID) ?? "" }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
@@ -191,9 +209,12 @@ private struct CodexQuotaAliasEditor: View {
     private func save() {
         do {
             var draft = model.settings
-            try draft.setCodexAccountAlias(alias, profileID: account.profileID)
-            model.modifySettings { $0.codexAccountAliases = draft.codexAccountAliases }
-            alias = draft.codexAccountAlias(profileID: account.profileID) ?? ""
+            try draft.setQuotaAccountAlias(alias, for: provider, profileID: profileID)
+            model.modifySettings {
+                $0.codexAccountAliases = draft.codexAccountAliases
+                $0.quotaAccountAliases = draft.quotaAccountAliases
+            }
+            alias = draft.quotaAccountAlias(for: provider, profileID: profileID) ?? ""
             error = nil
         } catch {
             self.error = l.text("Enter an account alias of up to 80 characters.", "请输入不超过 80 个字符的账户别名。")
@@ -234,16 +255,8 @@ struct MenuBarStatusLabel: View {
 
     private var quotaLabels: (visible: String, accessible: String)? {
         let now = Date()
-        let groups = QuotaMenuData.groups(model, now: now)
-        let accounts: [QuotaMenuAccount]
-        if model.settings.menuBar.showsMultipleAccountLabels,
-           let codex = groups.first(where: { $0.provider == .codex }), codex.rows.count > 1 {
-            accounts = codex.rows
-        } else if let preferred = groups.first?.preferred {
-            accounts = [preferred]
-        } else {
-            return nil
-        }
+        let groups = QuotaMenuData.groups(snapshot: model.snapshot, settings: model.settings, now: now)
+        let accounts = QuotaMenuData.statusAccounts(groups, showingMultiple: model.settings.menuBar.showsMultipleAccountLabels)
         let maxName = accounts.count > 1 ? 13 : 16
         let labels = accounts.compactMap { account -> (String, String)? in
             guard let window = QuotaMenuData.primaryWindow(account.status, now: now) else { return nil }

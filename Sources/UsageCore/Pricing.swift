@@ -100,6 +100,7 @@ public struct PricingCatalog: Codable, Equatable, Sendable {
             else if model.hasPrefix("glm-") { "zai" }
             else if model.hasPrefix("kimi-") || model.hasPrefix("moonshot-") { "moonshot" }
             else if model.hasPrefix("composer-") { "cursor" }
+            else if model.hasPrefix("minimax-") { "minimax" }
             else { owner ?? "" }
 
         var owners = [vendor]
@@ -145,6 +146,7 @@ enum PricingFeed {
         source("google", "Google Gemini", "https://aistudio.google.com/docs/pricing.md"),
         source("cursor", "Cursor", "https://cursor.com/docs/models-and-pricing"),
         source("zai", "Z.ai", "https://docs.z.ai/guides/overview/pricing"),
+        source("minimax", "MiniMax", "https://platform.minimax.io/docs/pricing/overview.md"),
         source("moonshot", "Moonshot AI", "https://platform.kimi.ai/docs/pricing/chat"),
     ]
 
@@ -191,6 +193,7 @@ enum PricingParser {
         case "anthropic": anthropic(page)
         case "xai": xAI(page)
         case "google": google(page, asOf: asOf)
+        case "minimax": miniMax(page)
         case "moonshot": moonshot(page)
         default: generic(page, vendor: vendor)
         }
@@ -406,6 +409,27 @@ enum PricingParser {
             if let start = formatter.date(from: date[1]), asOf >= start { return next }
         }
         return values.first
+    }
+
+    private static func miniMax(_ page: String) -> [OfficialRate] {
+        guard let text = pattern(#"(?ms)^## LLM\s*$(.*?)(?=^## |\z)"#, on: page).first?[1] else { return [] }
+        let standard = text.components(separatedBy: "[tab] Priority")[0]
+        return standard.split(separator: "\n").compactMap { line in
+            let cells = line.trimmingCharacters(in: CharacterSet(charactersIn: "> |"))
+                .components(separatedBy: "|")
+            guard cells.count == 4,
+                  let label = pattern(#"^\s*\*\*(MiniMax-[A-Za-z0-9.\-]+)\*\*"#, on: cells[0]).first,
+                  let input = dollars(cells[1]).last, let output = dollars(cells[2]).last,
+                  let cache = dollars(cells[3]).last else { return nil }
+            var minimum: Int64 = 0
+            if cells[0].contains(">") {
+                guard let limit = pattern(#">\s*(\d+)k\s+input"#, on: cells[0]).first,
+                      let threshold = Int64(limit[1]), threshold <= (Int64.max - 1) / 1_000 else { return nil }
+                minimum = threshold * 1_000 + 1
+            }
+            return OfficialRate(vendor: "minimax", model: modelID(label[1]), input: input,
+                                output: output, cacheRead: cache, minimumInput: minimum)
+        }
     }
 
     private static func moonshot(_ page: String) -> [OfficialRate] {

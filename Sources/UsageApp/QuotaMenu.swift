@@ -25,7 +25,7 @@ struct QuotaMenu: View {
             Divider()
             TimelineView(.periodic(from: .now, by: 60)) { context in
                 if tab == .plans {
-                    let groups = QuotaMenuData.groups(model, now: context.date)
+                    let groups = QuotaMenuData.groups(snapshot: model.snapshot, settings: model.settings, now: context.date)
                     Group {
                         if groups.isEmpty {
                             empty

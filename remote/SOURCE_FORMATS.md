@@ -54,9 +54,17 @@ Each entry below gives a CLI source ID and the usage files it reads. Paths start
 
 ### Authorized exports · 授权导出
 
-**TRAE International (`trae`) and TRAE Work CN (`trae-cn`)** use a user-selected, authorized usage export. Add the corresponding source and choose a supported JSON or JSONL file. The reader accepts normalized records or a TRAE Enterprise session statistics response containing `session_id`, `model_name`, `start_time`, and measured `usage`. If a desktop build keeps session data encrypted or offers no compatible token export, its measured usage is unavailable.
+**TRAE International (`trae`) and TRAE Work CN (`trae-cn`)** accept a user-selected authorized usage export. Add the source and select a supported JSON or JSONL file. The reader accepts normalized records or a TRAE Enterprise response with `session_id`, `model_name`, `start_time`, and measured `usage`. Exports work without a separate runtime or sign-in.
 
-**TRAE 国际版（`trae`）和 TRAE Work CN（`trae-cn`）**使用用户主动选择的授权用量导出。添加对应来源并选择支持的 JSON 或 JSONL 文件。可读取统一格式的记录，或含有 `session_id`、`model_name`、`start_time` 及实测 `usage` 的 TRAE 企业版会话统计。若桌面版本加密会话数据或缺少兼容的 Token 导出，其实测用量不可用。[TRAE Enterprise session usage / TRAE 企业版会话用量](https://docs.trae.cn/enterprise_query-usage-details-by-session-id)
+**TRAE 国际版（`trae`）和 TRAE Work CN（`trae-cn`）**支持用户主动选择的授权用量导出。添加来源并选择 JSON 或 JSONL 文件。可读取统一格式的记录，或含有 `session_id`、`model_name`、`start_time` 及实测 `usage` 的 TRAE 企业版会话统计。使用导出文件无需额外运行时或登录。[TRAE Enterprise session usage / TRAE 企业版会话用量](https://docs.trae.cn/enterprise_query-usage-details-by-session-id)
+
+For **TRAE International**, supply your authorized 64-digit hexadecimal SQLCipher key through the collector's `TOKENTRACKER_TRAE_SQLCIPHER_KEY` environment variable. The collector also needs a SQLCipher 4 command-line runtime with JSON output on its `PATH`. Use `TOKENTRACKER_TRAE_DB` for an absolute database path or `TOKENTRACKER_TRAE_HOME` for a TRAE data directory. The local query reads session IDs, model metadata, and measured counters from supported `chat_turn` tables. A key whose format or database is incompatible requires a compatible export. [SQLCipher 4 documentation](https://www.zetetic.net/sqlcipher/sqlcipher-api/)
+
+**TRAE 国际版**可通过采集器进程的 `TOKENTRACKER_TRAE_SQLCIPHER_KEY` 环境变量提供自己有权使用的 64 位十六进制 SQLCipher 密钥。采集器的 `PATH` 中还需有支持 JSON 输出的 SQLCipher 4 命令行运行时。用 `TOKENTRACKER_TRAE_DB` 指定数据库绝对路径，或用 `TOKENTRACKER_TRAE_HOME` 指定 TRAE 数据目录。本地查询只读受支持的 `chat_turn` 表中的会话 ID、模型和实测计数。若密钥格式或数据库不兼容，可改用兼容的导出文件。
+
+**TRAE Work CN** supports an optional Enterprise Flagship query for one selected member. Set `TOKEN_USAGE_TRAE_CN_ACCESS_TOKEN` to a current bearer with `statistics:read` and `TOKEN_USAGE_TRAE_CN_MEMBER_ID` to the member's ID. The collector queries the last 30 days of Work activity at the official default enterprise console host. Consumer accounts and enterprises with a dedicated domain can use an authorized export. Keep credentials in the local collector process's environment. A worker on another host needs its own opt-in configuration. [TRAE Enterprise permissions](https://docs.trae.cn/enterprise_authentication) · [Usage details by member](https://docs.trae.cn/enterprise_query-usage-details-by-member)
+
+**TRAE Work CN** 可选用企业旗舰版接口查询一个指定成员。将具有 `statistics:read` 权限的有效访问令牌和成员 ID 分别设置在 `TOKEN_USAGE_TRAE_CN_ACCESS_TOKEN` 与 `TOKEN_USAGE_TRAE_CN_MEMBER_ID` 中。采集器向官方默认企业控制台查询最近 30 天的 Work 用量。个人账户和使用专属域名的企业可改用授权导出。凭证仅配置在本机采集器的进程环境中。远程主机上的采集器需要单独启用。[TRAE 企业版鉴权](https://docs.trae.cn/enterprise_authentication) · [按成员查询用量明细](https://docs.trae.cn/enterprise_query-usage-details-by-member)
 
 ## Hooks, WSL, and credit details · Hook、WSL 和额度说明
 

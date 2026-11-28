@@ -89,6 +89,7 @@ public actor UsageEngine {
         snapshot.settings = try loadSettings()
         let observed = try store.read("observations.json", default: Observations())
         let profiles = (try? AccountProfiles.list(.codex, paths: paths)) ?? []
+        snapshot.activeAccountProfiles = (try? AccountProfiles.activeProfiles(paths: paths)) ?? [:]
         let codexSelected = try? AccountProfiles.activeID(.codex, paths: paths)
         let codexReadings = Dictionary((observed.codexAccounts ?? []).map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         snapshot.codexAccounts = ([nil] + profiles.map(Optional.some)).map { profile in

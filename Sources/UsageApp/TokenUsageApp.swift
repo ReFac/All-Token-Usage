@@ -584,6 +584,7 @@ private struct SettingsDelta: Sendable {
         if previous.modelUsageColumns != next.modelUsageColumns { current.modelUsageColumns = next.modelUsageColumns }
         current.mergeSourceChanges(from: previous, to: next)
         current.mergeCodexAliasChanges(from: previous, to: next)
+        current.mergeQuotaAliasChanges(from: previous, to: next)
         if previous.menuBar.customOrder != next.menuBar.customOrder { current.menuBar.customOrder = next.menuBar.customOrder }
         if previous.language != next.language { current.language = next.language }
         if previous.theme != next.theme { current.theme = next.theme }

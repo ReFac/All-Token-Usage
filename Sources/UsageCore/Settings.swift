@@ -166,6 +166,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
     public var polling: [String: PollingSettings] = [:]
     public var sourceOptions: [String: SourcePreference]?
     public var codexAccountAliases: [String: String]?
+    public var quotaAccountAliases: [String: [String: String]]?
     public var modelUsageColumns: [String]?
     public var remoteHosts: [RemoteHost] = []
 

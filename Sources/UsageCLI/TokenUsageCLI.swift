@@ -1120,7 +1120,7 @@ private struct Terminal {
             token-usage account run PROVIDER -- [PROVIDER_ARGUMENTS…]
             token-usage account remove PROVIDER ID_OR_NAME
             token-usage account quotas codex [--cached] [--json]
-            token-usage account alias codex ID_OR_NAME|default NAME|-
+            token-usage account alias PROVIDER ID_OR_NAME|default NAME|-
             token-usage account reset codex ID_OR_NAME|default
 
             \(language.text("Account and API key profiles", "支持账户与 API 密钥配置")) · codex, claude, grok, opencode, kimi

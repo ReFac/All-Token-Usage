@@ -423,8 +423,10 @@ def ssh(host, command, payload=None):
         raise OSError("OpenSSH client is not installed")
     args = [executable, *ssh_configuration(), "-o", "BatchMode=yes", "-o", "ConnectTimeout=8",
             "-o", "StrictHostKeyChecking=yes", "--", host, *command]
+    local_only = extended_scan.extended_sqlite.TRAE_PROCESS_ENVIRONMENT
+    environment = {key: value for key, value in os.environ.items() if key not in local_only}
     return subprocess.run(args, input=payload or b"", stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                          timeout=45, check=False)
+                          timeout=45, check=False, env=environment)
 
 
 def ssh_runner(host):
@@ -1135,7 +1137,7 @@ def argument_parser():
     node.add_argument("provider", choices=("cursor", "grok"))
     sub.add_parser("help", help="Print command help").add_argument("topic", nargs="*")
     sub.add_parser("version", help="Show the installed version")
-    portable_profiles.add_parsers(sub)
+    portable_profiles.add_parsers(sub, QUOTA_PROVIDERS)
     return root
 
 

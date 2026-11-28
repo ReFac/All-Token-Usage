@@ -26,7 +26,8 @@ def run():
         store = usage.Store(home / "usage")
         credentials = usage.Store(home / "credentials")
         server = home / "fake server.py"
-        calls = home / "requests.jsonl"
+        calls = home / "requests"
+        calls.mkdir()
         server.write_text(
             """import json
 import os
@@ -35,7 +36,7 @@ import sys
 
 workspace = Path(os.environ['CODEX_HOME']).name
 user = Path(os.environ['FAKE_USER_FILE']).read_text().strip()
-request_log = Path(os.environ['FAKE_CALLS_FILE'])
+request_log = Path(os.environ['FAKE_CALLS_DIR']) / f"{os.getpid()}.jsonl"
 for line in sys.stdin:
     call = json.loads(line)
     with request_log.open('a', encoding='utf-8') as output:
@@ -59,7 +60,7 @@ for line in sys.stdin:
 """, encoding="utf-8")
         user_file = home / "user.txt"
         user_file.write_text("tester", encoding="utf-8")
-        base = {**os.environ, "CODEX_HOME": str(home / "default"), "FAKE_CALLS_FILE": str(calls),
+        base = {**os.environ, "CODEX_HOME": str(home / "default"), "FAKE_CALLS_DIR": str(calls),
                 "FAKE_USER_FILE": str(user_file), "OPENAI_API_KEY": "must-not-propagate-to-profiles"}
         original_popen = subprocess.Popen
 
@@ -89,7 +90,8 @@ for line in sys.stdin:
             return output.getvalue(), prompts.getvalue()
 
         def requests(method):
-            return [row for line in calls.read_text(encoding="utf-8").splitlines()
+            # Each synthetic server logs privately because default and named accounts are read concurrently.
+            return [row for trace in calls.glob("*.jsonl") for line in trace.read_text(encoding="utf-8").splitlines()
                     if (row := json.loads(line))["method"] == method]
 
         with patch.dict(os.environ, base, clear=True), patch.object(profiles, "find_executable", return_value="fixture-codex"), \

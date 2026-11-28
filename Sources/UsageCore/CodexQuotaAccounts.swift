@@ -10,13 +10,15 @@ public struct CodexAccountQuota: Codable, Equatable, Identifiable, Sendable {
     public let isSelected: Bool
     let maskedLogin: String?
     let accountFingerprint: String?
+    let profileName: String?
 
     public var id: String { profileID ?? "default" }
     public var canRedeem: Bool { accountFingerprint != nil && (availableCredits ?? 0) > 0 }
     public var nextCreditExpiry: Date? { resetCredits?.compactMap(\.expiresAt).min() }
 
     init(profileID: String?, label: String, status: AccountStatus, availableCredits: Int64? = nil, resetCredits: [CodexResetCreditDetail]? = nil,
-         ordinaryUsageAllowed: Bool? = nil, isSelected: Bool, maskedLogin: String? = nil, accountFingerprint: String? = nil) {
+         ordinaryUsageAllowed: Bool? = nil, isSelected: Bool, maskedLogin: String? = nil, accountFingerprint: String? = nil,
+         profileName: String? = nil) {
         self.profileID = profileID
         self.label = label
         self.status = status
@@ -26,12 +28,14 @@ public struct CodexAccountQuota: Codable, Equatable, Identifiable, Sendable {
         self.isSelected = isSelected
         self.maskedLogin = maskedLogin
         self.accountFingerprint = accountFingerprint
+        self.profileName = profileName
     }
 
     func displayed(settings: AppSettings, profile: AccountProfile?, selected: String?) -> Self {
         Self(profileID: profileID, label: settings.codexAccountAlias(profileID: profileID) ?? profile?.name ?? maskedLogin ?? "System default",
              status: status, availableCredits: availableCredits, resetCredits: resetCredits, ordinaryUsageAllowed: ordinaryUsageAllowed,
-             isSelected: selected == profileID, maskedLogin: maskedLogin, accountFingerprint: accountFingerprint)
+             isSelected: selected == profileID, maskedLogin: maskedLogin, accountFingerprint: accountFingerprint,
+             profileName: profile?.name)
     }
 }
 

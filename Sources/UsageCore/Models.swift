@@ -261,6 +261,7 @@ public struct UsageSnapshot: Sendable {
     public var settings = AppSettings()
     public var accounts: [AccountStatus] = []
     public var codexAccounts: [CodexAccountQuota] = []
+    public var activeAccountProfiles: [Provider: AccountProfile] = [:]
     public var remoteStatus: [String: String] = [:]
 
     public init() {}

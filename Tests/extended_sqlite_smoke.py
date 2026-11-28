@@ -2,9 +2,11 @@
 
 from contextlib import closing
 import datetime as dt
+import io
 import json
 from pathlib import Path, PureWindowsPath
 import sqlite3
+import subprocess
 import sys
 import tempfile
 from unittest.mock import patch
@@ -240,7 +242,80 @@ def run():
             row, = canonical(name, trae)
             assert row["tokens"]["total"] == 240 and "private-invalid" not in json.dumps(row)
             assert not usage.scan(name, home, {})[0]
+        check_trae_opt_in(home, database, trae, stamp)
     print("Additional SQLite and authorized-export fixtures passed.")
+
+
+def check_trae_opt_in(home, database, export, stamp):
+    encrypted = database("Trae/ModularData/ai-agent/database.db", """
+        CREATE TABLE chat_turn(id, session_id, turn_id, created_at, updated_at, context);
+    """)
+    with closing(sqlite3.connect(encrypted)) as db, db:
+        for turn, revision, inp, out, extra in (
+            ("duplicate", 1, 20, 5, {"cache_read_input_tokens": 4}),
+            ("duplicate", 2, 30, 7, {"cache_read_input_tokens": 4}),
+            ("whole-turn", 3, 20, 5, {"prompt_tokens_total": 55, "completion_tokens_total": 12,
+                                     "cache_read_input_tokens": 4, "reasoning_tokens": 3}),
+            ("invalid", 4, 20, 5, {"cache_read_input_tokens": False}),
+        ):
+            context = {"model_name": "fixture-model", "prompt": "private-fixture-prompt",
+                       "token_usage": {"prompt_tokens": inp, "completion_tokens": out, "total_tokens": inp + out, **extra}}
+            db.execute("INSERT INTO chat_turn VALUES (?, 'session', ?, ?, ?, ?)",
+                       (revision, turn, stamp, stamp + revision, json.dumps(context)))
+
+    raw_key = "0" * 64  # Synthetic SQLCipher testing input.
+    cipher = {usage.TRAE_KEY: raw_key, "TOKENTRACKER_TRAE_DB": str(encrypted)}
+
+    def sqlcipher(arguments, *, input, stdout, stderr, env, timeout, check):
+        assert "-readonly" in arguments and raw_key not in " ".join(arguments)
+        assert set(env).isdisjoint(usage.TRAE_PROCESS_ENVIRONMENT)
+        assert raw_key.encode() in input
+        with usage._database(encrypted) as connection:
+            rows = [dict(row) for row in connection.execute(input.decode().splitlines()[-1])]
+        result = json.dumps(rows).encode()
+        assert b"private-fixture-prompt" not in result
+        return subprocess.CompletedProcess(arguments, 0, stdout=result)
+
+    assert usage.scan("trae", home, {}, override=encrypted)[0] == []
+    with patch.object(usage, "_trae_cipher_runtime", return_value="sqlcipher-fixture"), \
+            patch.object(usage.subprocess, "run", side_effect=sqlcipher) as launches:
+        rows, files, failures, _ = usage.scan("trae", home, cipher)
+        assert files == 1 and failures == 0 and launches.call_count == 2
+        measured = {row["eventID"]: row["tokens"] for row in rows}
+        assert measured == {"turn:duplicate": {"input": 30, "output": 7, "total": 37, "cachedInput": 4},
+                            "turn:whole-turn": {"input": 55, "output": 12, "total": 67}}
+        assert usage.scan("trae", home, {usage.TRAE_KEY: "invalid"}, override=encrypted)[2] == 1
+        assert launches.call_count == 2
+
+    item = json.loads(export.read_text(encoding="utf-8"))["data"]["items"][0]
+    item.update(user_id="fixture-member", client="solo_desktop_work", departments=[{"department_id": "private-fixture-dept-1"}])
+    additional = {**item, "departments": [{"department_id": "private-fixture-dept-2"}],
+                  "usage": {"prompt_tokens": 8, "completion_tokens": 2, "total_tokens": 10}}
+    pages = []
+
+    class EnterpriseConnection:
+        def open(self, request, *, timeout):
+            assert request.full_url == usage.TRAE_CN_URL and request.get_method() == "POST"
+            assert request.headers["Authorization"] == "Bearer scoped-fixture"
+            body = json.loads(request.data)
+            assert body["user_ids"] == ["fixture-member"] and body["end_time"] - body["start_time"] == 30 * 86400
+            pages.append(body["page"])
+            items = [item, {**item, "user_id": "other-member"}, {**item, "client": "ide"}]
+            if body["page"] == 2:
+                items.append(additional)
+            return io.BytesIO(json.dumps({"code": 0, "data": {"items": items, "pagination": {"total_pages": 2}}}).encode())
+
+    enterprise = {usage.TRAE_CN_TOKEN: "scoped-fixture", usage.TRAE_CN_MEMBER: "fixture-member"}
+    with patch.object(usage.request, "build_opener", return_value=EnterpriseConnection()):
+        rows, files, failures, _ = usage.scan("trae-cn", home, enterprise)
+        assert pages == [1, 2] and files == failures == 0
+        member, = rows
+        assert member["source"] == "trae-enterprise-api" and "private-invalid" not in json.dumps(member)
+        assert "private-fixture-dept" not in json.dumps(member) and member["tokens"]["total"] == 250
+        assert "cachedInput" not in member["tokens"]
+        usage.scan("trae-cn", home, enterprise, override=export)
+        usage.scan("trae-cn", home, {usage.TRAE_CN_TOKEN: "scoped-fixture"})
+        assert pages == [1, 2]
 
 
 if __name__ == "__main__":

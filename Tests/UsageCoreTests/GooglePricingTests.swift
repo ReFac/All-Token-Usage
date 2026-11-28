@@ -72,3 +72,22 @@ import Testing
     #expect(afterRate.output == 20)
     #expect(afterRate.cacheRead == Decimal(string: "0.20"))
 }
+
+@Test func miniMaxPricingUsesStandardDiscountsAndThePublishedInputThreshold() throws {
+    let markdown = """
+    ## LLM
+    | **MiniMax-Example** | $3 | $8 | $1 |
+    > [tab] Standard
+    > | **MiniMax-Example** > 512k input tokens | ~~$6~~ $5 | ~~$14~~ $10 | $2 |
+    > [tab] Priority
+    > | **MiniMax-Example** | $100 | $200 | $50 |
+    ## Image
+    | **MiniMax-Image** | $3 | $4 | $5 |
+    """
+    let rates = PricingParser.parse(markdown, vendor: "minimax")
+    #expect(rates.count == 2)
+    let standard = try #require(rates.first { $0.minimumInput == 0 })
+    #expect(standard.model == "minimax-example" && standard.input == 3)
+    let extended = try #require(rates.first { $0.minimumInput == 512_001 })
+    #expect(extended.input == 5 && extended.output == 10 && extended.cacheRead == 2)
+}

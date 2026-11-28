@@ -146,6 +146,23 @@ def check_live_polling(root, target):
     finally:
         sys.path.pop(0)
 
+    # Compare standard tier and discounted prices from two formats that also list alternate rates.
+    prices = cli.accounts
+    page = """## LLM
+| **MiniMax-Example** | $3 | $8 | $1 |
+> [tab] Standard
+> | **MiniMax-Example** > 512k input tokens | ~~$6~~ $5 | ~~$14~~ $10 | $2 |
+> [tab] Priority
+> | **MiniMax-Example** | $100 | $200 | $50 |
+## Image
+| **MiniMax-Image** | $3 | $4 | $5 |
+"""
+    amounts = prices.parse_price_tables(page, "minimax")
+    assert [(r["model"], r["minimumInput"], r["input"]) for r in amounts] == [
+        ("minimax-example", 0, 3), ("minimax-example", 512001, 5)]
+    html = "<table><tr><th>Name</th><th>Input</th><th>Cache Read</th><th>Output</th></tr>" \
+           "<tr><td>Composer 9</td><td>$ 2</td><td>$ 1</td><td>$ 3</td></tr></table>"
+    assert prices.parse_price_tables(html, "cursor")[0]["cacheRead"] == 1
     check_session_lineage(cli.agent, root)
     check_conversation_labels(cli.agent, root)
     check_native_source_paths(cli.agent, root)

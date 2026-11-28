@@ -2,6 +2,10 @@ import Foundation
 
 /// Uses the same metadata-only readers as the portable Terminal and SSH editions.
 enum ExtendedCollector {
+    static let traeInternationalKey = "TOKENTRACKER_TRAE_SQLCIPHER_KEY"
+    static let traeEnterpriseKeys: Set<String> = ["TOKEN_USAGE_TRAE_CN_ACCESS_TOKEN", "TOKEN_USAGE_TRAE_CN_MEMBER_ID"]
+    static let localTraeKeys = traeEnterpriseKeys.union([traeInternationalKey])
+
     struct Reading {
         var accounts: [AccountStatus] = []
         var events: [UsageRecord] = []
@@ -26,12 +30,15 @@ enum ExtendedCollector {
             "TOKENTRACKER_KILOCODE_ROOTS", "TOKENTRACKER_LMSTUDIO_HOME", "TOKENTRACKER_MIMO_DB", "TOKENTRACKER_MINIMAX_HOME",
             "TOKENTRACKER_MUSE_HOME", "TOKENTRACKER_OMO_AGENT_DIR", "TOKENTRACKER_OMP_AGENT_DIR", "TOKENTRACKER_OPENSQUILLA_DB",
             "TOKENTRACKER_PRIME_AGENT_DIR", "TOKENTRACKER_REASONIX_HOME", "TOKENTRACKER_UNSLOTH_DB", "TOKENTRACKER_ZED_DB",
+            "TOKENTRACKER_TRAE_HOME", "TOKENTRACKER_TRAE_DB",
         ]
         return context.environment.filter { keys.contains($0.key) }
     }
 
-    static func invoke(_ payload: Data, paths: AppPaths) throws -> ProcessCapture.Result {
+    static func invoke(_ payload: Data, paths: AppPaths, traeCredentials: [String: String] = [:]) throws -> ProcessCapture.Result {
         let fileManager = FileManager.default
+        var subprocessEnvironment = ProcessInfo.processInfo.environment.filter { !localTraeKeys.contains($0.key) }
+        for (key, value) in traeCredentials where localTraeKeys.contains(key) { subprocessEnvironment[key] = value }
         let executable = URL(fileURLWithPath: CommandLine.arguments[0]).standardizedFileURL.resolvingSymlinksInPath()
         let companions = [executable.deletingLastPathComponent().appending(path: "RemoteAgent"), Bundle.main.resourceURL?.appending(path: "RemoteAgent"), paths.dataDirectory.appending(path: "RemoteAgent")]
         let helper = companions.compactMap { $0?.appending(path: "token-usage-scan") }.first { fileManager.isExecutableFile(atPath: $0.path) }
@@ -39,9 +46,10 @@ enum ExtendedCollector {
                       URL(filePath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent().appending(path: "remote")]
             .compactMap { $0?.appending(path: "extended_scan.py") }.first { fileManager.fileExists(atPath: $0.path) }
         if let helper {
-            return try ProcessCapture.runBlocking(helper, arguments: [], timeout: 100, stdin: payload)
+            return try ProcessCapture.runBlocking(helper, arguments: [], timeout: 100, stdin: payload, environment: subprocessEnvironment)
         } else if let script, let python = ["/opt/homebrew/bin/python3", "/opt/local/bin/python3", "/usr/local/bin/python3", "/usr/bin/python3"].first(where: { fileManager.isExecutableFile(atPath: $0) }) {
-            return try ProcessCapture.runBlocking(URL(filePath: python), arguments: ["-B", script.path], timeout: 100, stdin: payload)
+            return try ProcessCapture.runBlocking(URL(filePath: python), arguments: ["-B", script.path], timeout: 100,
+                                                  stdin: payload, environment: subprocessEnvironment)
         } else { throw UsageError.operation("The source reader is unavailable.") }
     }
 
@@ -62,8 +70,10 @@ enum ExtendedCollector {
         }
         var results = Reading()
         do {
+            var optIn: Set<String> = reading.contains(.trae) && tracked.contains(.trae) ? [traeInternationalKey] : []
+            if reading.contains(.traeCN) && tracked.contains(.traeCN) { optIn.formUnion(traeEnterpriseKeys) }
             let payload = try JSONSerialization.data(withJSONObject: ["home": context.home.path, "environment": environment(context), "sources": sources])
-            let response = try invoke(payload, paths: paths)
+            let response = try invoke(payload, paths: paths, traeCredentials: context.environment.filter { optIn.contains($0.key) })
             guard response.status == 0, let data = try JSONSerialization.jsonObject(with: response.output) as? [String: [String: Any]] else {
                 throw UsageError.operation("The source reader did not return usage.")
             }

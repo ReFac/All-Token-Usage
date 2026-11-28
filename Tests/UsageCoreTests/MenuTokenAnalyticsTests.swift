@@ -77,3 +77,84 @@ import Testing
     #expect(decoded.menuBar.tokenTrendRange == .total)
     #expect(decoded.menuBar.showsMultipleAccountLabels)
 }
+
+@Test func statusItemUsesTrackedAccountsAcrossProvidersInMenuOrder() throws {
+    func status(_ provider: Provider, used: Double) -> AccountStatus {
+        AccountStatus(provider: provider, executablePath: nil, windows: [
+            QuotaWindow(name: "Usage", usedPercent: used, resetsAt: nil),
+        ], checkedAt: nil, message: nil)
+    }
+
+    let now = Date()
+    let codex = status(.codex, used: 60)
+    var snapshot = UsageSnapshot()
+    snapshot.accounts = [codex, status(.cursor, used: 20), status(.claude, used: 10)]
+    snapshot.codexAccounts = [
+        CodexAccountQuota(profileID: nil, label: "System default", status: codex, isSelected: true, maskedLogin: "c•••@example.test"),
+    ]
+    var settings = AppSettings()
+    settings.menuBar.order = .configured
+    settings.menuBar.customOrder = [.cursor, .codex, .claude]
+    settings.menuBar.visibleProviders = [.codex, .cursor]
+    try settings.setQuotaAccountAlias(" Cursor Team ", for: .cursor, profileID: nil)
+
+    let groups = QuotaMenuData.groups(snapshot: snapshot, settings: settings, now: now)
+    #expect(QuotaMenuData.statusAccounts(groups, showingMultiple: false).map(\.status.provider) == [.cursor])
+    let labels = QuotaMenuData.statusAccounts(groups, showingMultiple: true)
+    #expect(labels.map(\.status.provider) == [.cursor, .codex])
+    #expect(labels.map(\.label) == ["Cursor Team", "c•••@example.test"])
+    settings.menuBar.order = .mostUsed
+    #expect(QuotaMenuData.groups(snapshot: snapshot, settings: settings, now: now).map(\.id) == [.codex, .cursor])
+
+    let codexTeam = UUID().uuidString
+    snapshot.codexAccounts = [
+        CodexAccountQuota(profileID: nil, label: "System default", status: codex, isSelected: false),
+        CodexAccountQuota(profileID: codexTeam, label: "Project", status: codex, isSelected: true, profileName: "Project"),
+    ]
+    let ordered = QuotaMenuData.groups(snapshot: snapshot, settings: settings, now: now)
+    #expect(QuotaMenuData.statusAccounts(ordered, showingMultiple: true).map(\.id)
+            == ["codex:" + codexTeam, "codex:default", "cursor:"])
+    settings.setPollingInterval(nil, kind: .quota, for: .cursor)
+    #expect(QuotaMenuData.groups(snapshot: snapshot, settings: settings, now: now).map(\.id) == [.codex])
+    settings.menuBar.showsPlanQuota = false
+    #expect(QuotaMenuData.groups(snapshot: snapshot, settings: settings, now: now).isEmpty)
+}
+
+@Test func quotaAccountAliasTracksProfileAndMergesIndependentChanges() async throws {
+    let home = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: home) }
+    let paths = AppPaths(home: home, dataDirectory: home)
+    let engine = UsageEngine(paths: paths, environment: [:])
+    let named = try AccountProfiles.add(.cursor, name: "Engineering", paths: paths)
+    try AccountProfiles.select(named.id, provider: .cursor, paths: paths)
+    var snapshot = try await engine.load()
+    #expect(snapshot.activeAccountProfiles[.cursor]?.id == named.id)
+    snapshot.accounts = [AccountStatus(provider: .cursor, executablePath: nil, windows: [
+        QuotaWindow(name: "Plan", usedPercent: 10, resetsAt: nil),
+    ], checkedAt: nil, message: nil)]
+    let now = Date()
+
+    let before = AppSettings()
+    var settings = before
+    try settings.setQuotaAccountAlias("Default alias", for: .cursor, profileID: nil)
+    #expect(QuotaMenuData.groups(snapshot: snapshot, settings: settings, now: now).first?.preferred?.label == "Engineering")
+    try settings.setQuotaAccountAlias("Named alias", for: .cursor, profileID: named.id)
+    #expect(QuotaMenuData.groups(snapshot: snapshot, settings: settings, now: now).first?.preferred?.label == "Named alias")
+
+    var parallel = before
+    try parallel.setQuotaAccountAlias("Qoder team", for: .qoder, profileID: nil)
+    try parallel.setQuotaAccountAlias("Another profile", for: .cursor, profileID: UUID().uuidString)
+    try parallel.setQuotaAccountAlias("Existing Codex alias", for: .codex, profileID: nil)
+    parallel.mergeQuotaAliasChanges(from: before, to: settings)
+    let decoded = try JSONDecoder().decode(AppSettings.self, from: JSONEncoder().encode(parallel))
+    #expect(decoded.quotaAccountAliases?["cursor"]?.count == 3)
+    #expect(decoded.quotaAccountAlias(for: .qoder, profileID: nil) == "Qoder team")
+    #expect(decoded.codexAccountAlias(profileID: nil) == "Existing Codex alias")
+
+    try settings.setQuotaAccountAlias(nil, for: .cursor, profileID: named.id)
+    #expect(QuotaMenuData.groups(snapshot: snapshot, settings: settings, now: now).first?.preferred?.label == "Engineering")
+    snapshot.activeAccountProfiles = [:]
+    #expect(QuotaMenuData.groups(snapshot: snapshot, settings: settings, now: now).first?.preferred?.label == "Default alias")
+    try settings.setQuotaAccountAlias(nil, for: .cursor, profileID: nil)
+    #expect(QuotaMenuData.groups(snapshot: snapshot, settings: settings, now: now).first?.preferred?.label == nil)
+}
