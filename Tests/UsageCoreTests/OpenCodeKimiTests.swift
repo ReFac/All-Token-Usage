@@ -1,0 +1,78 @@
+import Foundation
+import SQLite3
+import Testing
+@testable import UsageCore
+
+@Test func openCodeProjectsAssistantUsageAndExcludesForkCopies() throws {
+    try withFixtureDirectory { root in
+        let url = root.appending(path: ".local/share/opencode/opencode.db")
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        var db: OpaquePointer?
+        #expect(sqlite3_open(url.path, &db) == SQLITE_OK)
+        defer { sqlite3_close(db) }
+        let sql = """
+            CREATE TABLE session_v2 (id TEXT, title TEXT, directory TEXT, fork_session_id TEXT, time_created INTEGER);
+            CREATE TABLE session_message (session_id TEXT, id TEXT, time_created INTEGER, type TEXT, data TEXT);
+            INSERT INTO session_v2 VALUES ('source','Original','/test',NULL,1800000000000),
+                                          ('fork','Fork','/test','source',1800000002000);
+            INSERT INTO session_message VALUES ('source','m1',1800000001000,'assistant',
+              '{"model":{"id":"gpt-test","providerID":"openai"},"tokens":{"input":12,"output":3,"reasoning":2,"cache":{"read":4,"write":1}}}'),
+              ('fork','copied-m1',1800000001000,'assistant',
+              '{"model":{"id":"gpt-test","providerID":"openai"},"tokens":{"input":12,"output":3,"reasoning":2,"cache":{"read":4,"write":1}}}'),
+              ('fork','m2',1800000003000,'assistant',
+              '{"model":{"id":"claude-test","providerID":"anthropic"},"tokens":{"input":9,"output":2,"reasoning":0,"cache":{"read":1,"write":0}}}');
+            """
+        #expect(sqlite3_exec(db, sql, nil, nil, nil) == SQLITE_OK)
+        let result = OpenCodeAdapter.scan(ScanContext(home: root, environment: [:]))
+        #expect(result.failures == 0)
+        #expect(result.records.count == 2)
+        let first = try #require(result.records.first { $0.eventID == "m1" })
+        #expect(first.conversationID == "source")
+        #expect(first.model == "gpt-test")
+        #expect(first.modelVendor == "openai")
+        #expect(first.tokens == TokenCounts(input: 17, output: 5, total: 22, cachedInput: 4, cacheWrite: 1, reasoning: 2))
+        #expect(result.records.first { $0.conversationID == "fork" }?.model == "claude-test")
+    }
+}
+
+@Test func kimiUsesNativeModelAndCountsDurableRecordsAfterFork() throws {
+    try withFixtureDirectory { root in
+        try writeFixture("""
+            {"type":"usage.record","model":"copied-model","usageScope":"turn","time":1799999999000,"usage":{"inputOther":9,"output":1,"inputCacheRead":0,"inputCacheCreation":0}}
+            {"type":"forked","time":1800000000000}
+            {"type":"usage.record","model":"kimi-one","usageScope":"turn","time":1800000001000,"usage":{"inputOther":4,"output":2,"inputCacheRead":7,"inputCacheCreation":1}}
+            {"type":"agent.status.updated","time":1800000001001,"usage":{"total":{"inputOther":4,"output":2,"inputCacheRead":7,"inputCacheCreation":1}}}
+            {"type":"usage.record","model":"kimi-two","usageScope":"session","time":1800000001002,"usage":{"inputOther":2,"output":1,"inputCacheRead":0,"inputCacheCreation":0}}
+            """, at: root.appending(path: ".kimi-code/sessions/workspace/current/agents/main/wire.jsonl"))
+        try writeFixture("""
+            {"title":"Fork","createdAt":1800000000000,"forkedFrom":"old"}
+            """, at: root.appending(path: ".kimi-code/sessions/workspace/current/state.json"))
+        try writeFixture("""
+            {"timestamp":1800000001.5,"message":{"type":"StatusUpdate","payload":{"token_usage":{"input_other":4,"output":2,"input_cache_read":7,"input_cache_creation":1},"message_id":"old-call"}}}
+            """, at: root.appending(path: ".kimi/sessions/workspace/legacy/wire.jsonl"))
+
+        let result = KimiAdapter.scan(ScanContext(home: root, environment: [:]))
+        #expect(result.failures == 0)
+        #expect(result.records.count == 3)
+        let current = result.records.filter { $0.conversationID == "current" }
+        #expect(Set(current.compactMap(\.model)) == ["kimi-one", "kimi-two"])
+        let first = try #require(current.first { $0.model == "kimi-one" })
+        #expect(first.tokens == TokenCounts(input: 12, output: 2, total: 14, cachedInput: 7, cacheWrite: 1))
+        let old = try #require(result.records.first { $0.conversationID == "legacy" })
+        #expect(old.model == nil)
+        #expect(old.timestamp?.timeIntervalSince1970 == 1800000001.5)
+    }
+}
+
+private func withFixtureDirectory(_ body: (URL) throws -> Void) throws {
+    let manager = FileManager.default
+    let root = manager.temporaryDirectory.appending(path: "usage-tests-" + UUID().uuidString)
+    try manager.createDirectory(at: root, withIntermediateDirectories: false)
+    defer { try? manager.removeItem(at: root) }
+    try body(root)
+}
+
+private func writeFixture(_ text: String, at url: URL) throws {
+    try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+    try Data(text.utf8).write(to: url)
+}

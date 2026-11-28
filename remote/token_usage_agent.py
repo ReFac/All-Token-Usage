@@ -1,0 +1,925 @@
+#!/usr/bin/env python3
+"""Read local CLI usage and emit normalized records for the macOS SSH collector."""
+
+import argparse
+import contextlib
+import datetime
+import json
+import math
+import os
+from pathlib import Path
+import sqlite3
+import subprocess
+import sys
+
+MAX_COUNT = (1 << 63) - 1
+
+
+def directory(default, variable=None):
+    value = os.environ.get(variable, "") if variable else ""
+    return Path(value).expanduser() if value else Path.home() / default
+
+
+def obj(value):
+    return value if isinstance(value, dict) else {}
+
+
+def integer(value):
+    if isinstance(value, str) and value.isascii() and value.isdecimal() and len(value) <= 19:
+        value = int(value)
+    return value if type(value) is int and 0 <= value <= MAX_COUNT else None
+
+
+def token_sum(*values):
+    known = [value for value in values if value is not None]
+    total = sum(known)
+    return total if known and total <= MAX_COUNT else None
+
+
+def timestamp(value):
+    if isinstance(value, str):
+        try:
+            parsed = datetime.datetime.fromisoformat(value.replace("Z", "+00:00"))
+            if parsed.tzinfo is not None:
+                return parsed.astimezone(datetime.timezone.utc).isoformat().replace("+00:00", "Z")
+        except ValueError:
+            return None
+    if type(value) in (int, float):
+        if type(value) is float and not math.isfinite(value):
+            return None
+        seconds = value / 1000 if abs(value) > 100_000_000_000 else value
+        try:
+            return datetime.datetime.fromtimestamp(seconds, datetime.timezone.utc).isoformat().replace("+00:00", "Z")
+        except (OSError, OverflowError, ValueError):
+            return None
+    return None
+
+
+def record(provider, conversation, event, counts, *, model=None, time=None, title=None, project=None, vendor=None,
+           cache_write_long=None):
+    if not isinstance(conversation, str) or not conversation or not isinstance(event, str) or not event:
+        return None
+    tokens = {key: integer(value) for key, value in counts.items()}
+    if not any(value for value in tokens.values()):
+        return None
+    for key in ("input", "output", "total"):
+        if key in counts and counts[key] is not None and tokens[key] is None:
+            return None
+    if tokens.get("input") is not None and sum((tokens.get("cachedInput") or 0, tokens.get("cacheWrite") or 0)) > tokens["input"]:
+        return None
+    if tokens.get("output") is not None and (tokens.get("reasoning") or 0) > tokens["output"]:
+        return None
+    result = {
+        "provider": provider, "conversationID": conversation, "eventID": event,
+        "tokens": {key: value for key, value in tokens.items() if value is not None},
+    }
+    for key, value in (("model", model), ("timestamp", timestamp(time)), ("title", title),
+                       ("project", project), ("modelVendor", vendor)):
+        if isinstance(value, str) and value:
+            result[key] = value
+    if integer(cache_write_long) is not None:
+        result["cacheWriteLong"] = cache_write_long
+    return result
+
+
+@contextlib.contextmanager
+def line_stream(path):
+    if path.suffix != ".zst":
+        with path.open("rb") as stream:
+            yield stream
+        return
+    try:
+        from compression import zstd
+    except ImportError:
+        # Python 3.14 has a standard-library Zstandard reader. On earlier versions use the CLI if installed.
+        with subprocess.Popen(["zstd", "-d", "-c", "--", str(path)], stdout=subprocess.PIPE,
+                              stderr=subprocess.DEVNULL) as decoder:
+            yield decoder.stdout
+            if decoder.wait() != 0:
+                raise OSError("Could not decode Zstandard rollout")
+    else:
+        with zstd.open(path, "rb") as stream:
+            yield stream
+
+
+def json_lines(path):
+    with line_stream(path) as stream:
+        for index, line in enumerate(stream, 1):
+            try:
+                item = json.loads(line)
+            except (UnicodeError, ValueError):
+                continue
+            if isinstance(item, dict):
+                yield index, item
+
+
+def json_object(path):
+    with path.open("rb") as stream:
+        return obj(json.load(stream))
+
+
+def optional_object(path):
+    try:
+        return json_object(path)
+    except (OSError, UnicodeError, ValueError):
+        return {}
+
+
+def database(path):
+    connection = sqlite3.connect(path.absolute().as_uri() + "?mode=ro", uri=True, timeout=0.5)
+    connection.execute("PRAGMA query_only = ON")
+    return contextlib.closing(connection)
+
+
+def tables(db):
+    return {name for (name,) in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+
+
+def opencode_usage(session, event, model, vendor, time, title, project, counts, legacy):
+    cache = obj(counts.get("cache"))
+    read = integer(cache.get("read"))
+    write = integer(cache.get("write"))
+    inp = token_sum(integer(counts.get("input")), read, write)
+    output = integer(counts.get("output"))
+    reasoning = integer(counts.get("reasoning"))
+    total = integer(counts.get("total")) if legacy else None
+    if total is None or total != token_sum(inp, output):
+        output = token_sum(output, reasoning)
+    return record("opencode", session, event, {
+        "input": inp, "output": output, "total": total if total is not None else token_sum(inp, output),
+        "cachedInput": read, "cacheWrite": write, "reasoning": reasoning,
+    }, model=model, time=time, title=title, project=project, vendor=vendor)
+
+
+def opencode_db(path):
+    with database(path) as db:
+        names = tables(db)
+        recognized = False
+        for messages, sessions in (("session_message", "session_v2"), ("message", "session")):
+            if messages not in names or sessions not in names:
+                continue
+            recognized = True
+            legacy = messages == "message"
+            fields = ("$.modelID", "$.providerID") if legacy else ("$.model.id", "$.model.providerID")
+            condition = "json_extract(m.data, '$.role')='assistant'" if legacy else "m.type='assistant'"
+            columns = {column[1] for column in db.execute(f"PRAGMA table_info({sessions})")}
+            fork_filter = (
+                "AND (s.fork_session_id IS NULL OR m.time_created >= s.time_created)"
+                if "fork_session_id" in columns else ""
+            )
+            query = f"""
+              SELECT m.session_id, m.id, json_extract(m.data, ?), json_extract(m.data, ?),
+                     m.time_created, s.title, s.directory, json_extract(m.data, '$.tokens')
+              FROM {messages} AS m JOIN {sessions} AS s ON s.id=m.session_id
+              WHERE {condition} AND json_type(m.data, '$.tokens')='object' {fork_filter}
+            """
+            for *metadata, raw in db.execute(query, fields):
+                yield opencode_usage(*metadata, obj(json.loads(raw)), legacy)
+        if not recognized:
+            raise ValueError("Unrecognized OpenCode database schema")
+
+
+def opencode_sources():
+    home = directory(".local/share", "XDG_DATA_HOME") / "opencode"
+    db_override = os.environ.get("OPENCODE_DB")
+    if db_override and db_override != ":memory:":
+        override = Path(db_override)
+        path = override if override.is_absolute() else home / override
+        if path.is_file():
+            yield path, opencode_db
+    elif db_override != ":memory:":
+        for path in sorted(home.glob("opencode*.db")):
+            if path.is_file() and (path.stem == "opencode" or path.stem.startswith("opencode-")):
+                yield path, opencode_db
+
+    storage = home / "storage"
+    metadata = {}
+    for path in sorted((storage / "session").glob("*/*.json")):
+        session = optional_object(path)
+        if isinstance(session.get("id"), str):
+            metadata[session["id"]] = session
+
+    def old_message(path):
+        message = json_object(path)
+        if message.get("role") != "assistant" or not isinstance(message.get("tokens"), dict):
+            return
+        session_id = message.get("sessionID") or path.parent.name
+        session = metadata.get(session_id, {})
+        time = obj(message.get("time"))
+        yield opencode_usage(
+            session_id, message.get("id") or path.stem,
+            message.get("modelID"), message.get("providerID"), time.get("completed") or time.get("created"),
+            session.get("title"), session.get("directory") or obj(message.get("path")).get("cwd"),
+            message["tokens"], True,
+        )
+
+    for path in sorted((storage / "message").glob("*/*.json")):
+        if path.is_file():
+            yield path, old_message
+
+
+def kimi_usage(session, event, usage, *, legacy=False, **metadata):
+    read = integer(usage.get("input_cache_read" if legacy else "inputCacheRead"))
+    write = integer(usage.get("input_cache_creation" if legacy else "inputCacheCreation"))
+    inp = token_sum(integer(usage.get("input_other" if legacy else "inputOther")), read, write)
+    output = integer(usage.get("output"))
+    return record("kimi", session, event, {
+        "input": inp, "output": output, "total": token_sum(inp, output),
+        "cachedInput": read, "cacheWrite": write,
+    }, **metadata)
+
+
+def kimi_current(path):
+    agent = path.parent
+    session = agent.parent.parent
+    state = optional_object(session / "state.json")
+    created = timestamp(state.get("createdAt"))
+    history = []
+    for index, line in json_lines(path):
+        if line.get("type") == "forked":
+            history.clear()
+            continue
+        if line.get("type") != "usage.record" or not isinstance(line.get("usage"), dict):
+            continue
+        time = timestamp(line.get("time"))
+        if state.get("forkedFrom") and created and time and time < created:
+            continue
+        history.append(kimi_usage(
+            session.name, f"{agent.name}:{index}", line["usage"], model=line.get("model"),
+            time=time, title=state.get("title"), project=state.get("cwd"), vendor=line.get("providerID"),
+        ))
+    yield from history
+
+
+def kimi_legacy(path):
+    agent = path.parent
+    is_subagent = agent.parent.name == "subagents"
+    session = agent.parent.parent if is_subagent else agent
+    state = optional_object(session / "state.json")
+    for index, line in json_lines(path):
+        message = obj(line.get("message")) or line
+        if message.get("type") != "StatusUpdate":
+            continue
+        payload = obj(message.get("payload"))
+        usage = payload.get("token_usage")
+        if not isinstance(usage, dict):
+            continue
+        stream = agent.name if is_subagent else "main"
+        yield kimi_usage(
+            session.name, f"legacy:{stream}:{payload.get('message_id') or index}", usage, legacy=True,
+            model=payload.get("model"), time=line.get("timestamp", line.get("time")),
+            title=state.get("title"), project=state.get("cwd"), vendor=payload.get("provider"),
+        )
+
+
+def kimi_sources():
+    current = directory(".kimi-code", "KIMI_CODE_HOME") / "sessions"
+    legacy = directory(".kimi", "KIMI_SHARE_DIR") / "sessions"
+    for path in sorted(current.glob("*/*/agents/*/wire.jsonl")):
+        if path.is_file():
+            yield path, kimi_current
+    for pattern in ("*/*/wire.jsonl", "*/*/subagents/*/wire.jsonl"):
+        for path in sorted(legacy.glob(pattern)):
+            if path.is_file():
+                yield path, kimi_legacy
+
+
+CODEX_COUNTS = {
+    "input": "input_tokens", "output": "output_tokens", "total": "total_tokens",
+    "cachedInput": "cached_input_tokens", "cacheWrite": "cache_write_input_tokens",
+    "reasoning": "reasoning_output_tokens",
+}
+
+
+def codex_counts(value):
+    fields = obj(value)
+    return {key: integer(fields.get(remote)) for key, remote in CODEX_COUNTS.items()}
+
+
+def codex_difference(current, previous):
+    if previous is None:
+        return current
+    result = {}
+    for key, after in current.items():
+        before = previous[key]
+        result[key] = after - before if after is not None and before is not None else None
+    if any(value is not None and value < 0 for value in result.values()):
+        return {}
+    return result
+
+
+def codex_file(path, titles):
+    thread = vendor = project = current_model = turn = previous = pending = last_modern = None
+    models = {}
+    entries = []
+
+    for _, line in json_lines(path):
+        payload = obj(line.get("payload"))
+        kind = line.get("type")
+        stamp = line.get("timestamp")
+        if kind == "session_meta" and thread is None:
+            thread = payload.get("id")
+            vendor = payload.get("model_provider")
+            project = payload.get("cwd")
+            current_model = payload.get("model")
+        elif kind == "turn_context":
+            turn = payload.get("turn_id") or turn
+            current_model = payload.get("model") or current_model
+            if isinstance(turn, str) and isinstance(current_model, str):
+                models[turn] = current_model
+        elif kind == "token_usage_record":
+            identity = payload.get("thread_id") or thread
+            response = payload.get("response_id")
+            counts = codex_counts(payload.get("usage"))
+            if not identity or (thread and identity != thread) or not isinstance(response, str) or not any(counts.values()):
+                continue
+            response_turn = payload.get("turn_id") or turn
+            last_modern = (response_turn, counts, codex_counts(payload.get("thread_token_usage")))
+            if pending and (pending[2] != response_turn or pending[5] != counts):
+                entries.append(pending)
+            pending = None
+            entries.append((identity, "response:" + response, response_turn, current_model, stamp, counts))
+        elif kind == "event_msg":
+            event_type = payload.get("type")
+            if event_type in ("task_started", "turn_started"):
+                turn = payload.get("turn_id") or turn
+            elif event_type == "token_count" and thread:
+                info = obj(payload.get("info"))
+                now = codex_counts(info.get("total_token_usage"))
+                if not any(value is not None for value in now.values()) or now == previous:
+                    continue
+                if previous is None:
+                    recent = codex_counts(info.get("last_token_usage"))
+                    counts = recent if any(value is not None for value in recent.values()) else now
+                else:
+                    counts = codex_difference(now, previous)
+                previous = now
+                if not any(counts.values()):
+                    continue
+                if last_modern and (last_modern[2] == now or (last_modern[0] == turn and last_modern[1] == counts)):
+                    last_modern = None
+                    continue
+                last_modern = None
+                if pending:
+                    entries.append(pending)
+                counters = [str(now[key]) if now[key] is not None else "-" for key in
+                            ("input", "output", "total", "cachedInput", "cacheWrite", "reasoning")]
+                identity = "legacy:" + str(stamp or "") + ":" + ":".join(counters)
+                pending = (thread, identity, turn, current_model, stamp, counts)
+    if pending:
+        entries.append(pending)
+    for thread, event, turn, model, time, counts in entries:
+        yield record("codex", thread, event, counts, model=models.get(turn, model), time=time,
+                     title=titles.get(thread), project=project, vendor=vendor)
+
+
+def codex_sources():
+    home = directory(".codex", "CODEX_HOME")
+    titles = {}
+    index = home / "session_index.jsonl"
+    if index.is_file():
+        for _, line in json_lines(index):
+            if isinstance(line.get("id"), str) and isinstance(line.get("thread_name"), str):
+                titles[line["id"]] = line["thread_name"]
+
+    def parse(path):
+        return codex_file(path, titles)
+
+    for subdirectory in ("sessions", "archived_sessions"):
+        for path in sorted((home / subdirectory).rglob("rollout-*")):
+            if path.is_file() and path.suffix in (".jsonl", ".zst"):
+                yield path, parse
+
+
+def claude_file(path):
+    titles = {}
+    rows = {}
+    for _, line in json_lines(path):
+        session = line.get("sessionId")
+        if not isinstance(session, str):
+            continue
+        if line.get("type") == "custom-title" and isinstance(line.get("customTitle"), str):
+            titles[session] = line["customTitle"]
+        if line.get("type") != "assistant":
+            continue
+        message = obj(line.get("message"))
+        if message.get("model") == "<synthetic>":
+            continue
+        usage = obj(message.get("usage"))
+        inp = integer(usage.get("input_tokens"))
+        read = integer(usage.get("cache_read_input_tokens"))
+        write = integer(usage.get("cache_creation_input_tokens"))
+        output = integer(usage.get("output_tokens"))
+        total_input = token_sum(inp, read, write)
+        details = obj(usage.get("output_tokens_details"))
+        reasoning = integer(details.get("reasoning_tokens"))
+        if reasoning is None:
+            reasoning = integer(details.get("thinking_tokens"))
+        row = record("claude", session, message.get("id"), {
+            "input": total_input, "output": output, "cachedInput": read if read is not None or inp is None else 0,
+            "cacheWrite": write if write is not None or inp is None else 0, "reasoning": reasoning,
+        }, model=message.get("model"), time=line.get("timestamp"), project=line.get("cwd"), vendor="anthropic",
+            cache_write_long=integer(obj(usage.get("cache_creation")).get("ephemeral_1h_input_tokens")))
+        if row is None:
+            continue
+        key = (session, row["eventID"])
+        previous = rows.get(key)
+        if previous is None or previous["tokens"].get("output", 0) <= (output or 0):
+            rows[key] = row
+    for row in rows.values():
+        title = titles.get(row["conversationID"])
+        if title:
+            row["title"] = title
+        yield row
+
+
+def claude_sources():
+    for path in sorted((directory(".claude", "CLAUDE_CONFIG_DIR") / "projects").rglob("*.jsonl")):
+        if path.is_file():
+            yield path, claude_file
+
+
+def first(mapping, *keys):
+    return next((mapping[key] for key in keys if mapping.get(key) is not None), None)
+
+
+def stored_counts(data, input_includes_cache):
+    raw_input = integer(first(data, "inputTokens", "input_tokens"))
+    hit = integer(first(data, "cachedReadTokens", "cacheReadInputTokens", "cacheReadTokens", "cache_read_input_tokens"))
+    write = integer(first(data, "cacheCreationTokens", "cacheCreationInputTokens", "cacheWriteTokens", "cache_creation_input_tokens"))
+    return {
+        "input": raw_input if input_includes_cache or raw_input is None else token_sum(raw_input, hit, write),
+        "output": integer(first(data, "outputTokens", "output_tokens")),
+        "total": integer(first(data, "totalTokens", "total_tokens")),
+        "cachedInput": hit, "cacheWrite": write,
+        "reasoning": integer(first(data, "reasoningTokens", "reasoning_tokens")),
+    }
+
+
+def capture_paths(subdirectory):
+    if sys.platform == "darwin":
+        default = "Library/Application Support/CLI Token Usage/Captures"
+    elif os.name == "nt":
+        default = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "CLI Token Usage" / "Captures"
+    else:
+        default = ".local/share/cli-token-usage/captures"
+    root = directory(default, "TOKEN_USAGE_CAPTURE_DIR") / subdirectory
+    for path in sorted(root.rglob("*")):
+        if path.is_file() and path.suffix.lower() in (".jsonl", ".ndjson", ".json"):
+            yield path
+
+
+def capture_lines(path):
+    if path.suffix.lower() == ".json":
+        yield 1, json_object(path)
+    else:
+        yield from json_lines(path)
+
+
+def explicit_model(value):
+    ambiguous = {"unknown", "auto", "auto balance", "auto-balance", "auto-fast", "auto-fastest"}
+    if isinstance(value, str) and value.strip().lower() not in ambiguous:
+        return value.strip() or None
+    return None
+
+
+def cursor_file(path):
+    models = {}
+    projects = {}
+    using_subagent = set()
+    row_number = 0
+    for _, line in capture_lines(path):
+        session = first(line, "sessionId", "session_id")
+        if not isinstance(session, str):
+            continue
+        kind = line.get("type")
+        if kind == "system" and line.get("subtype") == "init":
+            models[session] = line.get("model")
+            projects[session] = line.get("cwd")
+        elif kind == "tool_call":
+            if any("tasktoolcall" in key.lower() or "subagent" in key.lower() for key in obj(line.get("tool_call"))):
+                using_subagent.add(session)
+        elif kind == "result" and isinstance(line.get("usage"), dict):
+            usage = line["usage"]
+            model = None if session in using_subagent else explicit_model(
+                line.get("model") or usage.get("model") or models.get(session)
+            )
+            using_subagent.discard(session)
+            row = record(
+                "cursor", session, first(line, "requestId", "request_id") or f"{path.name}-{row_number}",
+                stored_counts(usage, False), model=model,
+                time=first(line, "timestamp_ms", "timestamp") or path.stat().st_mtime,
+                project=line.get("cwd") or projects.get(session),
+            )
+            if row:
+                row_number += 1
+                yield row
+
+
+def cursor_sources():
+    for path in sorted((Path.home() / ".cursor" / "projects").rglob("*.txt")):
+        if path.parent.name == "agent-tools" and path.is_file():
+            yield path, cursor_file
+    for path in capture_paths("Cursor"):
+        yield path, cursor_file
+
+
+def grok_result(usage, session, event, time, title=None, project=None, *, inclusive=True, fallback_model=None,
+                model_breakdown=None):
+    breakdown = obj(model_breakdown) or obj(usage.get("modelUsage"))
+    rows = []
+    for model_id, fields in sorted(breakdown.items()):
+        row = record(
+            "grok", session, f"{event}:model:{model_id}", stored_counts(obj(fields), inclusive),
+            model=explicit_model(model_id), time=time, title=title, project=project,
+        )
+        if row:
+            rows.append(row)
+
+    counts = stored_counts(usage, inclusive)
+    if not rows:
+        yield record("grok", session, f"{event}:total", counts, model=explicit_model(fallback_model),
+                     time=time, title=title, project=project)
+        return
+    yield from rows
+
+    def resolved(data):
+        if data.get("total") is not None:
+            return data["total"]
+        if data.get("input") is not None and data.get("output") is not None:
+            return token_sum(data["input"], data["output"])
+        return None
+
+    count_total = resolved(counts)
+    model_totals = [resolved(row["tokens"]) for row in rows]
+    if count_total is None or any(value is None for value in model_totals) or count_total <= sum(model_totals):
+        return
+    remainder = {"total": count_total - sum(model_totals)}
+    for key in ("input", "output", "cachedInput", "cacheWrite", "reasoning"):
+        values = [row["tokens"].get(key) for row in rows]
+        if counts.get(key) is not None and all(value is not None for value in values):
+            if counts[key] >= sum(values):
+                remainder[key] = counts[key] - sum(values)
+    row = record("grok", session, f"{event}:unassigned", remainder, time=time, title=title, project=project)
+    yield row or record("grok", session, f"{event}:unassigned", {"total": remainder["total"]},
+                        time=time, title=title, project=project)
+
+
+def grok_metadata(path):
+    summary = optional_object(path.parent / "summary.json")
+    title = summary.get("session_summary")
+    project = obj(summary.get("info")).get("cwd") or summary.get("cwd")
+    if not project:
+        try:
+            project = (path.parent.parent / ".cwd").read_text(encoding="utf-8").strip()
+        except (OSError, UnicodeError):
+            pass
+    return title, project
+
+
+def grok_turns(report, session, title=None, project=None):
+    session = report.get("sessionId") or session
+    turns = report.get("turns")
+    if not isinstance(turns, list):
+        return
+    for turn in turns:
+        turn = obj(turn)
+        number = integer(turn.get("turnNumber"))
+        if number:
+            yield from grok_result(turn, session, f"native-turn:{number}", turn.get("endedAt"), title, project)
+
+
+def grok_ledger(path):
+    yield from grok_turns(json_object(path), path.parent.name, *grok_metadata(path))
+
+
+def grok_updates(path):
+    title, project = grok_metadata(path)
+    session = path.parent.name
+    turn = 0
+    for _, line in json_lines(path):
+        params = obj(line.get("params"))
+        update = obj(params.get("update")) or line
+        usage = update.get("usage")
+        if update.get("sessionUpdate") != "turn_completed" or not isinstance(usage, dict):
+            continue
+        turn += 1
+        if params.get("sessionId", session) != session:
+            continue
+        meta = obj(params.get("_meta"))
+        event = update.get("prompt_id") or meta.get("eventId") or f"completed-{turn}"
+        time = meta.get("agentTimestampMs", line.get("timestamp"))
+        yield from grok_result(usage, session, f"native-update:{event}", time, title, project)
+
+
+def grok_capture(path):
+    projects = {}
+    row_number = 0
+    for _, line in capture_lines(path):
+        if isinstance(line.get("turns"), list) and isinstance(line.get("sessionId"), str):
+            rows = [row for row in grok_turns(line, line["sessionId"]) if row]
+            yield from rows
+            row_number += len(rows)
+            continue
+        session = first(line, "sessionId", "session_id")
+        if not isinstance(session, str):
+            continue
+        kind = line.get("type")
+        if kind == "system" and line.get("subtype") == "init":
+            projects[session] = line.get("cwd")
+        elif kind in ("end", "result", "error", None) and isinstance(line.get("usage"), dict):
+            event = first(line, "requestId", "request_id") or f"{path.name}-{row_number}"
+            time = line.get("timestamp") or path.stat().st_mtime
+            rows = [row for row in grok_result(
+                line["usage"], session, f"headless:{event}", time, project=projects.get(session), inclusive=False,
+                fallback_model=line.get("model"), model_breakdown=line.get("modelUsage"),
+            ) if row]
+            yield from rows
+            row_number += len(rows)
+
+
+def grok_sources():
+    sessions = directory(".grok", "GROK_HOME") / "sessions"
+    for pattern, parser in (("usage.json", grok_ledger), ("updates.jsonl", grok_updates)):
+        for path in sorted(sessions.rglob(pattern)):
+            if path.is_file():
+                yield path, parser
+    for path in capture_paths("Grok"):
+        yield path, grok_capture
+
+
+def zcode_vendor(vendor):
+    if not isinstance(vendor, str):
+        return None
+    lower = vendor.lower()
+    if lower in ("zai", "zhipu", "bigmodel") or lower.startswith(("zai-", "account:zai-", "account:bigmodel-")):
+        return "zai"
+    return vendor
+
+
+def zcode_counts(inp, output, hit, write, reasoning, total):
+    cache = token_sum(hit, write)
+    inclusive = inp if inp is not None else cache
+    if inp is not None and cache:
+        with_cache = token_sum(inp, cache)
+        matches_total = output is not None and total is not None and token_sum(with_cache, output) == total
+        if inp < cache or matches_total:
+            inclusive = with_cache
+    return {
+        "input": inclusive, "output": output, "cachedInput": hit, "cacheWrite": write,
+        "reasoning": reasoning, "total": total,
+    }
+
+
+def zcode_db(path):
+    with database(path) as db:
+        has_session = "session" in tables(db)
+        metadata = "s.title, s.directory" if has_session else "NULL, NULL"
+        join = "LEFT JOIN session AS s ON s.id = u.session_id" if has_session else ""
+        for row in db.execute(f"""
+            SELECT u.id, u.session_id, u.model_id, u.started_at, u.provider_id,
+                   u.input_tokens, u.output_tokens, u.cache_read_input_tokens, u.cache_creation_input_tokens,
+                   u.reasoning_tokens, coalesce(u.provider_total_tokens, u.computed_total_tokens), {metadata}
+            FROM model_usage AS u {join}
+            WHERE u.status != 'running'
+            ORDER BY u.started_at, u.id
+        """):
+            event, session, model, time, vendor, *data = row
+            yield record("zcode", session, event, zcode_counts(*data[:6]), model=model, time=time,
+                         title=data[6], project=data[7], vendor=zcode_vendor(vendor))
+
+
+def zcode_rollout(path):
+    for _, line in json_lines(path):
+        if line.get("type") != "model_io" or not isinstance(line.get("requestId"), str):
+            continue
+        response = obj(line.get("response"))
+        model = obj(line.get("model"))
+        usage = obj(response.get("usage"))
+        counts = zcode_counts(*(integer(usage.get(key)) for key in
+                               ("inputTokens", "outputTokens", "cacheReadTokens", "cacheWriteTokens",
+                                "reasoningTokens", "totalTokens")))
+        yield record(
+            "zcode", line.get("sessionId") or path.stem.removeprefix("model-io-"),
+            f"{line['requestId']}:{integer(line.get('attempt')) or 0}", counts,
+            model=model.get("modelId") or response.get("modelId"),
+            time=line.get("startedAt") or line.get("completedAt"), vendor=zcode_vendor(model.get("providerId")),
+        )
+
+
+def zcode_sources():
+    db = directory(".zcode/cli/db/db.sqlite", "ZCODE_SESSION_DB_PATH")
+    if db.is_file():
+        yield db, zcode_db
+    for path in sorted((Path.home() / ".zcode" / "cli" / "rollout").rglob("model-io-*.jsonl")):
+        if path.is_file():
+            yield path, zcode_rollout
+
+
+def varint(data, start):
+    value = 0
+    for shift in range(0, 64, 7):
+        if start >= len(data):
+            break
+        byte = data[start]
+        start += 1
+        if shift == 63 and byte > 1:
+            break
+        value |= (byte & 127) << shift
+        if byte < 128:
+            return value, start
+    raise ValueError("Invalid protobuf varint")
+
+
+def proto(data):
+    if not isinstance(data, bytes):
+        return {}
+    fields = {}
+    start = 0
+    try:
+        while start < len(data):
+            tag, start = varint(data, start)
+            number, kind = tag >> 3, tag & 7
+            if not number:
+                return {}
+            if kind == 0:
+                value, start = varint(data, start)
+            else:
+                if kind == 2:
+                    length, start = varint(data, start)
+                elif kind in (1, 5):
+                    length = 8 if kind == 1 else 4
+                else:
+                    return {}
+                end = start + length
+                if end > len(data):
+                    return {}
+                value = data[start:end] if kind == 2 else None
+                start = end
+            if value is not None:
+                fields.setdefault(number, []).append(value)
+    except ValueError:
+        return {}
+    return fields
+
+
+def proto_value(data, key):
+    return data.get(key, [None])[-1]
+
+
+def proto_text(data, key):
+    value = proto_value(data, key)
+    if isinstance(value, bytes):
+        try:
+            return value.decode("utf-8") or None
+        except UnicodeError:
+            pass
+    return None
+
+
+def antigravity_generations(db, names):
+    if "gen_metadata" not in names:
+        return {}, {}
+    pending = []
+    enum_names = {}
+    for (data,) in db.execute("SELECT data FROM gen_metadata WHERE data IS NOT NULL ORDER BY idx"):
+        fields = proto(proto_value(proto(data), 1))
+        name = proto_text(fields, 19)
+        if name and (name.startswith("MODEL_PLACEHOLDER_") or name.strip("mM").isdecimal()):
+            name = None
+        metadata = {}
+        for entry in fields.get(20, []):
+            entry = proto(entry)
+            metadata[proto_text(entry, 1)] = proto_text(entry, 2)
+        enum = metadata.get("model_enum")
+        enum = integer(enum.removeprefix("MODEL_PLACEHOLDER_").lstrip("mM")) if isinstance(enum, str) else None
+        step = integer(metadata.get("last_step_index"))
+        if name and enum is not None:
+            enum_names.setdefault(enum, set()).add(name)
+            if enum < 1000:
+                enum_names.setdefault(enum + 1000, set()).add(name)
+        if step is not None and (name or enum is not None):
+            pending.append((step + 1, name, enum))
+    step_names = {}
+    for step, name, enum in pending:
+        name = name or unique(enum_names.get(enum))
+        if name:
+            step_names.setdefault(step, set()).add(name)
+    return enum_names, step_names
+
+
+def unique(values):
+    return next(iter(values)) if values and len(values) == 1 else None
+
+
+def antigravity_file(path):
+    with database(path) as db:
+        db.execute("BEGIN")
+        meta = db.execute("SELECT cascade_id FROM trajectory_meta LIMIT 1").fetchone()
+        conversation = meta[0] if meta and meta[0] else path.stem
+        names = tables(db)
+        enum_names, step_names = antigravity_generations(db, names)
+        for step, blob in db.execute("SELECT idx, metadata FROM steps WHERE metadata IS NOT NULL ORDER BY idx"):
+            metadata = proto(blob)
+            usage = proto(proto_value(metadata, 9))
+            uncached = integer(proto_value(usage, 2))
+            output = integer(proto_value(usage, 3))
+            cache = integer(proto_value(usage, 5))
+            reasoning = integer(proto_value(usage, 9))
+            if all(value is None for value in (uncached, output, cache, reasoning)):
+                continue
+            inp = token_sum(uncached, cache) or 0
+            if output is None:
+                output = token_sum(integer(proto_value(usage, 10)), reasoning) or 0
+            exact = unique(step_names.get(step))
+            by_enum = unique(enum_names.get(proto_value(usage, 1)))
+            model = None if exact and by_enum and exact != by_enum else exact or by_enum
+            vendor = None
+            if model:
+                for prefix, vendor_name in (("gemini-", "google"), ("claude-", "anthropic"), ("gpt-", "openai")):
+                    if model.lower().startswith(prefix):
+                        vendor = vendor_name
+                        break
+            time = None
+            for field in (1, 6, 7, 8, 32):
+                stamp = proto(proto_value(metadata, field))
+                seconds = integer(proto_value(stamp, 1))
+                nanos = integer(proto_value(stamp, 2)) or 0
+                if seconds and seconds <= 253_402_300_799 and nanos < 1_000_000_000:
+                    time = seconds + nanos / 1_000_000_000
+                    break
+            yield record("antigravity", conversation, str(step), {
+                "input": inp, "output": output, "total": token_sum(inp, output),
+                "cachedInput": cache or 0, "reasoning": reasoning or 0,
+            }, model=model, time=time, vendor=vendor)
+
+
+def antigravity_sources():
+    roots = {directory(".gemini/antigravity-cli", "ANTIGRAVITY_CLI_DIR"), Path.home() / ".gemini" / "antigravity"}
+    for root in sorted(roots):
+        for path in sorted((root / "conversations").rglob("*.db")):
+            if path.is_file():
+                yield path, antigravity_file
+
+
+SOURCES = {
+    "codex": codex_sources,
+    "claude": claude_sources,
+    "opencode": opencode_sources,
+    "kimi": kimi_sources,
+    "grok": grok_sources,
+    "cursor": cursor_sources,
+    "zcode": zcode_sources,
+    "antigravity": antigravity_sources,
+}
+
+
+def scan(provider):
+    result = {}
+    selected = [provider] if provider else SOURCES
+    for name in selected:
+        failures = 0
+        succeeded = 0
+        sessions_by_parser = {}
+        for path, parse in SOURCES[name]():
+            try:
+                rows = list(parse(path))
+            except (OSError, UnicodeError, ValueError, sqlite3.Error):
+                failures += 1
+                continue
+            succeeded += 1
+            earlier_sources = {
+                grok_updates: (grok_ledger,),
+                grok_capture: (grok_ledger, grok_updates),
+                zcode_rollout: (zcode_db,),
+            }.get(parse, ())
+            earlier_sessions = tuple(sessions_by_parser[source] for source in earlier_sources if source in sessions_by_parser)
+            sessions = sessions_by_parser.setdefault(parse, set())
+            for row in rows:
+                if row and not any(row["conversationID"] in members for members in earlier_sessions):
+                    sessions.add(row["conversationID"])
+                    key = (row["provider"], row["conversationID"], row["eventID"])
+                    old = result.get(key)
+                    if old is None or (name == "claude" and (
+                        row["tokens"].get("output", 0) > old["tokens"].get("output", 0)
+                    )):
+                        result[key] = row
+        if failures:
+            print(f"{name}: could not read {failures} usage source(s)", file=sys.stderr)
+            if provider and not succeeded:
+                raise SystemExit(1)
+    return list(result.values())
+
+
+def main():
+    parser = argparse.ArgumentParser(prog="token-usage-agent")
+    commands = parser.add_subparsers(dest="command", required=True)
+    scan_command = commands.add_parser("scan", help="Emit available local usage records as a JSON array")
+    scan_command.add_argument("--provider", choices=sorted(SOURCES))
+    args = parser.parse_args()
+    json.dump(scan(args.provider), sys.stdout, ensure_ascii=True, separators=(",", ":"))
+    sys.stdout.write("\n")
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,656 @@
+import Darwin
+import Foundation
+import UsageCore
+
+@main
+struct TokenUsageCLI {
+    static func main() async {
+        let engine = UsageEngine()
+        var language = AppLanguage.system
+        do {
+            language = try await engine.load().settings.language
+            let arguments = Array(CommandLine.arguments.dropFirst())
+            let cli = Terminal(engine: engine, language: language)
+            try await cli.run(arguments)
+        } catch {
+            let prefix = language.text("Error", "错误")
+            FileHandle.standardError.write(Data("\(prefix) · \(Terminal.safe(error.localizedDescription))\n".utf8))
+            exit(1)
+        }
+    }
+}
+
+private struct Terminal {
+    let engine: UsageEngine
+    let language: AppLanguage
+
+    func run(_ arguments: [String]) async throws {
+        let knownCommands = [
+            "overview", "sessions", "models", "sources", "accounts", "scan", "watch", "settings",
+            "pricing", "updates", "remote", "import", "export", "capture", "help", "version",
+        ]
+        let command: String
+        let rest: [String]
+        if let first = arguments.first, knownCommands.contains(first) || first == "--version" {
+            command = first
+            rest = Array(arguments.dropFirst())
+        } else if arguments.first?.hasPrefix("-") == true || arguments.isEmpty {
+            command = "overview"
+            rest = arguments
+        } else {
+            throw failure("Unknown command. Run token-usage help.", "未知命令，请运行 token-usage help。")
+        }
+        if rest.contains("--help") || rest.contains("-h") || command == "help" {
+            help()
+            return
+        }
+
+        switch command {
+        case "version", "--version":
+            print("token-usage \(UpdateFeed.version)")
+        case "overview", "sessions", "models":
+            let query = try Query(rest, language: language)
+            let snapshot = try await usageSnapshot(query)
+            try report(command, snapshot: snapshot, query: query)
+        case "sources", "accounts":
+            let query = try Query(rest, language: language)
+            let scope: UsageEngine.CheckKind = command == "sources" ? .usage : .quota
+            let snapshot = if query.cached {
+                try await engine.load()
+            } else {
+                try await engine.tick(force: true, provider: query.provider, fetch: scope)
+            }
+            if command == "sources" {
+                try sources(snapshot, provider: query.provider, json: query.json)
+            } else {
+                try accounts(snapshot, provider: query.provider, json: query.json)
+            }
+        case "scan":
+            let query = try Query(rest, language: language)
+            let snapshot = try await engine.tick(force: true, provider: query.provider, fetch: .all)
+            try report("overview", snapshot: snapshot, query: query)
+        case "watch":
+            try await watch(Query(rest, language: language))
+        case "settings":
+            try await settings(rest)
+        case "pricing":
+            try await pricing(rest)
+        case "updates":
+            try await updates(rest)
+        case "remote":
+            try await remote(rest)
+        case "import":
+            try await importUsage(rest)
+        case "export":
+            try await exportUsage(rest)
+        case "capture":
+            try await capture(rest)
+        default:
+            break
+        }
+    }
+
+    private struct Query {
+        var provider: Provider?
+        var model: String?
+        var search = ""
+        var session: String?
+        var since: Date?
+        var json = false
+        var cached = false
+        var watchEvery = 5
+
+        init(_ arguments: [String], language: AppLanguage) throws {
+            var args = arguments.makeIterator()
+            func value(_ option: String) throws -> String {
+                guard let value = args.next() else {
+                    throw UsageError.invalidData(language.text("Missing value for \(option).", "\(option) 缺少参数。"))
+                }
+                return value
+            }
+            while let argument = args.next() {
+                switch argument {
+                case "--provider":
+                    provider = try Terminal.provider(value(argument), language: language)
+                case "--model":
+                    model = try value(argument)
+                case "--search":
+                    search = try value(argument)
+                case "--session":
+                    session = try value(argument)
+                case "--days":
+                    let raw = try value(argument)
+                    guard let days = Int(raw), (1...36_500).contains(days) else {
+                        throw UsageError.invalidData(language.text("Days must be an integer from 1 to 36500.", "天数必须是 1 到 36500 之间的整数。"))
+                    }
+                    since = Calendar.current.date(byAdding: .day, value: -days, to: Date())
+                case "--every":
+                    let raw = try value(argument)
+                    guard let seconds = Int(raw), (1...60).contains(seconds) else {
+                        throw UsageError.invalidData(language.text("Watch interval must be 1–60 seconds.", "监视间隔必须为 1 至 60 秒。"))
+                    }
+                    watchEvery = seconds
+                case "--json":
+                    json = true
+                case "--cached":
+                    cached = true
+                default:
+                    throw UsageError.invalidData(language.text("Unknown option \(argument).", "未知选项 \(argument)。"))
+                }
+            }
+        }
+
+        func records(in snapshot: UsageSnapshot) -> [UsageRecord] {
+            snapshot.filtered(provider: provider, model: model, search: search, since: since)
+                .filter { session == nil || $0.conversationID == session }
+        }
+    }
+
+    private struct Rollup: Encodable {
+        let name: String
+        let provider: Provider?
+        let modelVendor: String?
+        let conversationID: String?
+        let origin: String?
+        let project: String?
+        let latest: Date?
+        let usage: UsageSummary
+        let models: [Rollup]?
+
+        init(
+            _ name: String, provider: Provider? = nil, modelVendor: String? = nil, conversationID: String? = nil,
+            origin: String? = nil, project: String? = nil, latest: Date? = nil,
+            usage: UsageSummary, models: [Rollup]? = nil
+        ) {
+            self.name = name
+            self.provider = provider
+            self.modelVendor = modelVendor
+            self.conversationID = conversationID
+            self.origin = origin
+            self.project = project
+            self.latest = latest
+            self.usage = usage
+            self.models = models
+        }
+    }
+
+    private struct ModelKey: Hashable {
+        let provider: Provider
+        let model: String?
+        let vendor: String?
+    }
+
+    private func usageSnapshot(_ query: Query) async throws -> UsageSnapshot {
+        if query.cached { return try await engine.load() }
+        return try await engine.tick(provider: query.provider, fetch: .usage)
+    }
+
+    private func report(_ command: String, snapshot: UsageSnapshot, query: Query) throws {
+        let records = query.records(in: snapshot)
+        let pricing = snapshot.pricing
+        let rows: [Rollup]
+        let title: String
+        switch command {
+        case "sessions":
+            title = language.text("Conversation usage", "对话用量")
+            rows = ConversationUsage.group(records).map { group in
+                Rollup(
+                    group.title, provider: group.id.provider, conversationID: group.id.conversationID,
+                    origin: group.id.origin, project: group.project, latest: group.latest,
+                    usage: UsageSummary(group.records, pricing: pricing),
+                    models: modelRollups(group.records, pricing: pricing)
+                )
+            }
+        case "models":
+            title = language.text("Model usage", "模型用量")
+            rows = modelRollups(records, pricing: pricing)
+        default:
+            title = language.text("Usage overview", "用量概览")
+            let groups = Dictionary(grouping: records, by: \.provider)
+            rows = Provider.allCases.compactMap { provider in
+                guard let events = groups[provider] else { return nil }
+                return Rollup(provider.name, provider: provider, usage: UsageSummary(events, pricing: pricing))
+            }
+        }
+
+        let totals = UsageSummary(records, pricing: pricing)
+        if query.json {
+            struct Report: Encodable {
+                let summary: UsageSummary
+                let rows: [Rollup]
+            }
+            try writeJSON(Report(summary: totals, rows: rows))
+            return
+        }
+
+        print(title)
+        print(metricLine(totals))
+        if records.isEmpty {
+            print(language.text("No usage records match this view.", "暂无符合筛选条件的用量记录。"))
+            return
+        }
+        for row in rows {
+            printRollup(row, indent: "  ", includeProvider: command != "overview")
+            for model in row.models ?? [] {
+                printRollup(model, indent: "    ", includeProvider: false)
+            }
+        }
+    }
+
+    private func modelRollups(_ records: [UsageRecord], pricing: PricingCatalog) -> [Rollup] {
+        let models = Dictionary(grouping: records) {
+            ModelKey(provider: $0.provider, model: $0.model, vendor: $0.modelVendor)
+        }
+        return models.map { key, events in
+            Rollup(
+                key.model ?? "Unknown model", provider: key.provider, modelVendor: key.vendor,
+                usage: UsageSummary(events, pricing: pricing)
+            )
+        }.sorted {
+            if $0.usage.total.sum != $1.usage.total.sum { return $0.usage.total.sum > $1.usage.total.sum }
+            return [$0.name, $0.provider?.rawValue ?? "", $0.modelVendor ?? ""]
+                .lexicographicallyPrecedes([$1.name, $1.provider?.rawValue ?? "", $1.modelVendor ?? ""])
+        }
+    }
+
+    private func printRollup(_ row: Rollup, indent: String, includeProvider: Bool) {
+        let name = row.name == "Unknown model" ? language.text("Unknown model", "未知模型") : Self.safe(row.name)
+        let nameDetails = [
+            name,
+            includeProvider ? row.provider?.name : nil,
+            row.modelVendor.map(Self.safe),
+            row.origin.map(Self.safe),
+        ].compactMap { $0 }
+        print(indent + nameDetails.joined(separator: " · "))
+        if let id = row.conversationID {
+            let metadata = [id, row.project, row.latest?.ISO8601Format()].compactMap { $0 }.map(Self.safe)
+            print(indent + "  " + metadata.joined(separator: " · "))
+        }
+        print(indent + "  " + metricLine(row.usage))
+    }
+
+    private func metricLine(_ usage: UsageSummary) -> String {
+        [
+            language.text("Tokens", "Token") + " " + usage.total.text,
+            language.text("Input", "输入") + " " + usage.input.text,
+            language.text("Output", "输出") + " " + usage.output.text,
+            language.text("Cache hit", "缓存命中") + " " + usage.cacheHit.text,
+            language.text("Cache miss", "未命中缓存") + " " + usage.cacheMiss.text,
+            language.text("Cache write", "缓存写入") + " " + usage.cacheWrite.text,
+            language.text("Cache tokens", "缓存 Token") + " " + usage.cacheTokens.text,
+            language.text("Reasoning", "推理") + " " + usage.reasoning.text,
+            language.text("Estimated cost", "预估成本") + " " + usage.cost.text,
+            language.text("Requests", "请求") + " " + usage.eventCount.formatted(),
+        ].joined(separator: " · ")
+    }
+
+    private func sources(_ snapshot: UsageSnapshot, provider: Provider?, json: Bool) throws {
+        let entries = snapshot.sources.filter { provider == nil || $0.provider == provider }
+        if json {
+            struct Report: Encodable {
+                let sources: [SourceStatus]
+                let remote: [String: String]
+            }
+            try writeJSON(Report(sources: entries, remote: snapshot.remoteStatus))
+            return
+        }
+        if entries.isEmpty { print(language.text("No source checks in this process.", "当前进程尚未检查数据源。")) }
+        for item in entries {
+            let status = switch item.label {
+            case "Read error": language.text(item.label, "读取错误")
+            case "Usage available": language.text(item.label, "已读取用量")
+            case "No usage in source": language.text(item.label, "数据源无用量")
+            default: language.text(item.label, "未发现数据源")
+            }
+            print("\(item.provider.name) · \(status) · \(item.files) \(language.text("files", "个文件")) · \(item.events) \(language.text("requests", "个请求"))")
+            if item.failures > 0 { print("  \(item.failures) \(language.text("read errors", "项读取错误"))") }
+            if let note = item.note { print("  \(Self.safe(language.sourceNote(note)))") }
+        }
+        for (host, status) in snapshot.remoteStatus.sorted(by: { $0.key < $1.key }) {
+            let title = status == "Connected" ? language.text("Connected", "已连接") : status
+            print(Self.safe(host) + " · " + Self.safe(title))
+        }
+    }
+
+    private func accounts(_ snapshot: UsageSnapshot, provider: Provider?, json: Bool) throws {
+        let entries = snapshot.accounts.filter { provider == nil || $0.provider == provider }
+        if json {
+            try writeJSON(entries)
+            return
+        }
+        if entries.isEmpty { print(language.text("No account checks in this process.", "当前进程尚未检查账号。")) }
+        printAccounts(entries)
+    }
+
+    private func printAccounts(_ entries: [AccountStatus]) {
+        for account in entries {
+            print(account.provider.name + " · " + (account.executablePath == nil
+                ? language.text("CLI unavailable", "未找到 CLI")
+                : language.text("CLI available", "已安装 CLI")))
+            if let path = account.executablePath { print("  " + Self.safe(path)) }
+            for window in account.windows {
+                let title = Self.safe(language.quotaTitle(window.name))
+                let percentage = window.usedPercent.formatted(.number.precision(.fractionLength(0...2)))
+                var detail = "  \(title) · \(percentage)% \(language.text("used", "已用"))"
+                if let reset = window.resetsAt { detail += " · \(language.text("resets", "重置时间")) \(reset.ISO8601Format())" }
+                print(detail)
+            }
+            if let message = account.message { print("  \(Self.safe(language.accountNote(message)))") }
+        }
+    }
+
+    private func watch(_ query: Query) async throws {
+        struct Status: Encodable {
+            let timestamp: Date
+            let summary: UsageSummary
+            let accounts: [AccountStatus]
+            let remote: [String: String]
+        }
+
+        var previousScan: Date?
+        var previousCount: Int?
+        var previousAccounts: [Provider: Date] = [:]
+        while !Task.isCancelled {
+            let snapshot = try await engine.tick(provider: query.provider, fetch: .all)
+            let records = query.records(in: snapshot)
+            let changedUsage = snapshot.scannedAt != previousScan || records.count != previousCount
+            let changedAccounts = snapshot.accounts.filter { previousAccounts[$0.provider] != $0.checkedAt }
+            if changedUsage || !changedAccounts.isEmpty {
+                if query.json {
+                    try writeJSON(Status(
+                        timestamp: Date(), summary: UsageSummary(records, pricing: snapshot.pricing),
+                        accounts: snapshot.accounts, remote: snapshot.remoteStatus
+                    ), compact: true)
+                } else {
+                    print(Date().ISO8601Format())
+                    if changedUsage { try report("overview", snapshot: snapshot, query: query) }
+                    printAccounts(changedAccounts)
+                }
+                fflush(nil)
+                previousScan = snapshot.scannedAt
+                previousCount = records.count
+                for account in changedAccounts { previousAccounts[account.provider] = account.checkedAt }
+            }
+            try await Task.sleep(for: .seconds(query.watchEvery))
+        }
+    }
+
+    private func settings(_ arguments: [String]) async throws {
+        guard let setting = arguments.first else {
+            let settings = try await engine.load().settings
+            print(language.text("Language", "语言") + " · " + settings.language.rawValue)
+            print(language.text("Menu bar", "菜单栏") + " · " + status(settings.showMenuBar))
+            print("Dock · " + status(settings.showDock))
+            print(language.text("Automatic pricing refresh", "自动刷新价格") + " · " + status(settings.refreshPricesAutomatically))
+            print(language.text("Update feed", "更新源") + " · " + (settings.updateManifestURL?.absoluteString ?? status(false)))
+            for provider in Provider.allCases {
+                let value = settings.polling(for: provider)
+                let usage = value.usageSeconds.map { "\($0)s" } ?? status(false)
+                let quota = value.quotaSeconds.map { "\($0)s" } ?? status(false)
+                print(provider.name + " · " + language.text("Usage", "用量") + " " + usage
+                    + " · " + language.text("Quota", "配额") + " " + quota)
+            }
+            return
+        }
+        if setting == "--json", arguments.count == 1 {
+            try await writeJSON(engine.load().settings)
+            return
+        }
+        let update: @Sendable (inout AppSettings) throws -> Void
+        switch setting {
+        case "language":
+            guard arguments.count == 2 else { throw settingsUsage() }
+            let selected: AppLanguage = switch arguments[1].lowercased() {
+            case "system": .system
+            case "en", "english": .english
+            case "zh-cn", "simplifiedchinese": .simplifiedChinese
+            default: throw failure("Language must be system, en, or zh-CN.", "语言必须为 system、en 或 zh-CN。")
+            }
+            update = { $0.language = selected }
+        case "menu-bar", "dock", "price-auto":
+            guard arguments.count == 2 else { throw settingsUsage() }
+            let enabled = try toggle(arguments[1])
+            update = {
+                switch setting {
+                case "menu-bar": $0.showMenuBar = enabled
+                case "dock": $0.showDock = enabled
+                default: $0.refreshPricesAutomatically = enabled
+                }
+            }
+        case "update-feed":
+            guard arguments.count == 2 else { throw settingsUsage() }
+            let value = arguments[1]
+            let url = value.lowercased() == "off" ? nil : URL(string: value)
+            if url == nil && value.lowercased() != "off" {
+                throw failure("The update feed must be an HTTPS URL.", "更新源必须为 HTTPS 网址。")
+            }
+            update = { $0.updateManifestURL = url }
+        case "polling":
+            guard arguments.count == 4 else { throw settingsUsage() }
+            let provider = try Self.provider(arguments[1], language: language)
+            let kind = arguments[2]
+            guard kind == "usage" || kind == "quota" else { throw settingsUsage() }
+            let value = arguments[3].lowercased()
+            let seconds = value == "off" ? nil : Int(value)
+            guard value == "off" || seconds.map(PollingSettings.allowedSeconds.contains) == true else {
+                throw failure("The polling interval must be 15–86400 seconds, or off.", "轮询间隔必须为 15 至 86400 秒，或 off。")
+            }
+            update = {
+                var polling = $0.polling(for: provider)
+                if kind == "usage" { polling.usageSeconds = seconds }
+                else { polling.quotaSeconds = seconds }
+                $0.setPolling(polling, for: provider)
+            }
+        default:
+            throw settingsUsage()
+        }
+        let saved = try await engine.updateSettings(update)
+        print(saved.language.text("Settings saved.", "设置已保存。"))
+    }
+
+    private func toggle(_ value: String) throws -> Bool {
+        switch value.lowercased() {
+        case "on": true
+        case "off": false
+        default: throw failure("Enter on or off.", "请输入 on 或 off。")
+        }
+    }
+
+    private func status(_ value: Bool) -> String {
+        value ? language.text("On", "开启") : language.text("Off", "关闭")
+    }
+
+    private func settingsUsage() -> UsageError {
+        failure("Run token-usage help for setting names and values.", "请运行 token-usage help 查看设置项与参数。")
+    }
+
+    private func pricing(_ arguments: [String]) async throws {
+        let verb = arguments.first ?? "sources"
+        let json = arguments.dropFirst().elementsEqual(["--json"])
+        guard ["sources", "refresh"].contains(verb), arguments.count <= 1 || json else {
+            throw failure("Usage: token-usage pricing [sources|refresh] [--json]", "用法 token-usage pricing [sources|refresh] [--json]")
+        }
+        let snapshot = if verb == "refresh" { try await engine.refreshPricing() } else { try await engine.load() }
+        if json {
+            try writeJSON(snapshot.pricing)
+            return
+        }
+        try printPricing(snapshot.pricing)
+    }
+
+    private func updates(_ arguments: [String]) async throws {
+        guard arguments.isEmpty || arguments == ["check"] else {
+            throw failure("Run token-usage updates check.", "请运行 token-usage updates check。")
+        }
+        guard let update = try await engine.checkForUpdate() else {
+            print(language.text("You're using the latest version.", "当前已是最新版本。"))
+            return
+        }
+        print(language.text("Update available", "有可用更新") + " · " + Self.safe(update.version))
+        print(update.url.absoluteString)
+        if let notes = update.notes { print(Self.safe(notes)) }
+    }
+
+    private func remote(_ arguments: [String]) async throws {
+        let command = arguments.first ?? "list"
+        switch command {
+        case "list":
+            guard arguments.count <= 1 else { throw remoteUsage() }
+            let hosts = try await engine.load().settings.remoteHosts
+            if hosts.isEmpty { print(language.text("No SSH hosts saved.", "尚未保存 SSH 主机。")) }
+            for host in hosts { print(host.destination) }
+        case "add", "remove":
+            guard arguments.count == 2 else { throw remoteUsage() }
+            let host = try RemoteHost(destination: arguments[1])
+            _ = try await engine.updateSettings {
+                if command == "add", !$0.remoteHosts.contains(host) { $0.remoteHosts.append(host) }
+                if command == "remove" { $0.remoteHosts.removeAll { $0 == host } }
+            }
+            print(language.text("SSH hosts saved.", "SSH 主机已保存。"))
+        case "check", "scan":
+            let query = try Query(Array(arguments.dropFirst()), language: language)
+            let snapshot = try await engine.tick(force: true, provider: query.provider, fetch: .usage)
+            try sources(snapshot, provider: query.provider, json: query.json)
+        default:
+            throw remoteUsage()
+        }
+    }
+
+    private func remoteUsage() -> UsageError {
+        failure("Run token-usage help for SSH commands.", "请运行 token-usage help 查看 SSH 命令。")
+    }
+
+    private func importUsage(_ arguments: [String]) async throws {
+        guard let path = arguments.first else {
+            throw failure("Provide the path to a usage file.", "请提供用量文件路径。")
+        }
+        let query = try Query(Array(arguments.dropFirst()), language: language)
+        let count = try await engine.importFile(URL(filePath: path), provider: query.provider)
+        print(language.text("Usage records updated", "已更新用量记录") + " · " + count.formatted())
+    }
+
+    private func exportUsage(_ arguments: [String]) async throws {
+        guard let path = arguments.first else {
+            throw failure("Provide an export destination or - for stdout.", "请提供导出路径，或用 - 输出到标准输出。")
+        }
+        let query = try Query(Array(arguments.dropFirst()), language: language)
+        let snapshot = try await usageSnapshot(query)
+        let records = query.records(in: snapshot)
+        let data = try Interchange.encode(records)
+        if path == "-" {
+            FileHandle.standardOutput.write(data)
+            FileHandle.standardOutput.write(Data([10]))
+        } else {
+            let url = URL(filePath: path)
+            try data.write(to: url, options: [.atomic])
+            print(language.text("Usage records exported", "已导出用量记录") + " · " + records.count.formatted())
+        }
+    }
+
+    private func capture(_ arguments: [String]) async throws {
+        guard arguments.count == 1, let argument = arguments.first,
+              let provider = Provider(rawValue: argument), provider == .cursor || provider == .grok else {
+            throw failure("Pipe a Cursor or Grok structured stream to token-usage capture cursor|grok.",
+                          "请将 Cursor 或 Grok 的结构化输出用管道传入 token-usage capture cursor|grok。")
+        }
+        guard isatty(STDIN_FILENO) == 0 else {
+            throw failure("Capture expects structured data on stdin.", "capture 需要从标准输入读取结构化数据。")
+        }
+
+        let manager = FileManager.default
+        let temp = manager.temporaryDirectory.appending(path: "token-usage-capture-" + UUID().uuidString)
+        try manager.createDirectory(at: temp, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        defer { try? manager.removeItem(at: temp) }
+        let file = temp.appending(path: temp.lastPathComponent)
+        guard manager.createFile(atPath: file.path, contents: nil, attributes: [.posixPermissions: 0o600]) else {
+            throw failure("Could not open a temporary capture file.", "无法创建临时捕获文件。")
+        }
+        let output = try FileHandle(forWritingTo: file)
+        defer { try? output.close() }
+        while let block = try FileHandle.standardInput.read(upToCount: 262_144), !block.isEmpty {
+            try output.write(contentsOf: block)
+        }
+        try output.close()
+        let count = try await engine.importFile(file, provider: provider)
+        print(language.text("Usage records updated", "已更新用量记录") + " · " + count.formatted())
+    }
+
+    private func printPricing(_ catalog: PricingCatalog) throws {
+        print(language.text("Official pricing sources", "官方价格来源"))
+        if let attempt = catalog.lastAttemptAt {
+            print(language.text("Last refresh attempt", "最近刷新尝试") + " · " + attempt.ISO8601Format())
+        }
+        for source in catalog.sources.sorted(by: { $0.name < $1.name }) {
+            let sourceDetails = [
+                Self.safe(source.name), source.url.absoluteString,
+                "\(source.rates.count) \(language.text("rates", "个价格条目"))",
+                source.fetchedAt?.ISO8601Format()
+            ].compactMap { $0 }
+            print("  " + sourceDetails.joined(separator: " · "))
+            if let message = source.message { print("    " + Self.safe(message)) }
+        }
+        if catalog.sources.isEmpty {
+            print(language.text("Run token-usage pricing refresh to load the official prices.", "请运行 token-usage pricing refresh 获取官方价格。"))
+        }
+    }
+
+    private func writeJSON(_ value: some Encodable, compact: Bool = false) throws {
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        encoder.outputFormatting = compact ? [.sortedKeys] : [.sortedKeys, .prettyPrinted]
+        FileHandle.standardOutput.write(try encoder.encode(value))
+        FileHandle.standardOutput.write(Data([10]))
+    }
+
+    private func failure(_ english: String, _ chinese: String) -> UsageError {
+        .invalidData(language.text(english, chinese))
+    }
+
+    static func provider(_ value: String, language: AppLanguage) throws -> Provider {
+        let id = value.lowercased()
+        if id == "claudecode" || id == "claude-code" { return .claude }
+        guard let provider = Provider(rawValue: id) else {
+            throw UsageError.invalidData(language.text("Unknown CLI provider \(value).", "未知 CLI \(value)。"))
+        }
+        return provider
+    }
+
+    static func safe(_ text: String) -> String {
+        String(text.unicodeScalars.filter { scalar in
+            scalar.value >= 32 && !(127...159).contains(scalar.value)
+        })
+    }
+
+    private func help() {
+        print("""
+        token-usage \(UpdateFeed.version)
+
+        \(language.text("Usage and conversations", "用量与对话"))
+          token-usage [overview|sessions|models] [--provider ID] [--days N] [--model NAME]
+                [--session ID] [--search TEXT] [--json] [--cached]
+          token-usage scan [--provider ID] [--json]
+          token-usage watch [--provider ID] [--every N] [--json]
+          token-usage sources [--provider ID] [--json]
+          token-usage accounts [--provider ID] [--json]
+
+        \(language.text("Shared settings", "共享设置"))
+          token-usage settings [--json]
+          token-usage settings language system|en|zh-CN
+          token-usage settings polling PROVIDER usage|quota SECONDS|off
+          token-usage settings menu-bar|dock|price-auto on|off
+          token-usage settings update-feed HTTPS_URL|off
+          token-usage pricing [sources|refresh] [--json]
+          token-usage updates check
+
+        \(language.text("Remote hosts and data", "远程主机与数据"))
+          token-usage remote list
+          token-usage remote add|remove SSH_HOST
+          token-usage remote scan [--provider ID] [--json]
+          token-usage import FILE [--provider ID]
+          token-usage export FILE|- [--provider ID] [--days N] [--cached]
+          token-usage capture cursor|grok < output.jsonl
+
+        \(language.text("Provider IDs", "CLI 标识")) · \(Provider.allCases.map(\.rawValue).joined(separator: ", "))
+        """)
+    }
+}

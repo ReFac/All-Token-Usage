@@ -1,0 +1,18 @@
+// swift-tools-version: 6.2
+import PackageDescription
+
+let package = Package(
+    name: "CLIsTokenUsage",
+    platforms: [.macOS(.v26)],
+    products: [
+        .executable(name: "TokenUsage", targets: ["UsageApp"]),
+        .executable(name: "token-usage", targets: ["UsageCLI"]),
+    ],
+    targets: [
+        .target(name: "CZstd", exclude: ["LICENSE", "UPSTREAM.md"]),
+        .target(name: "UsageCore", dependencies: ["CZstd"]),
+        .executableTarget(name: "UsageApp", dependencies: ["UsageCore"]),
+        .executableTarget(name: "UsageCLI", dependencies: ["UsageCore"]),
+        .testTarget(name: "UsageCoreTests", dependencies: ["UsageCore"]),
+    ]
+)

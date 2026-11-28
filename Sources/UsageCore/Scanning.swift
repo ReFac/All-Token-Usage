@@ -1,0 +1,215 @@
+import CZstd
+import CoreFoundation
+import Foundation
+
+typealias JSONObject = [String: Any]
+
+enum JSONFields {
+    static func integer(_ value: Any?) -> Int64? {
+        if let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID() {
+            return Int64(number.stringValue)
+        }
+        if let string = value as? String { return Int64(string) }
+        return nil
+    }
+
+    static func date(_ value: Any?) -> Date? {
+        if let string = value as? String {
+            if let parsed = try? Date(string, strategy: .iso8601) { return parsed }
+            if let parsed = try? Date(string, strategy: .iso8601.time(includingFractionalSeconds: true)) {
+                return parsed
+            }
+        }
+        if let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID(), number.doubleValue.isFinite {
+            let seconds = number.doubleValue
+            return Date(timeIntervalSince1970: abs(seconds) > 100_000_000_000 ? seconds / 1000 : seconds)
+        }
+        return nil
+    }
+
+    static func object(_ data: Data) throws -> JSONObject {
+        guard let result = try JSONSerialization.jsonObject(with: data) as? JSONObject else {
+            throw UsageError.invalidData("需要 JSON 对象")
+        }
+        return result
+    }
+}
+
+enum JSONLines {
+    static func read(_ url: URL, visit: (JSONObject) throws -> Void) throws {
+        var pending = Data()
+        func consume(_ block: Data) throws {
+            pending.append(block)
+            var start = pending.startIndex
+            while let end = pending[start...].firstIndex(of: 10) {
+                if let object = try? JSONFields.object(Data(pending[start..<end])) {
+                    try visit(object)
+                }
+                start = pending.index(after: end)
+            }
+            if start > pending.startIndex { pending.removeSubrange(..<start) }
+        }
+
+        if url.pathExtension == "zst" {
+            try readCompressed(url, consume)
+        } else {
+            let handle = try FileHandle(forReadingFrom: url)
+            defer { try? handle.close() }
+            while let block = try handle.read(upToCount: 256 * 1024), !block.isEmpty {
+                try consume(block)
+            }
+        }
+
+        if !pending.isEmpty, let object = try? JSONFields.object(pending) { try visit(object) }
+    }
+
+    private static func readCompressed(_ url: URL, _ consume: (Data) throws -> Void) throws {
+        let handle = try FileHandle(forReadingFrom: url)
+        defer { try? handle.close() }
+        guard let decoder = ZSTD_createDStream() else { throw UsageError.invalidData("Unable to open Zstandard log.") }
+        defer { ZSTD_freeDStream(decoder) }
+        guard ZSTD_isError(ZSTD_initDStream(decoder)) == 0 else {
+            throw UsageError.invalidData("Unable to open Zstandard log.")
+        }
+
+        let outputSize = ZSTD_DStreamOutSize()
+        var buffer = Data(count: outputSize)
+        var remaining = 1
+        while let block = try handle.read(upToCount: ZSTD_DStreamInSize()), !block.isEmpty {
+            try block.withUnsafeBytes { inputBytes in
+                var source = ZSTD_inBuffer(src: inputBytes.baseAddress, size: inputBytes.count, pos: 0)
+                var produced: Int
+                repeat {
+                    let before = source.pos
+                    produced = buffer.withUnsafeMutableBytes { outputBytes in
+                        var target = ZSTD_outBuffer(dst: outputBytes.baseAddress, size: outputBytes.count, pos: 0)
+                        remaining = ZSTD_decompressStream(decoder, &target, &source)
+                        return target.pos
+                    }
+                    guard ZSTD_isError(remaining) == 0, source.pos > before || produced > 0 || source.pos == source.size else {
+                        throw UsageError.invalidData("Unable to read Zstandard log.")
+                    }
+                    if produced > 0 { try consume(buffer.prefix(produced)) }
+                } while source.pos < source.size || (remaining != 0 && produced == outputSize)
+            }
+        }
+        guard remaining == 0 else { throw UsageError.invalidData("Zstandard log is incomplete.") }
+    }
+}
+
+struct SourceScan {
+    var records: [UsageRecord] = []
+    var files = 0
+    var failures = 0
+    var note: String?
+
+    mutating func merge(_ other: Self) {
+        records += other.records
+        files += other.files
+        failures += other.failures
+        note = [note, other.note].compactMap { $0 }.joined(separator: " ").nilIfEmpty
+    }
+}
+
+extension String {
+    var nilIfEmpty: String? { isEmpty ? nil : self }
+}
+
+final class ScanContext {
+    let home: URL
+    let environment: [String: String]
+    private var cache: [URL: CachedFile] = [:]
+    private var visited: Set<URL> = []
+
+    private struct Fingerprint: Equatable {
+        let date: Date?
+        let bytes: Int?
+        let inode: NSNumber?
+    }
+
+    private struct CachedFile {
+        let fingerprint: [Fingerprint]
+        let records: [UsageRecord]
+    }
+
+    init(home: URL, environment: [String: String]) {
+        self.home = home
+        self.environment = environment
+    }
+
+    func directory(_ path: String, environment variable: String? = nil) -> URL {
+        guard let variable, let override = environment[variable], !override.isEmpty else {
+            return home.appending(path: path, directoryHint: .isDirectory)
+        }
+        if override.hasPrefix("~/") {
+            return home.appending(path: String(override.dropFirst(2)), directoryHint: .isDirectory)
+        }
+        if !override.hasPrefix("/") {
+            return home.appending(path: override, directoryHint: .isDirectory)
+        }
+        return URL(filePath: override, directoryHint: .isDirectory)
+    }
+
+    func files(in root: URL, matching: (URL) -> Bool) -> [URL] {
+        guard let iterator = FileManager.default.enumerator(
+            at: root, includingPropertiesForKeys: [.isRegularFileKey], options: [.skipsHiddenFiles]
+        ) else { return [] }
+        return iterator.compactMap { item -> URL? in
+            guard let url = item as? URL, matching(url),
+                  (try? url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true else { return nil }
+            return url
+        }.sorted { $0.path < $1.path }
+    }
+
+    func collect(
+        _ files: [URL], sqlite: Bool = false, parse: (URL) throws -> [UsageRecord]
+    ) -> SourceScan {
+        var result = SourceScan()
+        for file in files where FileManager.default.fileExists(atPath: file.path) {
+            result.files += 1
+            visited.insert(file)
+            let paths = sqlite ? [file.path, file.path + "-wal"] : [file.path]
+            let fingerprint = paths.map(makeFingerprint)
+            if let existing = cache[file], existing.fingerprint == fingerprint {
+                result.records += existing.records
+                continue
+            }
+            do {
+                let records = try parse(file)
+                // A writer may append after EOF or commit while a SQLite snapshot is being read.
+                if fingerprint == paths.map(makeFingerprint) {
+                    cache[file] = CachedFile(fingerprint: fingerprint, records: records)
+                }
+                result.records += records
+            } catch {
+                result.failures += 1
+            }
+        }
+        return result
+    }
+
+    private func makeFingerprint(_ path: String) -> Fingerprint {
+        let attributes = try? FileManager.default.attributesOfItem(atPath: path)
+        return Fingerprint(
+            date: attributes?[.modificationDate] as? Date,
+            bytes: (attributes?[.size] as? NSNumber)?.intValue,
+            inode: attributes?[.systemFileNumber] as? NSNumber
+        )
+    }
+
+    func finishPass() {
+        cache = cache.filter { visited.contains($0.key) }
+        visited.removeAll()
+    }
+}
+
+public enum UsageError: LocalizedError, Sendable {
+    case invalidData(String)
+    case operation(String)
+
+    public var errorDescription: String? {
+        switch self {
+        case .invalidData(let text), .operation(let text): text
+        }
+    }
+}

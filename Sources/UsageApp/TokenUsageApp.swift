@@ -1,0 +1,362 @@
+import AppKit
+import SwiftUI
+import UniformTypeIdentifiers
+import UsageCore
+
+@main
+struct TokenUsageApp: App {
+    @State private var model = UsageAppModel()
+    @NSApplicationDelegateAdaptor(AppLifecycle.self) private var lifecycle
+
+    var body: some Scene {
+        Window(model.language.text("Token Usage", "Token 用量"), id: "dashboard") {
+            DashboardHost(model: model, lifecycle: lifecycle)
+                .task { model.start() }
+                .fileImporter(
+                    isPresented: $model.showImporter, allowedContentTypes: [.json, .plainText, .data]
+                ) { result in
+                    if let url = try? result.get() { model.importFile(url) }
+                }
+                .fileExporter(
+                    isPresented: $model.showExporter, document: model.exportDocument,
+                    contentType: .json, defaultFilename: "token-usage.json"
+                ) { result in
+                    model.finishedExport(result)
+                }
+        }
+        .defaultSize(width: 1110, height: 750)
+        .commands {
+            CommandGroup(replacing: .appSettings) {
+                Button(model.language.text("Settings…", "设置…")) {
+                    model.page = .settings
+                    lifecycle.showDashboard?()
+                }
+                .keyboardShortcut(",")
+            }
+        }
+
+        MenuBarExtra(isInserted: Binding(
+            get: { model.settings.showMenuBar },
+            set: { enabled in model.modifySettings { $0.showMenuBar = enabled } }
+        )) {
+            StatusMenu(model: model)
+        } label: {
+            Label(model.language.text("Token Usage", "Token 用量"), systemImage: "chart.bar.xaxis")
+                .task { model.start() }
+        }
+    }
+}
+
+@MainActor
+private final class AppLifecycle: NSObject, NSApplicationDelegate {
+    var showDashboard: (() -> Void)?
+
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows visible: Bool) -> Bool {
+        guard !visible, let showDashboard else { return true }
+        showDashboard()
+        return false
+    }
+}
+
+private struct DashboardHost: View {
+    @Environment(\.openWindow) private var openWindow
+    let model: UsageAppModel
+    let lifecycle: AppLifecycle
+
+    var body: some View {
+        DashboardView(model: model)
+            .onAppear {
+                let open = openWindow
+                lifecycle.showDashboard = {
+                    open(id: "dashboard")
+                    NSApp.activate()
+                }
+            }
+    }
+}
+
+private struct StatusMenu: View {
+    @Environment(\.openWindow) private var openWindow
+    let model: UsageAppModel
+
+    private var l: AppLanguage { model.language }
+
+    var body: some View {
+        let calendar = Calendar.current
+        let today = model.snapshot.records.filter { $0.timestamp.map(calendar.isDateInToday) == true }
+        let summary = UsageSummary(today, pricing: model.snapshot.pricing)
+        Text(l.text("Tokens today", "今日 Token") + " · " + summary.total.displayText(l.locale))
+        Button(l.text("Open dashboard", "打开用量面板")) { open(.overview) }
+        Button(l.text("Sources and quota", "数据源与配额")) { open(.sources) }
+        Button(l.text("Refresh usage", "刷新用量")) { model.refresh() }.disabled(model.isRefreshing)
+        Divider()
+        Button(l.text("Settings…", "设置…")) { open(.settings) }
+        Button(l.text("Quit Token Usage", "退出 Token 用量")) { NSApp.terminate(nil) }
+            .keyboardShortcut("q")
+    }
+
+    private func open(_ page: DashboardPage) {
+        model.page = page
+        openWindow(id: "dashboard")
+        NSApp.activate()
+    }
+}
+
+@MainActor
+@Observable
+final class UsageAppModel {
+    private let engine = UsageEngine()
+    @ObservationIgnored private var pollTask: Task<Void, Never>?
+    @ObservationIgnored private var automaticScan: Task<Void, Never>?
+    @ObservationIgnored private var settingsWrite: Task<Void, Never>?
+    @ObservationIgnored private var settingsRevision = 0
+    @ObservationIgnored private var savedSettingsRevision = 0
+    var page: DashboardPage = .overview
+    var snapshot = UsageSnapshot()
+    var settings = AppSettings()
+    var isRefreshing = false
+    var isRefreshingPrices = false
+    var isCheckingUpdate = false
+    var showImporter = false
+    var showExporter = false
+    var exportDocument: UsageFile?
+    var importProvider: Provider?
+    var actionMessage: String?
+    var terminalMessage: String?
+    var updateMessage: String?
+    var availableUpdate: AppUpdate?
+
+    var language: AppLanguage { settings.language }
+
+    func start() {
+        guard pollTask == nil else { return }
+        pollTask = Task { [weak self] in
+            guard let self else { return }
+            do {
+                accept(try await engine.load())
+                installTerminal(automatically: true)
+            } catch {
+                actionMessage = language.text("Could not read saved usage.", "无法读取已保存的用量。")
+            }
+
+            while !Task.isCancelled {
+                if !isRefreshing {
+                    let scan = Task { await performRefresh() }
+                    automaticScan = scan
+                    await scan.value
+                    automaticScan = nil
+                }
+                try? await Task.sleep(for: .seconds(5))
+            }
+        }
+    }
+
+    func refresh(_ provider: Provider? = nil) {
+        guard !isRefreshing else { return }
+        isRefreshing = true
+        Task {
+            defer { isRefreshing = false }
+            await automaticScan?.value
+            await settingsWrite?.value
+            await performRefresh(force: true, provider: provider)
+        }
+    }
+
+    private func performRefresh(force: Bool = false, provider: Provider? = nil) async {
+        do {
+            accept(try await engine.tick(force: force, provider: provider))
+        } catch {
+            if force { actionMessage = language.text("Could not refresh usage.", "无法刷新用量。") }
+        }
+    }
+
+    func modifySettings(_ change: (inout AppSettings) -> Void) {
+        var draft = settings
+        change(&draft)
+        let previous = settings
+        guard draft != previous else { return }
+        settings = draft
+        updateDock()
+        write(SettingsDelta(previous: previous, next: draft))
+    }
+
+    private func write(_ delta: SettingsDelta) {
+        let previousWrite = settingsWrite
+        settingsRevision += 1
+        let revision = settingsRevision
+        settingsWrite = Task {
+            await previousWrite?.value
+            defer {
+                savedSettingsRevision = revision
+                if revision == settingsRevision { settingsWrite = nil }
+            }
+            do {
+                let committed = try await engine.updateSettings(delta.apply)
+                if revision == settingsRevision {
+                    settings = committed
+                    updateDock()
+                }
+            } catch {
+                if revision == settingsRevision {
+                    settings = (try? await engine.load())?.settings ?? delta.previous
+                    updateDock()
+                }
+                actionMessage = language.text("Could not save settings.", "无法保存设置。")
+            }
+        }
+    }
+
+    private func accept(_ latest: UsageSnapshot) {
+        snapshot = latest
+        if settingsRevision == savedSettingsRevision, settings != latest.settings {
+            settings = latest.settings
+            updateDock()
+        }
+    }
+
+    func updateDock() {
+        let desired: NSApplication.ActivationPolicy = settings.showDock ? .regular : .accessory
+        if NSApp.activationPolicy() != desired { NSApp.setActivationPolicy(desired) }
+    }
+
+    func installTerminal(automatically: Bool = false) {
+        let paths = AppPaths()
+        guard let bundled = Bundle.main.url(forResource: "token-usage", withExtension: nil) else {
+            if !automatically {
+                terminalMessage = language.text("The packaged command-line tool is missing.", "应用程序包缺少命令行工具。")
+            }
+            return
+        }
+        do {
+            let destination = try TerminalInstaller.install(bundled: bundled, paths: paths)
+            terminalMessage = language.text("Installed at", "已安装到") + " " + destination.path
+        } catch {
+            terminalMessage = language.text("Could not install the command-line tool.", "无法安装命令行工具。")
+        }
+    }
+
+    func importFile(_ url: URL) {
+        let provider = importProvider
+        Task {
+            let access = url.startAccessingSecurityScopedResource()
+            defer { if access { url.stopAccessingSecurityScopedResource() } }
+            do {
+                let count = try await engine.importFile(url, provider: provider)
+                accept(try await engine.load())
+                actionMessage = language.text("Events imported", "已导入的事件数") + " · " + count.formatted(.number.locale(language.locale))
+            } catch {
+                actionMessage = language.text("Could not import this usage file.", "无法导入该用量文件。")
+            }
+        }
+    }
+
+    func startExport() {
+        do {
+            exportDocument = UsageFile(data: try Interchange.encode(snapshot.records))
+            showExporter = true
+        } catch {
+            actionMessage = language.text("Could not prepare the usage export.", "无法生成用量导出文件。")
+        }
+    }
+
+    func finishedExport(_ result: Result<URL, Error>) {
+        switch result {
+        case .success:
+            actionMessage = language.text("Usage exported.", "已导出用量。")
+        case .failure:
+            actionMessage = language.text("Could not export usage.", "无法导出用量。")
+        }
+        exportDocument = nil
+    }
+
+    func refreshPricing() {
+        guard !isRefreshingPrices else { return }
+        isRefreshingPrices = true
+        Task {
+            defer { isRefreshingPrices = false }
+            do { accept(try await engine.refreshPricing()) }
+            catch { actionMessage = language.text("Could not refresh official pricing.", "无法刷新官方价格。") }
+        }
+    }
+
+    func checkForUpdate() {
+        guard !isCheckingUpdate else { return }
+        isCheckingUpdate = true
+        updateMessage = nil
+        availableUpdate = nil
+        Task {
+            defer { isCheckingUpdate = false }
+            do {
+                await settingsWrite?.value
+                availableUpdate = try await engine.checkForUpdate()
+                if availableUpdate == nil {
+                    updateMessage = language.text("You're using the latest version.", "当前已是最新版本。")
+                }
+            } catch {
+                updateMessage = language.text("Could not check for updates.", "无法检查更新。")
+            }
+        }
+    }
+
+    func costText(_ cost: CostSummary) -> String {
+        guard cost.pricedEvents > 0 else { return "—" }
+        return cost.estimatedUSD.formatted(.currency(code: "USD").precision(.fractionLength(2...6)).locale(language.locale))
+            + (cost.unpricedEvents > 0 ? " +" : "")
+    }
+}
+
+struct UsageFile: FileDocument {
+    static let readableContentTypes: [UTType] = [.json]
+    let data: Data
+
+    init(data: Data) { self.data = data }
+
+    init(configuration: ReadConfiguration) throws {
+        guard let data = configuration.file.regularFileContents else { throw CocoaError(.fileReadUnknown) }
+        self.data = data
+    }
+
+    func fileWrapper(configuration: WriteConfiguration) throws -> FileWrapper {
+        FileWrapper(regularFileWithContents: data)
+    }
+}
+
+private struct SettingsDelta: Sendable {
+    let previous: AppSettings
+    let next: AppSettings
+
+    func apply(to current: inout AppSettings) {
+        if previous.language != next.language { current.language = next.language }
+        if previous.showMenuBar != next.showMenuBar { current.showMenuBar = next.showMenuBar }
+        if previous.showDock != next.showDock { current.showDock = next.showDock }
+        if previous.refreshPricesAutomatically != next.refreshPricesAutomatically {
+            current.refreshPricesAutomatically = next.refreshPricesAutomatically
+        }
+        if previous.updateManifestURL != next.updateManifestURL { current.updateManifestURL = next.updateManifestURL }
+
+        for key in Set(previous.polling.keys).union(next.polling.keys) where previous.polling[key] != next.polling[key] {
+            current.polling[key] = next.polling[key]
+        }
+
+        if previous.remoteHosts != next.remoteHosts {
+            let removed = Set(previous.remoteHosts).subtracting(next.remoteHosts)
+            current.remoteHosts.removeAll { removed.contains($0) }
+            for host in next.remoteHosts where !previous.remoteHosts.contains(host) && !current.remoteHosts.contains(host) {
+                current.remoteHosts.append(host)
+            }
+        }
+    }
+}
+
+extension AppLanguage {
+    var locale: Locale { Locale(identifier: isChinese ? "zh_CN" : "en_US") }
+}
+
+extension MeasuredCount {
+    func displayText(_ locale: Locale) -> String {
+        guard knownEvents > 0, !overflowed else { return "—" }
+        return sum.formatted(.number.locale(locale)) + (missingEvents > 0 ? " +" : "")
+    }
+}
