@@ -1315,7 +1315,7 @@ def print_sources(state, selected, as_json, zh, store=None, show_all=False, sear
         elif source.get("note") == agent.CURSOR_HOOK_NOTE:
             print("  " + ("读取 Cursor 桌面端钩子记录的每轮用量。子智能体用量和自动路由的实际模型可能缺失。"
                   if zh else agent.CURSOR_HOOK_NOTE))
-        elif source["provider"] in ("trae", "trae-cn") and source.get("note"):
+        elif source.get("note"):
             note = source["note"]
             localized = {
                 "Import an authorized usage export with explicit conversation, model, and token fields.": "请导入含有对话、模型及 Token 计数的用量文件。",
