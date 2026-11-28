@@ -4,19 +4,13 @@ import UsageCore
 
 struct QuotaMenu: View {
     @Environment(\.openWindow) private var openWindow
-    @State private var density: Density = .compact
-    @State private var measure: Measure = .used
-    @State private var order: Order = .mostUsed
     @State private var compactSelection: Provider?
     @State private var collapsedDetails: Set<Provider> = []
 
     let model: UsageAppModel
 
     private var l: AppLanguage { model.language }
-
-    private enum Density: String, CaseIterable { case compact, detailed }
-    private enum Measure: String, CaseIterable { case used, remaining }
-    private enum Order: String, CaseIterable { case mostUsed, nearestReset, name }
+    private var settings: MenuBarPreferences { model.settings.menuBar }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -69,15 +63,12 @@ struct QuotaMenu: View {
                     .accessibilityLabel(l.text("Refresh usage and quota", "刷新用量与配额"))
                 }
                 Menu {
-                    Picker(l.text("Display", "显示"), selection: $measure) {
-                        Text(l.text("Used", "已用")).tag(Measure.used)
-                        Text(l.text("Remaining", "剩余")).tag(Measure.remaining)
+                    Picker(l.text("Display", "显示"), selection: preference(\.measure)) {
+                        ForEach(MenuBarMeasure.allCases, id: \.self) { measure in Text(measure.title(l)).tag(measure) }
                     }
                     Divider()
-                    Picker(l.text("Sort", "排序"), selection: $order) {
-                        Text(l.text("Most used", "已用比例最高")).tag(Order.mostUsed)
-                        Text(l.text("Next reset", "最早重置")).tag(Order.nearestReset)
-                        Text(l.text("Name", "名称")).tag(Order.name)
+                    Picker(l.text("Sort", "排序"), selection: preference(\.order)) {
+                        ForEach(MenuBarOrder.allCases, id: \.self) { order in Text(order.title(l)).tag(order) }
                     }
                 } label: {
                     Label(measureTitle, systemImage: "arrow.up.arrow.down")
@@ -88,9 +79,8 @@ struct QuotaMenu: View {
                 .help(l.text("Display and sort quotas", "配额显示与排序"))
             }
 
-            Picker(l.text("Quota layout", "配额布局"), selection: $density) {
-                Text(l.text("Compact", "精简")).tag(Density.compact)
-                Text(l.text("Detailed", "详细")).tag(Density.detailed)
+            Picker(l.text("Quota layout", "配额布局"), selection: preference(\.density)) {
+                ForEach(MenuBarDensity.allCases, id: \.self) { density in Text(density.title(l)).tag(density) }
             }
             .pickerStyle(.segmented)
             .labelsHidden()
@@ -100,13 +90,11 @@ struct QuotaMenu: View {
     }
 
     private var measureTitle: String {
-        measure == .used ? l.text("Used", "已用") : l.text("Remaining", "剩余")
+        settings.measure.title(l)
     }
 
     private var todayUsage: String {
-        let calendar = Calendar.current
-        let records = model.snapshot.records.filter { $0.timestamp.map(calendar.isDateInToday) == true }
-        let total = UsageSummary(records, pricing: model.snapshot.pricing).total.displayText(l.locale)
+        let total = MenuBarStatusLabel.todayTokens(model, compact: false)
         return l.text("\(total) tokens today", "今日 Token · \(total)")
     }
 
@@ -114,8 +102,7 @@ struct QuotaMenu: View {
         VStack(alignment: .leading, spacing: 5) {
             Text(l.text("No account quotas available", "暂无账户配额"))
                 .font(.subheadline.weight(.semibold))
-            Text(l.text("Open Sources & Quota for sign-in and data source details.",
-                        "请在“数据源与配额”查看登录状态和数据来源。"))
+            Text(l.text("Manage accounts or choose which providers appear here.", "管理账户或选择要在此显示的服务商。"))
                 .font(.caption).foregroundStyle(.secondary)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -225,13 +212,19 @@ struct QuotaMenu: View {
     }
 
     private var commands: some View {
-        HStack(spacing: 12) {
-            command(l.text("Dashboard", "面板"), icon: "chart.xyaxis.line") { open(.overview) }
-            command(l.text("Sources & Quota", "数据源与配额"), icon: "externaldrive.connected.to.line.below") { open(.sources) }
-            command(l.text("Settings", "设置"), icon: "gearshape") { open(.settings) }
-            Spacer(minLength: 2)
-            command(l.text("Quit", "退出"), icon: "power") { NSApp.terminate(nil) }
-                .keyboardShortcut("q")
+        VStack(spacing: 7) {
+            HStack(spacing: 12) {
+                command(l.text("Dashboard", "面板"), icon: "chart.xyaxis.line") { open(.overview) }
+                command(l.text("Sources & Quota", "数据源与配额"), icon: "externaldrive.connected.to.line.below") { open(.sources) }
+                Spacer(minLength: 2)
+                command(l.text("Quit", "退出"), icon: "power") { NSApp.terminate(nil) }
+                    .keyboardShortcut("q")
+            }
+            HStack(spacing: 12) {
+                command(l.text("Manage accounts", "管理账户"), icon: "person.crop.circle") { openSettings(.accounts) }
+                command(l.text("Menu bar settings", "菜单栏设置"), icon: "gearshape") { openSettings(.menuBar) }
+                Spacer(minLength: 2)
+            }
         }
         .padding(.horizontal, 13)
         .padding(.vertical, 9)
@@ -250,13 +243,24 @@ struct QuotaMenu: View {
         NSApp.activate()
     }
 
+    private func openSettings(_ section: SettingsPage) {
+        model.settingsPage = section
+        open(.settings)
+    }
+
+    private func preference<Value>(_ keyPath: WritableKeyPath<MenuBarPreferences, Value>) -> Binding<Value> {
+        Binding(get: { model.settings.menuBar[keyPath: keyPath] }, set: { value in
+            model.modifySettings { $0.menuBar[keyPath: keyPath] = value }
+        })
+    }
+
     private func isExpanded(_ provider: Provider) -> Bool {
-        density == .detailed ? !collapsedDetails.contains(provider) : compactSelection == provider
+        settings.density == .detailed ? !collapsedDetails.contains(provider) : compactSelection == provider
     }
 
     private func toggle(_ provider: Provider) {
         withAnimation(.easeInOut(duration: 0.15)) {
-            if density == .compact {
+            if settings.density == .compact {
                 compactSelection = compactSelection == provider ? nil : provider
             } else if collapsedDetails.contains(provider) {
                 collapsedDetails.remove(provider)
@@ -267,9 +271,13 @@ struct QuotaMenu: View {
     }
 
     private func sortedAccounts(now: Date) -> [AccountStatus] {
-        model.snapshot.accounts.filter { $0.executablePath != nil || !$0.windows.isEmpty || $0.planName != nil }
+        let configuredOrder = Dictionary(uniqueKeysWithValues: model.settings.orderedProviders.enumerated().map { ($1, $0) })
+        let selected = Set(settings.visibleProviders ?? model.settings.orderedProviders)
+        return model.snapshot.accounts.filter {
+            selected.contains($0.provider) && (settings.visibleProviders != nil || $0.executablePath != nil || !$0.windows.isEmpty || $0.planName != nil)
+        }
             .sorted { left, right in
-                switch order {
+                switch settings.order {
                 case .mostUsed:
                     let first = primaryWindow(left, now: now)?.usedPercent ?? -1
                     let second = primaryWindow(right, now: now)?.usedPercent ?? -1
@@ -279,9 +287,12 @@ struct QuotaMenu: View {
                     let second = nextReset(right, now: now)
                     if first != second { return first < second }
                 case .name:
+                    let comparison = left.provider.name.localizedStandardCompare(right.provider.name)
+                    if comparison != .orderedSame { return comparison == .orderedAscending }
+                case .configured:
                     break
                 }
-                return left.provider.name.localizedStandardCompare(right.provider.name) == .orderedAscending
+                return configuredOrder[left.provider, default: .max] < configuredOrder[right.provider, default: .max]
             }
     }
 
@@ -296,7 +307,7 @@ struct QuotaMenu: View {
 
     private func fraction(_ quota: QuotaWindow) -> Double {
         let used = max(0, min(100, quota.usedPercent))
-        return (measure == .used ? used : 100 - used) / 100
+        return (settings.measure == .used ? used : 100 - used) / 100
     }
 
     private func percent(_ quota: QuotaWindow) -> String {

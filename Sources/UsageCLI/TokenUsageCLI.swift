@@ -27,7 +27,8 @@ private struct Terminal {
     func run(_ arguments: [String]) async throws {
         let knownCommands = [
             "overview", "sessions", "models", "sources", "accounts", "scan", "watch", "settings",
-            "pricing", "updates", "remote", "import", "export", "capture", "help", "version",
+            "pricing", "updates", "remote", "import", "export", "capture", "cursor-usage",
+            "account", "plan", "help", "version",
         ]
         let command: String
         let rest: [String]
@@ -40,8 +41,12 @@ private struct Terminal {
         } else {
             throw failure("Unknown command. Run token-usage help.", "未知命令，请运行 token-usage help。")
         }
-        if rest.contains("--help") || rest.contains("-h") || command == "help" {
-            help()
+        if command == "help" {
+            if let topic = rest.first { commandHelp(topic) } else { help() }
+            return
+        }
+        if rest.prefix(while: { $0 != "--" }).contains(where: { $0 == "--help" || $0 == "-h" }) {
+            if arguments.first?.hasPrefix("-") == true { help() } else { commandHelp(command) }
             return
         }
 
@@ -71,6 +76,14 @@ private struct Terminal {
             try report("overview", snapshot: snapshot, query: query)
         case "watch":
             try await watch(Query(rest, language: language))
+        case "account":
+            if let status = try await AccountCommands(engine: engine, language: language).accounts(rest), status != 0 {
+                exit(status)
+            }
+        case "plan":
+            try await AccountCommands(engine: engine, language: language).plans(rest)
+        case "cursor-usage":
+            try await cursorUsage(rest)
         case "settings":
             try await settings(rest)
         case "pricing":
@@ -152,6 +165,7 @@ private struct Terminal {
         let modelVendor: String?
         let conversationID: String?
         let origin: String?
+        let source: String?
         let project: String?
         let latest: Date?
         let usage: UsageSummary
@@ -159,7 +173,7 @@ private struct Terminal {
 
         init(
             _ name: String, provider: Provider? = nil, modelVendor: String? = nil, conversationID: String? = nil,
-            origin: String? = nil, project: String? = nil, latest: Date? = nil,
+            origin: String? = nil, source: String? = nil, project: String? = nil, latest: Date? = nil,
             usage: UsageSummary, models: [Rollup]? = nil
         ) {
             self.name = name
@@ -167,6 +181,7 @@ private struct Terminal {
             self.modelVendor = modelVendor
             self.conversationID = conversationID
             self.origin = origin
+            self.source = source
             self.project = project
             self.latest = latest
             self.usage = usage
@@ -193,10 +208,13 @@ private struct Terminal {
         switch command {
         case "sessions":
             title = language.text("Conversation usage", "对话用量")
-            rows = ConversationUsage.group(records).map { group in
+            let inventory = query.model == nil ? snapshot.filteredInventory(
+                provider: query.provider, search: query.search, since: query.since
+            ).filter { query.session == nil || $0.conversationID == query.session } : []
+            rows = ConversationUsage.group(records, inventory: inventory).map { group in
                 Rollup(
                     group.title, provider: group.id.provider, conversationID: group.id.conversationID,
-                    origin: group.id.origin, project: group.project, latest: group.latest,
+                    origin: group.id.origin, source: group.source, project: group.project, latest: group.latest,
                     usage: UsageSummary(group.records, pricing: pricing),
                     models: modelRollups(group.records, pricing: pricing)
                 )
@@ -207,7 +225,7 @@ private struct Terminal {
         default:
             title = language.text("Usage overview", "用量概览")
             let groups = Dictionary(grouping: records, by: \.provider)
-            rows = Provider.allCases.compactMap { provider in
+            rows = snapshot.settings.orderedProviders.compactMap { provider in
                 guard let events = groups[provider] else { return nil }
                 return Rollup(provider.name, provider: provider, usage: UsageSummary(events, pricing: pricing))
             }
@@ -225,7 +243,7 @@ private struct Terminal {
 
         print(title)
         print(metricLine(totals))
-        if records.isEmpty {
+        if rows.isEmpty {
             print(language.text("No usage records match this view.", "暂无符合筛选条件的用量记录。"))
             return
         }
@@ -260,6 +278,7 @@ private struct Terminal {
             includeProvider ? row.provider?.name : nil,
             row.modelVendor.map(Self.safe),
             row.origin.map(Self.safe),
+            row.source == "ide" ? language.text("IDE", "IDE") : row.source.map(Self.safe),
         ].compactMap { $0 }
         print(indent + nameDetails.joined(separator: " · "))
         if let id = row.conversationID {
@@ -270,11 +289,15 @@ private struct Terminal {
     }
 
     private func metricLine(_ usage: UsageSummary) -> String {
-        [
+        let hitRate = usage.cacheHitRate.map {
+            $0.formatted(.percent.precision(.fractionLength(0...2))) + (usage.cacheHitRateEvents < usage.eventCount ? " +" : "")
+        } ?? "—"
+        return [
             language.text("Tokens", "Token") + " " + usage.total.text,
             language.text("Input", "输入") + " " + usage.input.text,
             language.text("Output", "输出") + " " + usage.output.text,
             language.text("Cache hit", "缓存命中") + " " + usage.cacheHit.text,
+            language.text("Cache hit rate", "缓存命中率") + " " + hitRate,
             language.text("Cache miss", "未命中缓存") + " " + usage.cacheMiss.text,
             language.text("Cache write", "缓存写入") + " " + usage.cacheWrite.text,
             language.text("Cache tokens", "缓存 Token") + " " + usage.cacheTokens.text,
@@ -386,7 +409,14 @@ private struct Terminal {
             print(language.text("Automatic pricing refresh", "自动刷新价格") + " · " + status(settings.refreshPricesAutomatically))
             print(language.text("Automatic app updates", "自动应用更新") + " · " + status(settings.automaticUpdatesEnabled))
             print(language.text("Update feed", "更新源") + " · " + (settings.updateManifestURL?.absoluteString ?? "GitHub Releases"))
-            for provider in Provider.allCases {
+            print(language.text("Provider order", "提供商顺序") + " · " + settings.orderedProviders.map(\.rawValue).joined(separator: ", "))
+            print(language.text("Menu bar providers", "菜单栏提供商") + " · " + (
+                settings.menuBar.visibleProviders.map { $0.map(\.rawValue).joined(separator: ", ") } ?? language.text("All", "全部")
+            ))
+            print(language.text("Menu bar display", "菜单栏显示") + " · " +
+                  [settings.menuBar.label.rawValue, settings.menuBar.density.rawValue,
+                   settings.menuBar.measure.rawValue, settings.menuBar.order.rawValue].joined(separator: " · "))
+            for provider in settings.orderedProviders {
                 let value = settings.polling(for: provider)
                 let usage = intervalLabel(value.usageSeconds)
                 let quota = intervalLabel(value.quotaSeconds)
@@ -415,6 +445,42 @@ private struct Terminal {
                 throw failure("Theme must be system, light, or dark.", "主题必须为 system、light 或 dark。")
             }
             update = { $0.theme = theme }
+        case "claude-switch":
+            guard arguments.count == 2, let preference = ClaudeSwitchPreference(rawValue: arguments[1]) else {
+                throw settingsUsage()
+            }
+            update = { $0.claudeSwitchPreference = preference }
+        case "provider-order", "menu-providers":
+            guard arguments.count == 2 else { throw settingsUsage() }
+            let input = arguments[1]
+            let ids: [Provider]?
+            if (setting == "provider-order" && input == "default")
+                || (setting == "menu-providers" && input == "all") {
+                ids = nil
+            } else if setting == "menu-providers" && input == "none" {
+                ids = []
+            } else {
+                let parts = input.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }
+                let parsed = try parts.map { try Self.provider($0, language: language) }
+                guard !parsed.isEmpty, Set(parsed).count == parsed.count else { throw settingsUsage() }
+                ids = parsed
+            }
+            update = {
+                if setting == "provider-order" { $0.providerOrder = ids }
+                else { $0.menuBar.visibleProviders = ids }
+            }
+        case "menu-label":
+            guard arguments.count == 2, let label = MenuBarLabelStyle(rawValue: arguments[1]) else { throw settingsUsage() }
+            update = { $0.menuBar.label = label }
+        case "menu-layout":
+            guard arguments.count == 2, let layout = MenuBarDensity(rawValue: arguments[1]) else { throw settingsUsage() }
+            update = { $0.menuBar.density = layout }
+        case "menu-measure":
+            guard arguments.count == 2, let measure = MenuBarMeasure(rawValue: arguments[1]) else { throw settingsUsage() }
+            update = { $0.menuBar.measure = measure }
+        case "menu-order":
+            guard arguments.count == 2, let order = MenuBarOrder(rawValue: arguments[1]) else { throw settingsUsage() }
+            update = { $0.menuBar.order = order }
         case "menu-bar", "dock", "price-auto", "update-auto":
             guard arguments.count == 2 else { throw settingsUsage() }
             let enabled = try toggle(arguments[1])
@@ -530,6 +596,16 @@ private struct Terminal {
             let hosts = try await engine.load().settings.remoteHosts
             if hosts.isEmpty { print(language.text("No SSH hosts saved.", "尚未保存 SSH 主机。")) }
             for host in hosts { print(host.destination) }
+        case "discover":
+            guard arguments.count == 1 || arguments == ["discover", "--json"] else { throw remoteUsage() }
+            let hosts = try await engine.sshHosts()
+            if arguments.count == 2 { try writeJSON(hosts) }
+            else { hosts.forEach { print(Self.safe($0)) } }
+        case "deploy":
+            guard arguments.count == 2 else { throw remoteUsage() }
+            let host = try RemoteHost(destination: arguments[1])
+            try await engine.deployRemoteAgent(host)
+            print(language.text("Remote Terminal edition deployed.", "已部署远程 Terminal 版。"))
         case "add", "remove":
             guard arguments.count == 2 else { throw remoteUsage() }
             let host = try RemoteHost(destination: arguments[1])
@@ -548,7 +624,40 @@ private struct Terminal {
     }
 
     private func remoteUsage() -> UsageError {
-        failure("Run token-usage help for SSH commands.", "请运行 token-usage help 查看 SSH 命令。")
+        failure("Run token-usage help remote.", "请运行 token-usage help remote 查看 SSH 命令。")
+    }
+
+    private func cursorUsage(_ arguments: [String]) async throws {
+        guard arguments.allSatisfy({ ["--cached", "--json"].contains($0) }) else {
+            throw failure("Run token-usage help cursor-usage.", "请运行 token-usage help cursor-usage。")
+        }
+        let snapshot = if arguments.contains("--cached") {
+            try await engine.load()
+        } else {
+            try await engine.tick(force: true, provider: .cursor, fetch: .quota)
+        }
+        if arguments.contains("--json") {
+            struct Report: Encodable {
+                let report: CursorAccountUsage?
+                let message: String?
+            }
+            try writeJSON(Report(report: snapshot.cursorAccountUsage, message: snapshot.cursorAccountUsageMessage))
+            return
+        }
+        print(language.text("Cursor account activity", "Cursor 账户活动"))
+        if let usage = snapshot.cursorAccountUsage {
+            print(language.text("Updated", "更新于") + " · " + usage.fetchedAt.ISO8601Format())
+            for bucket in usage.buckets {
+                let values = [
+                    String(bucket.day.ISO8601Format().prefix(10)), bucket.model ?? language.text("Unknown model", "未知模型"),
+                    bucket.source ?? language.text("Account", "账户"), bucket.tokens.resolvedTotal?.formatted() ?? "—",
+                ]
+                print("  " + values.map(Self.safe).joined(separator: " · "))
+            }
+        }
+        if let message = snapshot.cursorAccountUsageMessage {
+            print(Self.safe(language.accountNote(message)))
+        }
     }
 
     private func importUsage(_ arguments: [String]) async throws {
@@ -663,14 +772,28 @@ private struct Terminal {
           token-usage watch [--provider ID] [--every DISPLAY_SECONDS] [--json]
           token-usage sources [--provider ID] [--json]
           token-usage accounts [--provider ID] [--json]
+          token-usage cursor-usage [--cached] [--json]
+
+        \(language.text("Account profiles and plans", "账户与套餐"))
+          token-usage account list|add|login|use|remove|run …
+          token-usage plan status|configure|check …
+          token-usage help account
+          token-usage help plan
 
         \(language.text("Shared settings", "共享设置"))
           token-usage settings [--json]
           token-usage settings language system|en|zh-CN
           token-usage settings theme system|light|dark
+          token-usage settings claude-switch ask|nextLaunch
           token-usage settings polling PROVIDER usage|quota MINUTES|off
             \(PollingInterval.inputHint(language))
           token-usage settings menu-bar|dock|price-auto on|off
+          token-usage settings provider-order ID,ID,…|default
+          token-usage settings menu-providers ID,ID,…|all|none
+          token-usage settings menu-label iconOnly|tokensToday|quota
+          token-usage settings menu-layout compact|detailed
+          token-usage settings menu-measure used|remaining
+          token-usage settings menu-order configured|mostUsed|nearestReset|name
           token-usage settings update-feed HTTPS_URL|off
           token-usage pricing [sources|refresh] [--json]
           token-usage settings update-auto on|off
@@ -678,13 +801,93 @@ private struct Terminal {
 
         \(language.text("Remote hosts and data", "远程主机与数据"))
           token-usage remote list
+          token-usage remote discover [--json]
           token-usage remote add|remove SSH_HOST
+          token-usage remote deploy SSH_HOST
           token-usage remote scan [--provider ID] [--json]
           token-usage import FILE [--provider ID]
           token-usage export FILE|- [--provider ID] [--days N] [--cached]
           token-usage capture cursor|grok < output.jsonl
 
         \(language.text("Provider IDs", "CLI 标识")) · \(Provider.allCases.map(\.rawValue).joined(separator: ", "))
+        \(language.text("Examples and options", "示例与选项")) · token-usage help COMMAND
         """)
+    }
+
+    private func commandHelp(_ command: String) {
+        switch command {
+        case "account":
+            print("""
+            token-usage account list PROVIDER [--json]
+            token-usage account add PROVIDER NAME [--method native|geminiKey|gcloud] [--login]
+            token-usage account login PROVIDER ID_OR_NAME
+            token-usage account use PROVIDER ID_OR_NAME|default
+            token-usage account run PROVIDER -- [PROVIDER_ARGUMENTS…]
+            token-usage account remove PROVIDER ID_OR_NAME
+
+            \(language.text("Managed providers", "可管理的提供商")) · codex, claude, antigravity, opencode, devin
+            \(language.text("Gemini API keys and gcloud apply to Antigravity.", "Gemini API 密钥和 gcloud 适用于 Antigravity。"))
+            \(language.text("Account selection applies to new managed commands and quota checks.", "所选账户用于新启动的托管命令和配额检查。"))
+            """)
+        case "plan":
+            print("""
+            token-usage plan status PLAN [--json]
+            token-usage plan check PLAN [--json]
+            token-usage plan configure PLAN [--key] [--cookie] [--clear-key] [--clear-cookie]
+                [--region global|cn|-] [--workspace ID|-] [--group ID|-] [--model NAME|-]
+
+            \(language.text("Plan IDs", "套餐标识")) · opencode, kimi, glm, minimax
+            \(language.text("Secrets are entered at a hidden terminal prompt. Use - to reset an option.", "凭据在终端的隐藏输入框中填写。用 - 清除选项。"))
+            \(language.text("Workspace applies to OpenCode. Group and model apply to MiniMax.", "工作区适用于 OpenCode。组和模型适用于 MiniMax。"))
+            """)
+        case "overview", "sessions", "models", "scan", "watch", "sources", "accounts":
+            print("""
+            token-usage \(command) [--provider ID] [--model NAME] [--session ID] [--days N]
+                [--search TEXT] [--cached] [--json]
+            token-usage watch [--every DISPLAY_SECONDS]
+
+            \(language.text("Use --cached to query saved data without a new check. Watch uses per-provider polling settings.", "使用 --cached 读取已保存的数据。持续监视使用每个提供商自己的检测间隔。"))
+            \(language.text("Sessions includes locally indexed Cursor IDE conversations.", "sessions 包含在本机编入索引的 Cursor IDE 对话。"))
+            """)
+        case "settings":
+            help()
+        case "remote":
+            print("""
+            token-usage remote list
+            token-usage remote discover [--json]
+            token-usage remote add SSH_ALIAS_OR_USER_AT_HOST
+            token-usage remote deploy SSH_ALIAS_OR_USER_AT_HOST
+            token-usage remote check|scan [--provider ID] [--json]
+            token-usage remote remove SSH_ALIAS_OR_USER_AT_HOST
+
+            \(language.text("Discovery reads OpenSSH aliases. Scans can deploy the bundled Terminal agent to a verified host.", "发现功能读取 OpenSSH 主机别名。扫描可将随附的 Terminal 版部署到已验证的主机。"))
+            """)
+        case "cursor-usage":
+            print("""
+            token-usage cursor-usage [--cached] [--json]
+            token-usage sessions --provider cursor [--cached] [--json]
+
+            \(language.text("Cursor account activity is grouped by day and model. Sessions lists the local conversations.", "Cursor 账户活动按日期和模型归组。sessions 列出本机对话。"))
+            """)
+        case "pricing", "updates":
+            print("""
+            token-usage pricing sources|refresh [--json]
+            token-usage updates check|install
+            token-usage settings update-auto on|off
+            token-usage settings update-feed HTTPS_URL|off
+            """)
+        case "import", "export", "capture":
+            print("""
+            token-usage import FILE [--provider ID]
+            token-usage export FILE|- [--provider ID] [--model NAME] [--session ID] [--days N] [--search TEXT] [--cached]
+            token-usage capture cursor|grok < output.jsonl
+
+            \(language.text("Import accepts canonical JSON / JSON Lines and supported provider exports.", "导入接受标准 JSON、JSON Lines 及受支持的提供商导出。"))
+            """)
+        case "version", "--version":
+            print("token-usage version | token-usage --version")
+        default:
+            help()
+        }
     }
 }

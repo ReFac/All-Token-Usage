@@ -10,7 +10,7 @@
 
 - **macOS 完整版**支持 macOS 26 及以上、Apple Silicon。解压 `Clis-Token-Usage-macOS-arm64.zip`，将应用放入「应用程序」并打开。首次启动会安装 `~/.local/bin/token-usage`。
 - **Terminal 版**也支持 macOS 26 及以上、Apple Silicon。解压 `Clis-Token-Usage-terminal-macOS-arm64.zip`，将 `token-usage` 安装到 `~/.local/bin`，可用 `token-usage help` 查看命令。
-- **SSH 服务端**运行在有 Python 3.9 及以上的 macOS、Linux 或 Windows 主机。解压 `Clis-Token-Usage-server.zip` 后，在 macOS 或 Linux 执行 `./install.sh`，在 Windows PowerShell 执行 `.\install.ps1`。随后在 macOS 客户端添加 SSH 主机。 [服务端安装指引](remote/README.md)
+- **便携 Terminal 版（原服务端）**支持 Linux、Windows 的 x64 与 ARM64，需要对应架构的 Python 3.9 及以上。Apple Silicon 上使用原生 Terminal 版。解压 `Clis-Token-Usage-server.zip` 后，在 macOS 或 Linux 执行 `./install.sh`，在 Windows PowerShell 执行 `.\install.ps1`。完整帮助可用 `token-usage help` 或 `token-usage help 命令` 查看。 [服务端安装指引](remote/README.md)
 
 发行页提供 `SHA256SUMS.txt`。如果 macOS 要求手动批准应用，请先校验下载，再到「系统设置 → 隐私与安全性」选择「仍要打开」。
 
@@ -18,9 +18,15 @@
 
 总览展示每日活动、Token 构成、各 CLI 用量与各模型费用。默认显示最近用过的三个模型，展开后可查看其余模型。在总览切换到某个 CLI，可以按日、模型和项目查看用量，并单独开关图表中的输入、输出、缓存和推理。
 
-菜单栏可查看账户已用或剩余比例，展开提供商可看其报告的配额周期和重置时间。五小时、每周和套餐等周期随账户和提供商而定。Cursor 的账户用量与对话 Token 由不同来源提供。 [Cursor 采集指南](docs/cursor-usage.md) · [配额配置说明](docs/account-quotas.md)
+菜单栏可查看账户已用或剩余比例，展开提供商可看其报告的配额周期和重置时间。可自定义提供商顺序、菜单栏显示内容和精简或详细视图。缓存命中率按具备完整输入和命中计数的请求计算。五小时、每周和套餐等周期随账户和提供商而定。Cursor 的账户用量与对话 Token 由不同来源提供。 [Cursor 采集指南](docs/cursor-usage.md) · [配额配置说明](docs/account-quotas.md)
 
 每个 CLI 的 Token 和配额检测间隔都以分钟设置。`4.5`、`4"30` 和 `4'30"` 都表示 4 分 30 秒。
+
+## 账户和 SSH
+
+在「设置 → 账户」添加并切换 Codex、Claude Code、Antigravity、OpenCode 和 Devin 配置。登录通过各自的原生 CLI 完成。切换会影响接下来的配额检查及用 `token-usage account run` 启动的新会话。Antigravity 还可使用 Gemini API 密钥或 gcloud。设置也可保存 Kimi Coding Plan、GLM Coding Plan、OpenCode Go/Black 和 MiniMax 所需凭据。 [套餐与凭据说明](docs/account-quotas.md)
+
+在「设置 → 远程主机」选择本机 OpenSSH 配置中的主机。成功验证主机和登录后，应用会通过 SSH 传输便携运行环境并开始采集。目标主机需要 Python 3.9 及以上。终端也可以通过 `token-usage remote discover` 和 `token-usage remote deploy 主机` 使用同样的功能。
 
 ## 自动更新
 

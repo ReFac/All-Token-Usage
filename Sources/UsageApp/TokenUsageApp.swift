@@ -42,7 +42,7 @@ struct TokenUsageApp: App {
         )) {
             QuotaMenu(model: model).preferredColorScheme(model.colorScheme)
         } label: {
-            Label(model.language.text("Token Usage", "Token 用量"), systemImage: "chart.bar.xaxis")
+            MenuBarStatusLabel(model: model)
                 .task { model.start() }
         }
         .menuBarExtraStyle(.window)
@@ -90,6 +90,7 @@ final class UsageAppModel {
     @ObservationIgnored private var settingsRevision = 0
     @ObservationIgnored private var savedSettingsRevision = 0
     var page: DashboardPage = .overview
+    var settingsPage: SettingsPage = .general
     var snapshot = UsageSnapshot()
     var settings = AppSettings()
     var isRefreshing = false
@@ -104,6 +105,9 @@ final class UsageAppModel {
     var terminalMessage: String?
     var updateMessage: String?
     var availableUpdate: AppUpdate?
+    var remoteAliases: [String] = []
+    var remoteSetupMessage: String?
+    var remoteDeployment: RemoteHost?
 
     var language: AppLanguage { settings.language }
     var colorScheme: ColorScheme? {
@@ -151,6 +155,70 @@ final class UsageAppModel {
             await automaticScan?.value
             await settingsWrite?.value
             await performRefresh(force: true, provider: provider)
+        }
+    }
+
+    func refreshQuota(_ provider: Provider) {
+        guard !isRefreshing else { return }
+        isRefreshing = true
+        Task {
+            defer { isRefreshing = false }
+            await automaticScan?.value
+            await settingsWrite?.value
+            do {
+                accept(try await engine.tick(force: true, provider: provider, fetch: .quota))
+            } catch {
+                actionMessage = language.text("Could not refresh account quota.", "无法刷新账户配额。")
+            }
+        }
+    }
+
+    func discoverSSHAliases() {
+        Task {
+            do {
+                remoteAliases = try await engine.sshHosts()
+            } catch {
+                remoteSetupMessage = language.remoteError(error.localizedDescription)
+            }
+        }
+    }
+
+    func deployRemoteAgent(_ host: RemoteHost) {
+        guard !isRefreshing, remoteDeployment == nil else { return }
+        isRefreshing = true
+        remoteDeployment = host
+        remoteSetupMessage = nil
+        Task {
+            defer {
+                isRefreshing = false
+                remoteDeployment = nil
+            }
+            await automaticScan?.value
+            do {
+                try await engine.deployRemoteAgent(host)
+                if !settings.remoteHosts.contains(host) {
+                    modifySettings { $0.remoteHosts.append(host) }
+                    await settingsWrite?.value
+                }
+            } catch {
+                remoteSetupMessage = language.remoteError(error.localizedDescription)
+                return
+            }
+            guard settings.remoteHosts.contains(host) else {
+                remoteSetupMessage = language.text("Collector installed. Could not save the host.", "采集器已安装，但无法保存主机。")
+                return
+            }
+            do {
+                let latest = try await engine.tick(force: true, fetch: .usage)
+                accept(latest)
+                if latest.remoteStatus[host.destination] == "Connected" {
+                    remoteSetupMessage = language.text("Collector ready and usage refreshed.", "采集器已就绪，用量已刷新。")
+                } else {
+                    remoteSetupMessage = language.text("Collector installed. Check the host's usage status below.", "采集器已安装。请查看下方主机用量状态。")
+                }
+            } catch {
+                remoteSetupMessage = language.text("Collector installed. Could not refresh usage.", "采集器已安装，但无法刷新用量。")
+            }
         }
     }
 
@@ -368,6 +436,17 @@ private struct SettingsDelta: Sendable {
         if previous.theme != next.theme { current.theme = next.theme }
         if previous.showMenuBar != next.showMenuBar { current.showMenuBar = next.showMenuBar }
         if previous.showDock != next.showDock { current.showDock = next.showDock }
+        if previous.claudeSwitchPreference != next.claudeSwitchPreference {
+            current.claudeSwitchPreference = next.claudeSwitchPreference
+        }
+        if previous.providerOrder != next.providerOrder { current.providerOrder = next.providerOrder }
+        if previous.menuBar.label != next.menuBar.label { current.menuBar.label = next.menuBar.label }
+        if previous.menuBar.density != next.menuBar.density { current.menuBar.density = next.menuBar.density }
+        if previous.menuBar.measure != next.menuBar.measure { current.menuBar.measure = next.menuBar.measure }
+        if previous.menuBar.order != next.menuBar.order { current.menuBar.order = next.menuBar.order }
+        if previous.menuBar.visibleProviders != next.menuBar.visibleProviders {
+            current.menuBar.visibleProviders = next.menuBar.visibleProviders
+        }
         if previous.refreshPricesAutomatically != next.refreshPricesAutomatically {
             current.refreshPricesAutomatically = next.refreshPricesAutomatically
         }

@@ -6,6 +6,7 @@ public extension AppLanguage {
         let names = [
             "Five-hour limit": "5 小时上限", "Weekly limit": "每周上限", "Monthly limit": "每月上限",
             "Daily limit": "每日上限", "Primary limit": "主要上限", "Secondary limit": "次要上限",
+            "Monthly code limit": "每月编程上限", "Token limit": "Token 上限", "Usage limit": "用量上限",
             "Cursor Models": "Cursor 模型", "Other Models": "其他模型", "Plan": "套餐",
             "On-demand limit": "按需用量上限",
         ]
@@ -25,10 +26,24 @@ public extension AppLanguage {
             return "可通过 Claude Code 的状态行快照或 /usage 查看配额。"
         case "OpenCode Go quota requires a Go API key.":
             return "获取 OpenCode Go 配额需要 Go API 密钥。"
+        case "OpenCode Go quota requires a Go API key or a console session cookie and workspace.":
+            return "获取 OpenCode Go 配额需要 Go API 密钥，或控制台会话 Cookie 和工作区 ID。"
+        case "OpenCode console access requires the session cookie and its workspace ID.":
+            return "访问 OpenCode 控制台需要会话 Cookie 和对应的工作区 ID。"
         case "Kimi Code quota requires a Kimi Code API key.":
             return "获取 Kimi Code 配额需要 Kimi Code API 密钥。"
+        case "Kimi Code quota requires a current CLI sign-in or a Coding Plan API key.":
+            return "获取 Kimi Code 配额需要有效的 CLI 登录状态或编程套餐 API 密钥。"
         case "ZCode quota requires a Z.ai Coding Plan API key.":
             return "获取 ZCode 配额需要 Z.ai Coding Plan API 密钥。"
+        case "ZCode quota requires a Z.ai or BigModel Coding Plan API key.":
+            return "获取 ZCode 配额需要 Z.ai 或智谱开放平台编程套餐的 API 密钥。"
+        case "MiniMax quota requires a Token Plan key or a console session cookie.":
+            return "获取 MiniMax 配额需要 Token Plan 密钥或控制台会话 Cookie。"
+        case "MiniMax did not return quota for the selected model.":
+            return "MiniMax 未返回所选模型的配额。"
+        case "Devin account quota is unavailable.":
+            return "无法读取 Devin 账户配额。"
         case "The provider returned no quota windows.":
             return "服务商未返回任何配额周期。"
         case "Set CURSOR_USAGE_COOKIE to read Cursor quota from the dashboard.":
@@ -37,6 +52,14 @@ public extension AppLanguage {
             return "允许访问 Cursor 登录状态后可读取账户配额。"
         case "Sign in to Cursor to load account quota.":
             return "登录 Cursor 后可读取账户配额。"
+        case "Allow Cursor sign-in access to load dashboard token usage.":
+            return "允许访问 Cursor 登录状态后可读取账户面板的 Token 用量。"
+        case "Sign in to Cursor to load dashboard token usage.":
+            return "登录 Cursor 后可读取账户面板的 Token 用量。"
+        case "Cursor dashboard token usage is temporarily unavailable.":
+            return "暂时无法读取 Cursor 账户面板的 Token 用量。"
+        case "Cursor dashboard returned an incomplete usage history.":
+            return "Cursor 账户面板返回的用量记录不完整。"
         case "The Cursor sign-in expired. Sign in again in Cursor.":
             return "Cursor 登录已过期，请在 Cursor 中重新登录。"
         case "Cursor reports unlimited account quota.":
@@ -70,6 +93,8 @@ public extension AppLanguage {
             return "未找到 Cursor 用量文件。可捕获非交互式 CLI 运行，或导入已记录的文件。"
         case "Cursor files were found without recorded token counts. Capture a headless CLI run or import a recorded file.":
             return "已找到 Cursor 文件，但其中没有记录 Token 计数。可捕获非交互式 CLI 运行，或导入已记录的文件。"
+        case "Cursor IDE conversation metadata is available. Token counts appear only when Cursor reports usage for the conversation.":
+            return "已读取 Cursor IDE 的会话信息。只有 Cursor 提供该会话的用量时，才显示 Token 计数。"
         default:
             return message
         }

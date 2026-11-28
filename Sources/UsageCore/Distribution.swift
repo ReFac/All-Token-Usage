@@ -22,6 +22,7 @@ public enum TerminalInstaller {
                 if (try? String(contentsOf: marker, encoding: .utf8)) != newDigest {
                     try Data(newDigest.utf8).write(to: marker, options: .atomic)
                 }
+                try syncRemotePayload(from: bundled, paths: paths)
                 return destination
             }
             guard (try? String(contentsOf: marker, encoding: .utf8)) == oldDigest
@@ -37,11 +38,38 @@ public enum TerminalInstaller {
             throw UsageError.operation("Could not install the Terminal edition.")
         }
         try Data(newDigest.utf8).write(to: marker, options: .atomic)
+        try syncRemotePayload(from: bundled, paths: paths)
         return destination
     }
 
     private static func digest(_ data: Data) -> String {
         SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+    }
+
+    private static func syncRemotePayload(from executable: URL, paths: AppPaths) throws {
+        let source = executable.deletingLastPathComponent().appending(path: "RemoteAgent", directoryHint: .isDirectory)
+        let manager = FileManager.default
+        guard manager.fileExists(atPath: source.path) else { return }
+        let destination = paths.dataDirectory.appending(path: "RemoteAgent", directoryHint: .isDirectory)
+        let files = ["token_usage.py", "token_usage_agent.py", "portable_accounts.py", "portable_profiles.py"]
+        if files.allSatisfy({
+            manager.contentsEqual(atPath: source.appending(path: $0).path, andPath: destination.appending(path: $0).path)
+        }) { return }
+
+        try manager.createDirectory(at: paths.dataDirectory, withIntermediateDirectories: true,
+                                    attributes: [.posixPermissions: 0o700])
+        let staging = paths.dataDirectory.appending(path: ".RemoteAgent-" + UUID().uuidString)
+        try manager.createDirectory(at: staging, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        defer { try? manager.removeItem(at: staging) }
+        for name in files {
+            try manager.copyItem(at: source.appending(path: name), to: staging.appending(path: name))
+        }
+        if renamex_np(staging.path, destination.path, UInt32(RENAME_EXCL)) == 0 { return }
+        let info = try destination.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+        guard info.isDirectory == true, info.isSymbolicLink != true,
+              renamex_np(staging.path, destination.path, UInt32(RENAME_SWAP)) == 0 else {
+            throw UsageError.operation("Could not install the bundled remote Terminal collector.")
+        }
     }
 }
 
@@ -57,7 +85,7 @@ public struct AppUpdate: Codable, Sendable {
 }
 
 public enum UpdateFeed {
-    public static let version = "1.1.0"
+    public static let version = "1.2.0"
 
     public static func check(_ url: URL) async throws -> AppUpdate? {
         guard url.isHTTPS else { throw UsageError.operation("The update feed must use HTTPS.") }

@@ -25,6 +25,41 @@ public enum DisplayTheme: String, CaseIterable, Codable, Sendable, Identifiable 
     public var id: String { rawValue }
 }
 
+public enum MenuBarLabelStyle: String, CaseIterable, Codable, Sendable, Identifiable {
+    case iconOnly, tokensToday, quota
+    public var id: String { rawValue }
+}
+
+public enum MenuBarDensity: String, CaseIterable, Codable, Sendable, Identifiable {
+    case compact, detailed
+    public var id: String { rawValue }
+}
+
+public enum MenuBarMeasure: String, CaseIterable, Codable, Sendable, Identifiable {
+    case used, remaining
+    public var id: String { rawValue }
+}
+
+public enum MenuBarOrder: String, CaseIterable, Codable, Sendable, Identifiable {
+    case configured, mostUsed, nearestReset, name
+    public var id: String { rawValue }
+}
+
+public enum ClaudeSwitchPreference: String, CaseIterable, Codable, Sendable, Identifiable {
+    case ask, nextLaunch
+    public var id: String { rawValue }
+}
+
+public struct MenuBarPreferences: Codable, Equatable, Sendable {
+    public var visibleProviders: [Provider]?
+    public var label: MenuBarLabelStyle = .quota
+    public var density: MenuBarDensity = .compact
+    public var measure: MenuBarMeasure = .remaining
+    public var order: MenuBarOrder = .configured
+
+    public init() {}
+}
+
 public struct PollingSettings: Codable, Equatable, Sendable {
     public static let allowedSeconds = 15...86_400
     public var usageSeconds: Int?
@@ -57,12 +92,23 @@ public struct AppSettings: Codable, Equatable, Sendable {
     public var refreshPricesAutomatically = true
     public var updateManifestURL: URL?
     public var installUpdatesAutomatically: Bool?
+    public var providerOrder: [Provider]?
+    public var menuBarOptions: MenuBarPreferences?
+    public var claudeSwitchPreference: ClaudeSwitchPreference?
     public var polling: [String: PollingSettings] = [:]
     public var remoteHosts: [RemoteHost] = []
 
     public init() {}
 
     public var automaticUpdatesEnabled: Bool { installUpdatesAutomatically ?? true }
+    public var orderedProviders: [Provider] {
+        var seen: Set<Provider> = []
+        return ((providerOrder ?? []) + Provider.allCases).filter { seen.insert($0).inserted }
+    }
+    public var menuBar: MenuBarPreferences {
+        get { menuBarOptions ?? MenuBarPreferences() }
+        set { menuBarOptions = newValue }
+    }
 
     public func polling(for provider: Provider) -> PollingSettings {
         polling[provider.rawValue] ?? PollingSettings()

@@ -233,7 +233,7 @@ public enum CursorAdapter {
                 provider: .cursor, conversationID: id,
                 eventID: requestID(line) ?? "\(url.lastPathComponent)-\(rows.count)", model: model,
                 timestamp: JSONFields.date(line["timestamp_ms"] ?? line["timestamp"]) ?? captureDate,
-                tokens: tokens, project: (line["cwd"] as? String) ?? sessions[id]?.project
+                tokens: tokens, project: (line["cwd"] as? String) ?? sessions[id]?.project, source: "cli"
             ))
             sessions[id]?.hasSubagents = false
         }

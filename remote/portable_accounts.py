@@ -1,0 +1,679 @@
+"""Account and official pricing sources for the portable Terminal edition."""
+
+from concurrent.futures import ThreadPoolExecutor
+import datetime as dt
+from decimal import Decimal, InvalidOperation
+from html.parser import HTMLParser
+import json
+import math
+import os
+from pathlib import Path
+import queue
+import re
+import shutil
+import subprocess
+import threading
+import time
+from urllib import error, parse, request
+
+from token_usage_agent import MAX_COUNT, directory, first, integer, obj, optional_object, timestamp
+
+EXECUTABLES = {
+    "codex": ("codex",), "claude": ("claude",), "grok": ("grok",), "cursor": ("cursor-agent", "agent"),
+    "antigravity": ("agy", "antigravity"), "opencode": ("opencode",), "zcode": ("zcode",), "kimi": ("kimi",),
+    "devin": ("devin",), "minimax": ("minimax", "minimax-code"),
+}
+REFERENCE = dt.datetime(2001, 1, 1, tzinfo=dt.timezone.utc)
+PERIODS = {300: "Five-hour limit", 1440: "Daily limit", 10080: "Weekly limit", 43200: "Monthly limit"}
+
+
+class NoRedirect(request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def find_executable(provider, environment=None):
+    environment = os.environ if environment is None else environment
+    local = (".local/bin", "bin", ".grok/bin", ".cursor/bin", ".opencode/bin", ".bun/bin", ".gemini/bin")
+    extra = [Path.home() / item for item in local]
+    if os.name == "nt":
+        extra.extend((Path(environment.get("LOCALAPPDATA", Path.home())) / "agy" / "bin",
+                      Path(environment.get("APPDATA", Path.home())) / "npm"))
+    path = os.pathsep.join([environment.get("PATH", ""), *map(str, extra)])
+    for name in EXECUTABLES[provider]:
+        executable = shutil.which(name, path=path)
+        if executable:
+            return executable
+    return None
+
+
+def secret(value):
+    if isinstance(value, str) and len(value) <= 32_768 and not any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
+        return value.strip() or None
+    return None
+
+
+def cookie_header(value, name):
+    value = secret(value)
+    if value and value.lower().startswith("cookie:"):
+        value = value[7:].strip()
+    return value if value and cookie_value(value, name) else None
+
+
+def cookie_value(value, name):
+    for part in value.split(";"):
+        key, _, field = part.strip().partition("=")
+        if key == name and field:
+            return field
+    return None
+
+
+def get_json(url, headers=None):
+    accepted = {"User-Agent": "CLI-Token-Usage", "Accept": "application/json", **(headers or {})}
+    opener = request.build_opener(NoRedirect())
+    with opener.open(request.Request(url, headers=accepted), timeout=12) as source:
+        return obj(json.loads(source.read(2_000_000)))
+
+
+def bearer(key):
+    return {"Authorization": "Bearer " + key}
+
+
+def number(value):
+    if isinstance(value, bool):
+        return None
+    try:
+        val = float(value)
+        return val if math.isfinite(val) else None
+    except (ValueError, TypeError, OverflowError):
+        return None
+
+
+def ratio(used, limit):
+    used, limit = number(used), number(limit)
+    return 100 * used / limit if used is not None and limit is not None and limit > 0 else None
+
+
+def measured_reset(value):
+    stamp = timestamp(value)
+    return (dt.datetime.fromisoformat(stamp.replace("Z", "+00:00")) - REFERENCE).total_seconds() if stamp else None
+
+
+def window(name, percent, resets=None, duration=None):
+    percent = number(percent)
+    if percent is None or percent < 0:
+        return None
+    value = {"name": name, "usedPercent": min(100, percent)}
+    reset = measured_reset(resets)
+    if reset is not None:
+        value["resetsAt"] = reset
+    if duration is not None:
+        value["durationMinutes"] = duration
+    return value
+
+
+def present(values):
+    return [value for value in values if value is not None]
+
+
+def command(executable, arguments, environment):
+    return subprocess.check_output((executable, *arguments), stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                   timeout=12, env={**environment, "LC_ALL": "C", "LANG": "C"}).decode("utf-8", "replace")
+
+
+def codex(executable, environment):
+    if not executable:
+        return [], None
+    result = queue.Queue(maxsize=1)
+    with subprocess.Popen((executable, "app-server", "--listen", "stdio://"), stdin=subprocess.PIPE,
+                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, encoding="utf-8", env=environment) as process:
+        def read():
+            responses = {}
+            try:
+                initialize = {"id": 1, "method": "initialize",
+                              "params": {"clientInfo": {"name": "cli-token-usage", "version": "1.1.0"}}}
+                process.stdin.write(json.dumps(initialize) + "\n")
+                process.stdin.flush()
+                for line in process.stdout:
+                    try:
+                        row = obj(json.loads(line))
+                    except ValueError:
+                        continue
+                    if row.get("id") == 1:
+                        calls = ({"method": "initialized"}, {"id": 2, "method": "account/rateLimits/read"},
+                                 {"id": 3, "method": "account/read", "params": {"refreshToken": False}})
+                        process.stdin.write("".join(json.dumps(call) + "\n" for call in calls))
+                        process.stdin.flush()
+                    elif row.get("id") in (2, 3):
+                        responses[row["id"]] = obj(row.get("result"))
+                        if len(responses) == 2:
+                            break
+            except (OSError, UnicodeError, ValueError):
+                pass
+            result.put(responses)
+
+        thread = threading.Thread(target=read, daemon=True)
+        thread.start()
+        try:
+            responses = result.get(timeout=12)
+        except queue.Empty:
+            responses = {}
+        finally:
+            if process.poll() is None:
+                process.terminate()
+                try:
+                    process.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+            thread.join(timeout=2)
+    limits = responses.get(2, {})
+    account = obj(responses.get(3, {}).get("account"))
+    legacy = obj(limits.get("rateLimits"))
+    catalogs = dict(obj(limits.get("rateLimitsByLimitId")))
+    if legacy:
+        catalogs.setdefault(legacy.get("limitId", "codex"), legacy)
+    windows = []
+    for key, bucket in sorted(catalogs.items()):
+        for role in ("primary", "secondary"):
+            row = obj(bucket.get(role))
+            duration = row.get("windowDurationMins")
+            title = PERIODS.get(duration) or (f"{duration}-minute limit" if isinstance(duration, int) else role.title() + " limit")
+            if key != "codex":
+                title = f"{bucket.get('limitName') or key} · {title}"
+            windows.append(window(title, row.get("usedPercent"), row.get("resetsAt"), duration))
+    return present(windows), account.get("planType") or legacy.get("planType")
+
+
+def antigravity(executable, environment):
+    if not executable:
+        return [], None
+    values = []
+    labels = {"Five Hour Limit Remaining": ("Five-hour limit", 300), "Weekly Limit Remaining": ("Weekly limit", 10080)}
+    for line in command(executable, ("-p", "/usage"), environment).splitlines():
+        fields = [item.strip() for item in line.split("\t")]
+        if len(fields) >= 3 and fields[1] in labels and fields[2].endswith("%"):
+            name, minutes = labels[fields[1]]
+            remaining = number(fields[2][:-1])
+            if remaining is not None and 0 <= remaining <= 100:
+                values.append(window(f"{fields[0]} · {name}", 100 - remaining, fields[3] if len(fields) > 3 else None, minutes))
+    return present(values), None
+
+
+def cursor(env):
+    cookie = cookie_header(env.get("CURSOR_USAGE_COOKIE"), "WorkosCursorSessionToken")
+    if not cookie:
+        return [], None
+    headers = {"Cookie": cookie, "Origin": "https://cursor.com",
+               "Referer": "https://cursor.com/dashboard"}
+    summary = get_json("https://cursor.com/api/usage-summary", headers)
+    if summary.get("isUnlimited") is True:
+        return [], summary.get("membershipType")
+    usage = obj(summary.get("individualUsage"))
+    bucket = obj(usage.get("plan")) or obj(usage.get("overall"))
+    if bucket.get("enabled") is False:
+        bucket = obj(usage.get("overall"))
+    reset = summary.get("billingCycleEnd")
+    values = []
+    if bucket.get("enabled") is not False:
+        total = first(bucket, "totalPercentUsed")
+        if total is None:
+            total = ratio(bucket.get("used"), bucket.get("limit"))
+        for name, value in (("Cursor Models", bucket.get("autoPercentUsed")),
+                            ("Other Models", bucket.get("apiPercentUsed")), ("Plan", total)):
+            values.append(window(name, value, reset))
+    demand = obj(usage.get("onDemand"))
+    if demand.get("enabled"):
+        values.append(window("On-demand limit", ratio(demand.get("used"), demand.get("limit")), reset))
+    return present(values), summary.get("membershipType")
+
+
+def cursor_usage_report(rows, start, end):
+    seen, grouped = set(), {}
+    for row in rows:
+        row = obj(row)
+        if row.get("product") != "cursor" or row.get("chargeCategory") != "usage":
+            continue
+        identity, stamp = row.get("billingItemId"), timestamp(row.get("eventTime"))
+        if not isinstance(identity, str) or not identity or not stamp or identity in seen:
+            continue
+        when = dt.datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+        if not start <= when <= end:
+            continue
+        meter = {key.casefold().replace(" ", "-"): count for key, value in obj(row.get("usage")).items()
+                 if (count := integer(value)) is not None}
+        extra = obj(row.get("displayExtras"))
+        output = meter.get("completion-text-tokens")
+        prompt = meter.get("prompt-text-tokens")
+        hit = meter.get("cached-prompt-text-tokens")
+        write = meter.get("cache-write-text-tokens")
+        inputs = [value for value in (prompt, hit, write) if value is not None]
+        counted_input = integer(sum(inputs)) if inputs else None
+        total = integer(row.get("totalTokens", extra.get("totalTokens")))
+        if total is None and counted_input is not None and output is not None:
+            total = integer(counted_input + output)
+        counts = {"total": total, "input": counted_input, "output": output, "cachedInput": hit, "cacheWrite": write}
+        if not any(value is not None for value in counts.values()):
+            continue
+        seen.add(identity)
+        raw_model = extra.get("model")
+        model = raw_model.strip() if isinstance(raw_model, str) else None
+        if model:
+            for prefix in ("auto-balance:", "auto-intelligence:"):
+                model = model.removeprefix(prefix)
+            if not model or model.casefold() == "auto":
+                model = None
+        raw_source = row.get("surface") or extra.get("surface") or row.get("clientType") or extra.get("clientType")
+        source = {"desktop": "ide", "ide": "ide", "cli": "cli", "cloud_agent": "cloud", "cloud-agent": "cloud"}.get(
+            raw_source.casefold() if isinstance(raw_source, str) else None)
+        day = (when.replace(hour=0, minute=0, second=0, microsecond=0) - REFERENCE).total_seconds()
+        grouped.setdefault((day, model, source), []).append(counts)
+    buckets = []
+    for key in sorted(grouped, key=lambda item: (-item[0], item[1] or "", item[2] or "")):
+        day, model, source = key
+        events = grouped[key]
+        tokens = {}
+        for name in events[0]:
+            values = [event[name] for event in events]
+            if None not in values and sum(values) <= MAX_COUNT:
+                tokens[name] = sum(values)
+        values = {"day": day, "tokens": tokens, "events": len(events)}
+        if model:
+            values["model"] = model
+        if source:
+            values["source"] = source
+        buckets.append(values)
+    return {"buckets": buckets, "startAt": (start - REFERENCE).total_seconds(), "fetchedAt": (end - REFERENCE).total_seconds()}
+
+
+def cursor_dashboard(env):
+    cookie = cookie_header(env.get("CURSOR_USAGE_COOKIE"), "WorkosCursorSessionToken")
+    if not cookie:
+        return None, "Sign in to Cursor to load dashboard token usage."
+    headers = {"Cookie": cookie, "Origin": "https://cursor.com", "Referer": "https://cursor.com/dashboard/usage"}
+    end = dt.datetime.now(dt.timezone.utc)
+    start = end.replace(hour=0, minute=0, second=0, microsecond=0) - dt.timedelta(days=29)
+    query = {"scope": "user", "startTime": start.isoformat(), "endTime": end.isoformat(), "pageSize": "500"}
+    items, cursors = [], set()
+    deadline = time.monotonic() + 25
+    try:
+        for _ in range(64):
+            if time.monotonic() >= deadline:
+                break
+            url = "https://cursor.com/api/dashboard/v2/query-billing-items?" + parse.urlencode(query)
+            result = get_json(url, headers)
+            pagination = obj(result.get("pagination"))
+            page, more = result.get("data"), pagination.get("hasMore")
+            if not isinstance(page, list) or not isinstance(more, bool):
+                break
+            items.extend(page)
+            if not more:
+                return cursor_usage_report(items, start, end), None
+            next_page = pagination.get("nextCursor")
+            if not isinstance(next_page, str) or not 0 < len(next_page) <= 4096 or next_page in cursors:
+                break
+            cursors.add(next_page)
+            query["cursor"] = next_page
+    except (OSError, ValueError):
+        return None, "Cursor dashboard token usage is temporarily unavailable."
+    return None, ("Cursor dashboard returned an incomplete usage history." if items else
+                  "Cursor dashboard token usage is temporarily unavailable.")
+
+
+def claude(env, store):
+    fallback = optional_object(store / "Captures" / "Claude" / "statusline.json")
+    result = obj(fallback.get("rate_limits"))
+    token = secret(env.get("CLAUDE_CODE_OAUTH_TOKEN"))
+    if token:
+        try:
+            result = get_json("https://api.anthropic.com/api/oauth/usage", {
+                **bearer(token), "anthropic-beta": "oauth-2025-04-20",
+            }) or result
+        except (ValueError, OSError):
+            if not result:
+                raise
+    names = {"five_hour": "Five-hour limit", "seven_day": "Weekly limit", "seven_day_opus": "Opus · Weekly limit",
+             "seven_day_sonnet": "Sonnet · Weekly limit", "seven_day_fable": "Fable · Weekly limit"}
+    values = []
+    for key, label in names.items():
+        row = obj(result.get(key))
+        values.append(window(label, first(row, "utilization", "used_percentage"), row.get("resets_at")))
+    return present(values), None
+
+
+def opencode(env):
+    root = Path(env.get("XDG_DATA_HOME", Path.home() / ".local" / "share"))
+    auth = optional_object(root / "opencode" / "auth.json")
+    key = secret(env.get("OPENCODE_GO_API_KEY") or obj(auth.get("opencode-go")).get("key") or env.get("OPENCODE_API_KEY"))
+    cookie = cookie_header(env.get("OPENCODE_GO_COOKIE"), "__Host-console_session")
+    workspace = secret(env.get("OPENCODE_GO_WORKSPACE_ID"))
+    origin = "https://opencode.ai"
+    result = {}
+    if cookie and workspace and re.fullmatch(r"[A-Za-z0-9_.-]+", workspace):
+        try:
+            result = get_json(origin + "/console/api/go/status",
+                              {"Cookie": cookie, "x-org-id": workspace, "Origin": origin, "Referer": origin + "/console/"})
+        except (OSError, ValueError):
+            if not key:
+                raise
+    if not result and key:
+        try:
+            result = get_json(origin + "/inference/go/v1/usage", bearer(key))
+        except error.HTTPError:
+            result = get_json(origin + "/zen/go/v1/usage", bearer(key))
+    access = obj(result.get("access"))
+    usage = obj(result.get("usage")) or obj(access.get("meters")) or obj(result.get("meters"))
+    values = []
+    for modern, legacy, mins in (("rolling", "fiveHour", 300), ("weekly", "week", 10080), ("monthly", "month", 43200)):
+        row = obj(first(usage, modern, legacy))
+        used = number(row.get("percent"))
+        if used is None:
+            used = ratio(row.get("usedMicroCents"), row.get("limitMicroCents"))
+        values.append(window(PERIODS[mins], used, row.get("resetsAt"), mins))
+    return present(values), access.get("plan") or result.get("plan")
+
+
+def kimi(env):
+    key = secret(env.get("KIMI_API_KEY"))
+    if not key or not key.startswith("sk-kimi-"):
+        return [], None
+    result = get_json("https://api.kimi.com/coding/v1/usages", bearer(key))
+    data = obj(result.get("data")) or result
+    data = obj(data.get("quota")) or data
+    usage = obj(data.get("usages"))
+    readings = []
+    for aliases, minutes in ((("limit5h", "limit_5h"), 300), (("limit7d", "limit_7d"), 10080),
+                             (("limitMonthTotal", "limit_month_total"), 43200)):
+        row = obj(first(usage, *aliases))
+        used = number(first(row, "usedRatio", "used_ratio"))
+        if used is not None:
+            readings.append(window(PERIODS[minutes], used * 100, first(row, "resetAt", "reset_time", "resetTime"), minutes))
+    if not any(row and row["name"] == "Weekly limit" for row in readings):
+        aggregate = obj(data.get("usage"))
+        used = ratio(aggregate.get("used"), aggregate.get("limit"))
+        if used is None:
+            remaining = ratio(aggregate.get("remaining"), aggregate.get("limit"))
+            used = 100 - remaining if remaining is not None else None
+        readings.append(window("Weekly limit", used, first(aggregate, "resetTime", "resetAt"), 10080))
+    return present(readings), data.get("plan")
+
+
+def zcode(env):
+    key = secret(env.get("ZAI_CODING_PLAN_API_KEY") or env.get("ZAI_API_KEY"))
+    if not key:
+        return [], None
+    host = "open.bigmodel.cn" if env.get("ZAI_CODING_PLAN_REGION") == "cn" else "api.z.ai"
+    result = obj(get_json(f"https://{host}/api/monitor/usage/quota/limit", {"Authorization": key}).get("data"))
+    values = []
+    for row in result.get("limits", []):
+        count, unit = row.get("number"), row.get("unit")
+        multiplier = {1: 1440, 3: 60, 5: 1, 6: 10080}.get(unit)
+        minutes = count * multiplier if type(count) is int and multiplier else None
+        name = PERIODS.get(minutes, "Token limit")
+        if row.get("type") == "TIME_LIMIT":
+            name = "MCP · " + (PERIODS.get(minutes, "Usage limit"))
+        used = ratio(row.get("currentValue"), row.get("usage"))
+        if used is None:
+            used = row.get("percentage")
+        values.append(window(name, used, row.get("nextResetTime"), minutes))
+    return present(values), result.get("plan")
+
+
+def minimax(env):
+    cn = env.get("MINIMAX_REGION", "").lower() == "cn"
+    key_host = "www.minimaxi.com" if cn else "www.minimax.io"
+    console = "platform.minimaxi.com" if cn else "platform.minimax.io"
+    key, cookie = secret(env.get("MINIMAX_API_KEY")), cookie_header(env.get("MINIMAX_COOKIE"), "_token")
+    result = {}
+    if key:
+        try:
+            result = get_json(f"https://{key_host}/v1/token_plan/remains", {**bearer(key), "Content-Type": "application/json"})
+        except (OSError, ValueError):
+            if not cookie:
+                raise
+    if not result and cookie:
+        group = secret(env.get("MINIMAX_GROUP_ID") or cookie_value(cookie, "minimax_group_id_v2"))
+        headers = {"Cookie": cookie, "Referer": f"https://{console}/console/usage"}
+        if group:
+            headers["X-Group-Id"] = group
+        host = key_host if cn else console
+        result = get_json(f"https://{host}/v1/api/openplatform/coding_plan/remains", headers)
+    data = obj(result.get("data")) or result
+    models = data.get("model_remains") or []
+    selection = env.get("MINIMAX_MODEL", "general").casefold()
+    row = next((model for model in models if str(model.get("model_name", "")).casefold() == selection), None)
+    if row is None and len(models) == 1 and not env.get("MINIMAX_MODEL"):
+        row = models[0]
+    if row is None:
+        return [], None
+    values = []
+    for interval, minutes, reset in (("interval", 300, "end_time"), ("weekly", 10080, "weekly_end_time")):
+        remaining = number(row.get(f"current_{interval}_remaining_percent"))
+        if remaining is None:
+            remaining = ratio(row.get(f"current_{interval}_usage_count"), row.get(f"current_{interval}_total_count"))
+        values.append(window(PERIODS[minutes], 100 - remaining if remaining is not None else None, row.get(reset), minutes))
+    return present(values), data.get("plan_name") or row.get("plan_name")
+
+
+def grok(executable, environment):
+    if not executable:
+        return [], None
+    result = obj(json.loads(command(executable, ("usage", "--json"), environment)))
+    value = obj(result.get("config")) or result
+    period = obj(value.get("currentPeriod"))
+    name = "Weekly limit" if period.get("type") == "USAGE_PERIOD_TYPE_WEEKLY" else "Credit limit"
+    percent = number(value.get("creditUsagePercent"))
+    if percent is None:
+        percent = ratio(obj(value.get("used")).get("val"), obj(value.get("monthlyLimit")).get("val"))
+    return present([window(name, percent, period.get("end") or value.get("billingPeriodEnd"))]), value.get("planName")
+
+
+def probe(provider, title, store, env=None):
+    env = os.environ if env is None else env
+    executable = find_executable(provider, env)
+    lookup = {
+        "codex": lambda: codex(executable, env), "antigravity": lambda: antigravity(executable, env),
+        "claude": lambda: claude(env, store), "cursor": lambda: cursor(env), "opencode": lambda: opencode(env),
+        "kimi": lambda: kimi(env), "zcode": lambda: zcode(env), "minimax": lambda: minimax(env),
+        "grok": lambda: grok(executable, env), "devin": lambda: ([], None),
+    }
+    message = None
+    try:
+        windows, plan = lookup[provider]()
+    except (OSError, ValueError, TypeError, subprocess.SubprocessError):
+        windows, plan = [], None
+        message = "The provider did not return account quota. Check your sign-in or API key."
+    result = {"provider": provider, "executablePath": executable, "windows": windows,
+              "checkedAt": (dt.datetime.now(dt.timezone.utc) - REFERENCE).total_seconds()}
+    if isinstance(plan, str) and plan:
+        result["planName"] = plan
+    if not windows:
+        result["message"] = message or f"{title} did not expose quota for this sign-in on this platform."
+    return result
+
+
+PRICE_SOURCES = [
+    {"id": "openai", "name": "OpenAI", "url": "https://developers.openai.com/api/docs/pricing"},
+    {"id": "anthropic", "name": "Anthropic", "url": "https://platform.claude.com/docs/en/about-claude/pricing.md"},
+    {"id": "xai", "name": "xAI", "url": "https://docs.x.ai/developers/pricing"},
+    {"id": "google", "name": "Google Gemini", "url": "https://aistudio.google.com/docs/pricing.md"},
+    {"id": "cursor", "name": "Cursor", "url": "https://cursor.com/docs/models-and-pricing"},
+    {"id": "zai", "name": "Z.ai", "url": "https://docs.z.ai/guides/overview/pricing"},
+    {"id": "moonshot", "name": "Moonshot AI", "url": "https://platform.kimi.ai/docs/pricing/chat"},
+]
+
+
+class PriceTables(HTMLParser):
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.tables = []
+        self.table = self.row = self.cell = None
+
+    def handle_starttag(self, tag, attrs):
+        if tag == "table":
+            self.table = []
+        elif tag == "tr" and self.table is not None:
+            self.row = []
+        elif tag in ("td", "th") and self.row is not None:
+            self.cell = []
+
+    def handle_endtag(self, tag):
+        if tag in ("td", "th") and self.cell is not None:
+            self.row.append(" ".join(self.cell))
+            self.cell = None
+        elif tag == "tr" and self.row is not None:
+            self.table.append(self.row)
+            self.row = None
+        elif tag == "table" and self.table is not None:
+            self.tables.append(self.table)
+            self.table = None
+
+    def handle_data(self, data):
+        if self.cell is not None:
+            self.cell.append(data.strip())
+
+
+def model_id(value):
+    clean = re.sub(r"\([^)]*(deprecated|retired|limited availability)[^)]*\).*$", "", value.lower().strip(" *`"))
+    key = re.sub(r"[^a-z0-9.-]+", "-", clean).strip("-")
+    return key.replace(".", "-") if key.startswith("claude-") else key
+
+
+def markdown_tables(text):
+    tables, table = [], []
+    for line in text.splitlines():
+        if line.lstrip().startswith("|"):
+            columns = [field.strip() for field in line.strip().strip("|").split("|")]
+            if not all(re.fullmatch(r"\s*:?-+:?\s*", key) for key in columns):
+                table.append(columns)
+        elif table:
+            tables.append(table)
+            table = []
+    if table:
+        tables.append(table)
+    return tables
+
+
+def parse_price_tables(text, vendor):
+    html = PriceTables()
+    html.feed(text)
+    rates = {}
+    for table in [*html.tables, *markdown_tables(text)]:
+        if not table:
+            continue
+        header = [cell.lower() for cell in table[0]]
+        model = next((index for index, item in enumerate(header) if "model" in item), None)
+        inp = next((index for index, item in enumerate(header) if re.search(r"(^|\s)input", item) and "cach" not in item), None)
+        output = next((index for index, item in enumerate(header) if "output" in item), None)
+        if None in (model, inp, output):
+            continue
+        cached = next((index for index, item in enumerate(header)
+                       if "cach" in item and ("read" in item or "hit" in item or "cached input" in item)), None)
+        write = next((index for index, item in enumerate(header) if "cach" in item and "write" in item), None)
+        for values in table[1:]:
+            if len(values) <= max(model, inp, output):
+                continue
+            name = model_id(values[model])
+            if not re.search(r"[a-z]", name) or not re.search(r"\d", name):
+                continue
+
+            def monetary(column):
+                if column is not None and column < len(values):
+                    match = re.fullmatch(r"\s*\$?\s*([0-9]+(?:\.[0-9]+)?)\s*(?:per (?:1m|mtok|[Mm]illion)(?: tokens)?)?\s*",
+                                         values[column].replace("**", ""), flags=re.I)
+                    if match:
+                        return float(match.group(1))
+                    if values[column].strip().casefold() == "free":
+                        return 0.0
+                return None
+
+            base_in, base_out = monetary(inp), monetary(output)
+            if base_in is None or base_out is None:
+                continue
+            data = {"vendor": vendor, "model": name, "input": base_in, "output": base_out, "minimumInput": 0}
+            for field, column in (("cacheRead", cached), ("cacheWrite", write)):
+                value = monetary(column)
+                if value is not None:
+                    data[field] = value
+            rates[name] = data
+    return list(rates.values())
+
+
+def refresh_prices(store, reference):
+    now = (dt.datetime.now(dt.timezone.utc) - reference).total_seconds()
+
+    def fetch(source):
+        result = dict(source)
+        try:
+            req = request.Request(source["url"], headers={"User-Agent": "Mozilla/5.0"})
+            with request.urlopen(req, timeout=14) as response:
+                if not response.url.startswith("https://"):
+                    raise ValueError("Untrusted scheme")
+                text = response.read(6_000_000).decode("utf-8", errors="replace")
+            rates = parse_price_tables(text, source["id"])
+            if rates:
+                result["rates"] = rates
+                result["fetchedAt"] = now
+            else:
+                result["message"] = "The official page did not expose recognized model rate tables."
+        except (OSError, ValueError):
+            result["message"] = "Could not retrieve the official pricing page."
+        return result
+
+    with ThreadPoolExecutor(max_workers=len(PRICE_SOURCES)) as pool:
+        entries = list(pool.map(fetch, PRICE_SOURCES))
+
+    def edit(data):
+        merged = {source["id"]: source for source in data.get("sources", [])}
+        for entry in entries:
+            prior = merged.get(entry["id"], {})
+            if "rates" not in entry:
+                entry["rates"] = prior.get("rates", [])
+                if "fetchedAt" in prior:
+                    entry["fetchedAt"] = prior["fetchedAt"]
+            merged[entry["id"]] = entry
+        data["lastAttemptAt"] = now
+        data["sources"] = list(merged.values())
+
+    return store.mutate("prices.json", {}, edit)
+
+
+def price(row, catalog):
+    name = row.get("model")
+    counts = row.get("tokens", {})
+    if not name or counts.get("input") is None or counts.get("output") is None:
+        return None
+    model = model_id(name.split("/")[-1])
+    base = re.sub(r"-(?:20\d{2}-\d{2}-\d{2}|20\d{6}|latest)$", "", model)
+    vendor = row.get("modelVendor")
+    for prefix, vendor_id in (("claude-", "anthropic"), ("gpt-", "openai"), ("grok-", "xai"),
+                              ("gemini-", "google"), ("glm-", "zai"), ("kimi-", "moonshot"), ("composer-", "cursor")):
+        if model.startswith(prefix):
+            vendor = vendor_id
+            break
+    sources = catalog.get("sources", [])
+    order = ["cursor", vendor] if row["provider"] == "cursor" else [vendor]
+    for requested in order:
+        entry = next((source for source in sources if source.get("id") == requested), {})
+        for candidate in (model, base):
+            rates = [option for option in entry.get("rates", []) if option.get("model") == candidate
+                     and option.get("minimumInput", 0) <= counts["input"]]
+            if not rates:
+                continue
+            rate = max(rates, key=lambda option: option.get("minimumInput", 0))
+            try:
+                inp, out = (Decimal(str(rate[field])) for field in ("input", "output"))
+                hit = Decimal(str(rate.get("cacheRead", inp)))
+                write = Decimal(str(rate.get("cacheWrite", inp)))
+                long = Decimal(str(rate.get("longCacheWrite", write)))
+                cached = counts.get("cachedInput", 0)
+                creation = counts.get("cacheWrite", 0)
+                bulk = row.get("cacheWriteLong", 0)
+                if (cached and "cacheRead" not in rate) or ("cachedInput" not in counts and hit != inp):
+                    return None
+                if "cacheWrite" not in counts and write != inp:
+                    return None
+                regular = counts["input"] - cached - creation
+                return (regular * inp + cached * hit + (creation - bulk) * write + bulk * long + counts["output"] * out) / 1_000_000
+            except (InvalidOperation, TypeError, ValueError, KeyError):
+                return None
+    return None

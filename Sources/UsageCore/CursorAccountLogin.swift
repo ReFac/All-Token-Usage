@@ -30,12 +30,38 @@ enum CursorAccountLogin {
     private static let sessionCookie = "WorkosCursorSessionToken"
     private static let safeStoragePrefix = "cursor-safe-storage:v1:"
 
+    private actor RecentGrant {
+        static let shared = RecentGrant()
+        private var grant: (home: URL, session: Session, expiresAt: Date)?
+
+        func session(home: URL) -> Session? {
+            guard let grant else { return nil }
+            guard grant.expiresAt > Date() else { self.grant = nil; return nil }
+            return grant.home == home.standardizedFileURL ? grant.session : nil
+        }
+
+        func remember(_ session: Session, home: URL) {
+            grant = (home.standardizedFileURL, session, Date().addingTimeInterval(120))
+        }
+    }
+
+    static func lookup(home: URL, environment: [String: String], allowPrompt: Bool) async -> Lookup {
+        // An explicit cookie belongs to its own account and must never populate a native sign-in grant.
+        let native = environment["CURSOR_USAGE_COOKIE"]?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty == nil
+        if native, let session = await RecentGrant.shared.session(home: home) { return .active(session) }
+        let result = await Task.detached(priority: .utility) { find(home: home, environment: environment, allowPrompt: allowPrompt) }.value
+        if allowPrompt, native, case let .active(session) = result {
+            await RecentGrant.shared.remember(session, home: home)
+        }
+        return result
+    }
+
     static func find(home: URL, environment: [String: String], allowPrompt: Bool) -> Lookup {
-        if let cookie = environment["CURSOR_USAGE_COOKIE"]?.trimmingCharacters(in: .whitespaces).nilIfEmpty,
-           cookie.contains("="), cookie.rangeOfCharacter(from: .newlines) == nil {
+        if let cookie = CodingPlanQuotaProbe.cookieHeader(environment["CURSOR_USAGE_COOKIE"], requiring: sessionCookie) {
             let supplied = cookie.split(separator: ";").lazy.map { $0.trimmingCharacters(in: .whitespaces) }
                 .first(where: { $0.hasPrefix(sessionCookie + "=") })
-            let jwt = supplied?.removingPercentEncoding?.components(separatedBy: "::").last
+            let jwt = supplied.map { String($0.dropFirst(sessionCookie.count + 1)) }?
+                .removingPercentEncoding?.components(separatedBy: "::").last
             if case let .active(decoded) = parseToken(jwt, plan: nil) {
                 return .active(Session(cookie: cookie, subject: decoded.subject, plan: nil))
             }
@@ -67,11 +93,15 @@ enum CursorAccountLogin {
            let session = use(parseToken(String(data: data, encoding: .utf8), plan: nil)) {
             return .active(session)
         }
-        let config = ScanContext(home: home, environment: environment).directory(".cursor", environment: "CURSOR_CONFIG_DIR")
-        if let data = try? Data(contentsOf: config.appending(path: "auth.json")),
-           let auth = try? JSONFields.object(data),
-           let session = use(parseToken(auth["accessToken"] as? String, plan: nil)) {
-            return .active(session)
+        let context = ScanContext(home: home, environment: environment)
+        let configs = [context.directory(".cursor", environment: "CURSOR_CONFIG_DIR"),
+                       context.directory(".config", environment: "XDG_CONFIG_HOME").appending(path: "cursor")]
+        for config in configs {
+            if let data = try? Data(contentsOf: config.appending(path: "auth.json")),
+               let auth = try? JSONFields.object(data),
+               let session = use(parseToken((auth["accessToken"] ?? auth["access_token"]) as? String, plan: nil)) {
+                return .active(session)
+            }
         }
 
         let db = home.appending(path: "Library/Application Support/Cursor/User/globalStorage/state.vscdb")

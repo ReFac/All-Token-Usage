@@ -23,6 +23,7 @@ Extract `Clis-Token-Usage-terminal-macOS-arm64.zip` and run these commands from 
 ```sh
 mkdir -p ~/.local/bin
 install -m 755 ./token-usage ~/.local/bin/token-usage
+ditto ./RemoteAgent ~/.local/bin/RemoteAgent
 ~/.local/bin/token-usage help
 ```
 
@@ -42,29 +43,32 @@ token-usage watch
 
 In **Settings → Polling** or with the `settings polling` command, set independent token and account-quota intervals for each CLI. The defaults are 1 minute for tokens and 5 minutes for quotas. Enter 0.25–1,440 minutes or disable either interval with `off`. Both `4.5` and `4"30` mean 4 minutes and 30 seconds. Use the desktop refresh button or `token-usage scan` for an immediate check. Use `token-usage watch` for continuous checks in the Terminal edition.
 
-### SSH server
+### Portable Terminal and SSH
 
-Download `Clis-Token-Usage-server.zip` to the Mac, Linux, or Windows machine running the CLIs. Extract it and run the system-specific installer in the extracted directory. The agent requires Python 3.9 or later.
+Download `Clis-Token-Usage-server.zip` on Linux or Windows. The portable edition supports x64 and ARM64 with Python 3.9+ available for the target architecture. On Apple silicon macOS 26 or later, use the native Terminal archive for the shared desktop data store.
 
-- macOS and Linux run `./install.sh`.
+- Linux runs `./install.sh`.
 - Windows runs `.\install.ps1` in PowerShell.
 
-Install as the SSH account that owns the CLI history. Configure OpenSSH key authentication and verify the host key before adding the host. The server binary must be on the PATH of a non-interactive SSH login.
+Both installers provide `token-usage` and a compatibility `token-usage-agent` launcher. Run `token-usage help` or `token-usage help COMMAND` for reports, accounts, plans, settings, import/export, pricing, updates, and SSH management.
+
+The macOS app reads aliases and included files from your OpenSSH config. In **Settings → Remote Hosts**, select a host and install, or use the native Terminal commands below. On a verified SSH connection, the client transfers the included portable runtime and runs it in the SSH user's home. The remote user needs Python 3.9+ and read access to the CLI logs. Use your operating system's normal OpenSSH host verification and sign-in before adding a host.
 
 ```sh
-ssh build-host token-usage-agent scan --provider codex
+token-usage remote discover
 token-usage remote add build-host
+token-usage remote deploy build-host
 token-usage remote scan
 ```
 
-You can also add an existing SSH alias or a `user@host` destination in **Settings → SSH Hosts**. Host aliases can use ports and identity files from your OpenSSH config. Remote records retain their machine identity. See the [server installation notes](remote/README.md).
+Remote records keep their machine identity. [Portable and SSH installation](remote/README.md)
 
 ## Usage sources
 
 - **Codex** reads session rollouts and archived transcripts, including Zstandard archives. **Claude Code** reads project transcripts and deduplicates repeated assistant message usage.
 - **Grok** reads Grok Build CLI usage ledgers and legacy CLI session updates. **Antigravity** reads conversation databases and transcripts from the desktop app, CLI, and IDE. Legacy encrypted conversations without a transcript do not expose token counts.
-- **OpenCode** reads the local SQLite session database or legacy message storage. **ZCode** reads local SQLite usage and retained request logs. **Kimi CLI** reads session wire logs. Older Kimi versions may report counts without a model ID.
-- **Cursor** supports structured Cursor CLI results. Ordinary interactive history lacks token counts. Capture a headless session or import compatible Cursor Enterprise telemetry for request-level metering. [Cursor usage guide](docs/cursor-usage.md)
+- **OpenCode** reads V1 and V2 SQLite and legacy JSON history, with message deduplication across format migrations. **ZCode** reads local SQLite usage and retained request logs. **Kimi CLI** reads session wire logs. Older Kimi versions may report counts without a model ID.
+- **Cursor** indexes locally saved IDE conversations, including archived conversations, and reads desktop and CLI token telemetry when Cursor reports it. Cursor account usage is also available as a day/model breakdown after authorization. Capture headless CLI results or import Cursor Enterprise telemetry for exact per-conversation usage when native history lacks counts. [Cursor usage guide](docs/cursor-usage.md)
 
 ```sh
 agent -p --output-format stream-json "Summarize this repository" |
@@ -77,13 +81,28 @@ You can import structured Cursor or Grok reports from the app or with `token-usa
 
 Overall shows token activity, composition, provider cards, and costs by model. The model list starts with the three most recently used models. Expand it to see the rest. Select a CLI in the Overview toolbar to get daily usage and costs for that CLI. Click the Input, Output, Cache, or Reasoning legend buttons to show or hide those series.
 
-The menu bar shows account usage in compact or detailed views, with used or remaining percentages and reset times. Expand a provider to see every reported window, such as a five-hour window, a weekly allowance, or the available Cursor plan buckets.
+The menu bar shows account usage in compact or detailed views, with used or remaining percentages and reset times. Expand a provider to see each reported window. Settings lets you change provider order, visible providers, the menu bar label, and the default quota view. Cache hit rate is cached input divided by measured input over requests that report both counts.
 
 Counts use reported request telemetry. **Input** includes ordinary input, cache hits, and cache writes. **Cache miss** is input minus cache hits, so it includes any newly written cache tokens. **Cache tokens** combines reported cache reads and writes. **Cache write** and **Reasoning** are component counts. A dash means unavailable and `+` indicates an aggregate with incomplete telemetry.
 
 Estimates use current standard USD API prices per million tokens from the official pricing pages for OpenAI, Anthropic, xAI, Google Gemini, Cursor, Z.ai, and Moonshot AI. The app tracks which rates were successfully retrieved and retains prior successful results if a page becomes unavailable. Each request uses its model and applicable input tier, and cache read/write prices where the source publishes them. Estimates omit subscription charges, taxes, tool fees, storage fees, and usage missing price inputs. Where a cache-write lifetime is unspecified, the estimate uses the standard shorter write tier.
 
 **Sources & Quota** shows detected executables and available quota windows and reset times. The app uses existing signed-in CLI sessions for supported native probes. Some providers require a usage credential in the process environment. See [Account quota setup](docs/account-quotas.md) for the exact variables and the supported fallbacks.
+
+## Account profiles and coding plans
+
+Open **Settings → Accounts** to use the system login or create a managed profile for Codex, Claude Code, Antigravity, OpenCode, or Devin. Sign in through each CLI's own interactive flow. Choose an active profile for quota checks and new sessions started with `token-usage account run`. Existing sessions retain their original login. Antigravity also supports a Gemini API key or Google Cloud Application Default Credentials.
+
+Use the plan cards for OpenCode Go or Black, Kimi Coding Plan, GLM Coding Plan, and MiniMax. API keys and optional console cookies stay in a private local credential directory and are omitted from usage exports. [Account and plan setup](docs/account-quotas.md)
+
+```sh
+token-usage account add codex Work
+token-usage account login codex Work
+token-usage account use codex Work
+token-usage account run codex -- resume
+token-usage plan configure glm --region global --key
+token-usage plan check kimi
+```
 
 Local history and settings are stored in `~/Library/Application Support/CLI Token Usage`. The app reads CLI source logs without modifying them. Its usage history stores token counts and identifying metadata.
 
@@ -93,7 +112,7 @@ The desktop app checks public GitHub Releases at launch and every 12 hours. **Se
 
 Use `token-usage updates check` or `token-usage updates install` in Terminal. The install command updates the desktop app when present, or updates the standalone command at `~/.local/bin/token-usage`. The GitHub updater was introduced in v1.1.0. An installation of v1.0.0 needs a one-time upgrade to v1.1.0.
 
-An optional HTTPS manifest containing `version`, `url`, and optional `notes` can also provide custom release notices.
+The portable Terminal can also install signed public GitHub updates with OpenSSL 3 available on PATH. An optional HTTPS manifest containing `version`, `url`, and optional `notes` can also provide custom release notices.
 
 On Apple silicon with Xcode 26 or later:
 
@@ -102,6 +121,6 @@ swift test
 ./Scripts/package.sh
 ```
 
-The release archives, manifest, and SHA-256 checksums are generated in `dist/`. For a distributable automatic update, run `RELEASE_REQUIRE_SIGNATURE=1 ./Scripts/package.sh` with the release key. Publish both macOS archives together with their `.zip.sig` sidecars. [Release signing instructions](docs/release-signing.md)
+The release archives, manifest, and SHA-256 checksums are generated in `dist/`. For a distributable automatic update, run `RELEASE_REQUIRE_SIGNATURE=1 ./Scripts/package.sh` with the release key. Publish all edition archives together with their `.zip.sig` sidecars. [Release signing instructions](docs/release-signing.md)
 
 The CLI integration and polling settings were informed by [Orca's open-source usage tracking](https://orca.dev/docs/agents/usage-tracking).

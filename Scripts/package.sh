@@ -36,7 +36,10 @@ trap 'rm -rf "$staging"' EXIT
 mkdir -p "$output" "$staging/AppIcon.iconset"
 
 app="$staging/CLIs Token Usage.app"
-mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" "$staging/Terminal"
+mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources/RemoteAgent" "$staging/Terminal/RemoteAgent"
+remote_payload=(remote/token_usage.py remote/token_usage_agent.py remote/portable_accounts.py remote/portable_profiles.py)
+cp "${remote_payload[@]}" "$app/Contents/Resources/RemoteAgent/"
+cp "${remote_payload[@]}" "$staging/Terminal/RemoteAgent/"
 cp Packaging/Info.plist "$app/Contents/Info.plist"
 install -m 755 "$products/TokenUsage" "$app/Contents/MacOS/TokenUsage"
 install -m 755 "$products/token-usage" "$app/Contents/Resources/token-usage"
@@ -57,7 +60,7 @@ ditto -c -k --keepParent "$app" "$staging/Clis-Token-Usage-macOS-arm64.zip"
 cp "$app/Contents/Resources/token-usage" "$staging/Terminal/token-usage"
 ditto -c -k "$staging/Terminal" "$staging/Clis-Token-Usage-terminal-macOS-arm64.zip"
 mkdir "$staging/Clis-Token-Usage-server"
-cp remote/token_usage_agent.py remote/install.sh remote/install.ps1 "$staging/Clis-Token-Usage-server/"
+cp "${remote_payload[@]}" remote/install.sh remote/install.ps1 "$staging/Clis-Token-Usage-server/"
 if [[ -f remote/README.md ]]; then cp remote/README.md "$staging/Clis-Token-Usage-server/"; fi
 ditto -c -k --keepParent "$staging/Clis-Token-Usage-server" "$staging/Clis-Token-Usage-server.zip"
 
@@ -73,10 +76,10 @@ cat > "$staging/update.json" <<MANIFEST
 MANIFEST
 assets=(Clis-Token-Usage-macOS-arm64.zip Clis-Token-Usage-terminal-macOS-arm64.zip Clis-Token-Usage-server.zip update.json)
 if [[ -n "${expected_signing_key:-}" ]]; then
-    swift Scripts/sign-release.swift sign "$expected_signing_key" "$staging/${assets[0]}" "$staging/${assets[1]}"
-    assets+=("${assets[0]}.sig" "${assets[1]}.sig")
+    swift Scripts/sign-release.swift sign "$expected_signing_key" "$staging/${assets[0]}" "$staging/${assets[1]}" "$staging/${assets[2]}"
+    assets+=("${assets[0]}.sig" "${assets[1]}.sig" "${assets[2]}.sig")
 else
-    rm -f -- "$output/${assets[0]}.sig" "$output/${assets[1]}.sig"
+    rm -f -- "$output/${assets[0]}.sig" "$output/${assets[1]}.sig" "$output/${assets[2]}.sig"
 fi
 (
     cd "$staging"

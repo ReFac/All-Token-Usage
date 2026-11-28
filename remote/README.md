@@ -1,31 +1,25 @@
-# SSH usage agent
+# Portable Terminal and SSH collector
 
-Install the agent on the machine where the CLI sessions run. It needs Python 3.9 or later. Codex Zstandard archives need Python 3.14 or the `zstd` command on PATH.
+The portable Terminal archive runs on Linux x64/ARM64 and Windows x64/ARM64 with Python 3.9 or later available for the platform. Use the native Terminal archive on Apple silicon macOS 26 or later for desktop integration. Codex Zstandard archives on the portable edition require Python 3.14 or the `zstd` command.
 
-## macOS and Linux
+## Install
 
-Copy this directory to the server and run:
+On Linux, run `./install.sh` from the extracted directory. The default destination is `~/.local/bin`. For a different location, pass an existing PATH directory as the first argument.
+
+On Windows, run `.\install.ps1` in PowerShell. It installs per-user launchers and adds their directory to the user's PATH. Open a new shell after installation.
+
+Each installation includes `token-usage` for reports, settings, accounts, coding plans, import/export, and SSH operations. It also includes `token-usage-agent` for older clients. Use `token-usage help`, `token-usage help account`, or `token-usage help plan configure` for command syntax. The portable update installer requires OpenSSL 3 on PATH to verify signatures for new public releases.
+
+## Deploy from the macOS client
+
+On the Mac, run `token-usage remote discover` to find aliases from OpenSSH config, including its Include files. In the desktop app, choose the host under **Remote Hosts**. The client connects with the current user's OpenSSH configuration and transfers its bundled portable runtime to the verified host when needed.
+
+Use a regular OpenSSH connection to establish host trust and sign in first. Install Python 3.9 or later on the destination if needed. The transferred collector runs as the SSH user, reads that user's CLI history, and returns normalized usage records.
 
 ```sh
-./install.sh
+token-usage remote add build-host
+token-usage remote deploy build-host
+token-usage remote scan --provider codex
 ```
 
-The default destination is `~/.local/bin/token-usage-agent`. If non-interactive SSH sessions use a different PATH, give the installer an existing PATH directory as its first argument, or add `~/.local/bin` to the server's SSH command environment. For example, a system-wide installation can use `sudo ./install.sh /usr/local/bin`.
-
-## Windows
-
-Copy this directory to the server, install Python, and run the installer in PowerShell:
-
-```powershell
-.\install.ps1
-```
-
-It adds a per-user launcher to PATH. Start a new SSH session to test the launcher.
-
-## Verify the connection
-
-Run `ssh my-server token-usage-agent scan --provider codex` from the Mac. The agent writes a JSON array of usage records to stdout. Capture files can be placed under `Cursor` and `Grok` subdirectories of the directory configured by `TOKEN_USAGE_CAPTURE_DIR`. The agent also reads native sources in the SSH account's home directory.
-
-The Mac's Terminal edition uses your standard OpenSSH configuration. To select another file, run `TOKEN_USAGE_SSH_CONFIG=/absolute/path/to/ssh_config token-usage remote scan`. The alternate configuration can define the host alias, port, identity, and known-hosts file.
-
-Provider IDs are `codex`, `claude`, `grok`, `cursor`, `antigravity`, `opencode`, `zcode`, and `kimi`. Run without `--provider` to return records across all supported sources.
+For a manually installed collector, `ssh build-host token-usage-agent scan --provider codex` returns normalized JSON. Make sure its launcher directory is on the non-interactive SSH PATH. Set the optional `TOKEN_USAGE_SSH_CONFIG` environment variable to an absolute path to use a separate OpenSSH configuration.

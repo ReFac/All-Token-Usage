@@ -76,3 +76,30 @@ private func writeFixture(_ text: String, at url: URL) throws {
     try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
     try Data(text.utf8).write(to: url)
 }
+
+@Test func openCodeV1SQLiteAndExportUseTheSameMessageIdentity() throws {
+    try withFixtureDirectory { root in
+        let base = root.appending(path: ".local/share/opencode")
+        try FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
+        var db: OpaquePointer?
+        #expect(sqlite3_open(base.appending(path: "opencode.db").path, &db) == SQLITE_OK)
+        defer { sqlite3_close(db) }
+        let message = """
+            {"id":"old-m1","sessionID":"s1","role":"assistant","modelID":"model-v1","providerID":"test","tokens":{"input":10,"output":4,"reasoning":2,"cache":{"read":5,"write":0},"total":19}}
+            """
+        let sql = """
+            CREATE TABLE session (id TEXT, title TEXT, directory TEXT);
+            CREATE TABLE message (session_id TEXT, id TEXT, time_created INTEGER, data TEXT);
+            INSERT INTO session VALUES ('s1','Legacy fixture','/test');
+            INSERT INTO message VALUES ('s1','old-m1',1800000000000,'\(message)');
+            """
+        #expect(sqlite3_exec(db, sql, nil, nil, nil) == SQLITE_OK)
+        try writeFixture(message, at: base.appending(path: "storage/message/s1/old-m1.json"))
+        let result = OpenCodeAdapter.scan(ScanContext(home: root, environment: [:]))
+        #expect(result.failures == 0)
+        #expect(result.records.count == 1)
+        let usage = try #require(result.records.first)
+        #expect(usage.model == "model-v1")
+        #expect(usage.tokens == TokenCounts(input: 15, output: 4, total: 19, cachedInput: 5, cacheWrite: 0, reasoning: 2))
+    }
+}

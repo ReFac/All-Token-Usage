@@ -60,6 +60,9 @@ enum AccountProbe {
                 reading = try await codexQuota(executable: executable, environment: environment)
             case .cursor:
                 reading = try await cursorQuota(home: home, environment: environment, allowPrompt: allowCursorKeychainPrompt)
+            case .opencode, .kimi, .zcode, .minimax:
+                let plan = try await CodingPlanQuotaProbe.scan(provider, home: home, environment: environment)
+                reading = Reading(windows: plan.windows, planName: plan.planName, message: plan.message)
             default:
                 reading = Reading(windows: try await quota(provider, executable: executable, home: home, environment: environment))
             }
@@ -82,7 +85,9 @@ enum AccountProbe {
         case .antigravity: ["agy", "antigravity"]
         case .opencode: ["opencode"]
         case .zcode: ["zcode"]
-        case .kimi: ["kimi"]
+        case .kimi: ["kimi", "kimi-code"]
+        case .devin: ["devin"]
+        case .minimax: ["mmx", "minimax-code", "minimax"]
         }
         let path = (environment["PATH"] ?? "").split(separator: ":").map(String.init)
         let local = [".local/bin", "bin", ".grok/bin", ".cursor/bin", ".opencode/bin", ".bun/bin", ".npm-global/bin"]
@@ -124,7 +129,7 @@ enum AccountProbe {
         _ provider: Provider, executable: URL?, home: URL, environment: [String: String]
     ) async throws -> [QuotaWindow] {
         switch provider {
-        case .codex, .cursor:
+        case .codex, .cursor, .opencode, .kimi, .zcode, .minimax, .devin:
             return []
         case .antigravity:
             guard let executable else { return [] }
@@ -145,27 +150,6 @@ enum AccountProbe {
                 if !fallback.isEmpty { return fallback }
                 throw error
             }
-        case .opencode:
-            guard let key = openCodeGoKey(home: home, environment: environment) else { return [] }
-            let result = try await getJSON("https://opencode.ai/inference/go/v1/usage", authorization: "Bearer \(key)")
-            let usage = result["usage"] as? JSONObject ?? [:]
-            let names = [("rolling", "Five-hour limit"), ("weekly", "Weekly limit"), ("monthly", "Monthly limit")]
-            return names.compactMap { key, name in
-                guard let row = usage[key] as? JSONObject else { return nil }
-                return window(name, row["percent"], row["resetsAt"])
-            }
-        case .zcode:
-            guard let key = credential(environment["ZAI_CODING_PLAN_API_KEY"] ?? environment["ZAI_API_KEY"]) else { return [] }
-            let host = environment["ZAI_CODING_PLAN_REGION"]?.lowercased() == "cn" ? "open.bigmodel.cn" : "api.z.ai"
-            let result = try await getJSON("https://\(host)/api/monitor/usage/quota/limit", authorization: key)
-            guard let data = result["data"] as? JSONObject, let limits = data["limits"] as? [JSONObject] else {
-                throw ProbeFailure.response
-            }
-            return limits.compactMap(zcodeWindow)
-        case .kimi:
-            guard let key = credential(environment["KIMI_API_KEY"]), key.hasPrefix("sk-kimi-") else { return [] }
-            let result = try await getJSON("https://api.kimi.com/coding/v1/usages", authorization: "Bearer \(key)")
-            return parseKimi(result)
         case .grok:
             guard let executable else { return [] }
             let grokEnvironment = environment.merging(["GROK_DISABLE_AUTOUPDATER": "1"]) { _, override in override }
@@ -229,9 +213,7 @@ enum AccountProbe {
     private static func cursorQuota(
         home: URL, environment: [String: String], allowPrompt: Bool
     ) async throws -> Reading {
-        let authentication = await Task.detached(priority: .utility) {
-            CursorAccountLogin.find(home: home, environment: environment, allowPrompt: allowPrompt)
-        }.value
+        let authentication = await CursorAccountLogin.lookup(home: home, environment: environment, allowPrompt: allowPrompt)
         let session: CursorAccountLogin.Session
         switch authentication {
         case .active(let current): session = current
@@ -438,56 +420,7 @@ enum AccountProbe {
         return token(data)
     }
 
-    private static func parseKimi(_ result: JSONObject) -> [QuotaWindow] {
-        let data = result["data"] as? JSONObject ?? result
-        let quota = data["quota"] as? JSONObject ?? data
-        let usages = quota["usages"] as? JSONObject ?? [:]
-        func fromTotals(_ name: String, _ row: JSONObject?) -> QuotaWindow? {
-            guard let row, let limit = number(row["limit"]), limit > 0 else { return nil }
-            let used = number(row["used"]) ?? number(row["remaining"]).map { limit - $0 }
-            return window(name, used.map { $0 / limit * 100 }, row["resetTime"] ?? row["resetAt"])
-        }
-        func fromRatio(_ name: String, _ row: JSONObject?) -> QuotaWindow? {
-            guard let row else { return nil }
-            let percent = number(row["usedRatio"] ?? row["used_ratio"]).map { $0 * 100 }
-            return window(name, percent, row["resetAt"] ?? row["reset_time"] ?? row["resetTime"])
-        }
-        let limits = quota["limits"] as? [JSONObject] ?? []
-        let rolling = limits.first { row in
-            guard let window = row["window"] as? JSONObject else { return false }
-            let duration = JSONFields.integer(window["duration"])
-            let unit = (window["timeUnit"] as? String)?.lowercased()
-            return (duration == 5 && unit == "hour") || (duration == 300 && unit == "minute")
-        }
-        return [
-            fromTotals("Five-hour limit", rolling?["detail"] as? JSONObject)
-                ?? fromRatio("Five-hour limit", (usages["limit5h"] ?? usages["limit_5h"]) as? JSONObject),
-            fromTotals("Weekly limit", quota["usage"] as? JSONObject)
-                ?? fromRatio("Weekly limit", (usages["limit7d"] ?? usages["limit_7d"]) as? JSONObject),
-            fromRatio("Monthly limit", (usages["limitMonthTotal"] ?? usages["limit_month_total"]) as? JSONObject)
-        ].compactMap { $0 }
-    }
-
-    private static func zcodeWindow(_ row: JSONObject) -> QuotaWindow? {
-        guard let type = row["type"] as? String else { return nil }
-        let total = number(row["usage"])
-        let current = number(row["currentValue"])
-        let percentage: Double?
-        if let total, total > 0, let current { percentage = current / total * 100 }
-        else { percentage = number(row["percentage"]) }
-        let unit = JSONFields.integer(row["unit"])
-        let count = JSONFields.integer(row["number"])
-        let multiplier = unit.flatMap { [Int64(1): Int64(1440), 3: 60, 5: 1, 6: 10080][$0] }
-        let period: String?
-        if type == "TIME_LIMIT", unit == 5, count == 1 { period = "Monthly limit" }
-        else if let count, let multiplier, count > 0, count <= Int64.max / multiplier {
-            period = periodName(count * multiplier)
-        } else { period = nil }
-        let name = type == "TIME_LIMIT" ? "MCP · \(period ?? "Usage limit")" : period ?? "Token limit"
-        return window(name, percentage, row["nextResetTime"])
-    }
-
-    private static func periodName(_ minutes: Int64?) -> String? {
+    static func periodName(_ minutes: Int64?) -> String? {
         switch minutes {
         case 300: "Five-hour limit"
         case 1_440: "Daily limit"
@@ -498,20 +431,21 @@ enum AccountProbe {
         }
     }
 
-    private static func window(
+    static func window(
         _ label: String, _ percent: Any?, _ resetsAt: Any?, durationMinutes: Int64? = nil
     ) -> QuotaWindow? {
         guard let used = number(percent), used >= 0 else { return nil }
-        return QuotaWindow(name: label, usedPercent: min(100, used), resetsAt: JSONFields.date(resetsAt), durationMinutes: durationMinutes)
+        let reset = JSONFields.date(resetsAt) ?? (resetsAt as? String).flatMap { number($0) }.flatMap { JSONFields.date($0) }
+        return QuotaWindow(name: label, usedPercent: min(100, used), resetsAt: reset, durationMinutes: durationMinutes)
     }
 
-    private static func number(_ value: Any?) -> Double? {
+    static func number(_ value: Any?) -> Double? {
         if let string = value as? String { return Double(string).flatMap { $0.isFinite ? $0 : nil } }
         guard let data = value as? NSNumber, CFGetTypeID(data) != CFBooleanGetTypeID() else { return nil }
         return data.doubleValue.isFinite ? data.doubleValue : nil
     }
 
-    private static func planLabel(_ value: Any?) -> String? {
+    static func planLabel(_ value: Any?) -> String? {
         guard let raw = (value as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty else { return nil }
         let lower = raw.lowercased()
         let name = lower.hasPrefix("unified_") ? String(lower.dropFirst("unified_".count)) : lower
@@ -527,25 +461,15 @@ enum AccountProbe {
         }
     }
 
-    private static func openCodeGoKey(home: URL, environment: [String: String]) -> String? {
-        if let explicit = credential(environment["OPENCODE_GO_API_KEY"]) { return explicit }
-        let root = (environment["XDG_DATA_HOME"].flatMap { $0.hasPrefix("/") ? URL(filePath: $0) : nil })
-            ?? home.appending(path: ".local/share")
-        let authFile = root.appending(path: "opencode/auth.json")
-        let data = environment["OPENCODE_AUTH_CONTENT"].map { Data($0.utf8) } ?? (try? Data(contentsOf: authFile))
-        if let data, let auth = try? JSONFields.object(data), let go = auth["opencode-go"] as? JSONObject,
-           go["type"] as? String == "api", let key = credential(go["key"] as? String) { return key }
-        return credential(environment["OPENCODE_API_KEY"])
-    }
-
-    private static func credential(_ candidate: String?) -> String? {
+    static func credential(_ candidate: String?) -> String? {
         guard let value = candidate?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty,
               value.rangeOfCharacter(from: .whitespacesAndNewlines) == nil else { return nil }
         return value
     }
 
-    private static func getJSON(
-        _ address: String, authorization: String? = nil, headers: [String: String] = [:], method: String = "GET"
+    static func getJSON(
+        _ address: String, authorization: String? = nil, headers: [String: String] = [:], method: String = "GET",
+        body: Data? = nil
     ) async throws -> JSONObject {
         guard let url = URL(string: address) else { throw ProbeFailure.response }
         var request = URLRequest(url: url, timeoutInterval: 12)
@@ -556,7 +480,7 @@ enum AccountProbe {
         request.httpMethod = method
         if method == "POST" {
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            request.httpBody = Data("{}".utf8)
+            request.httpBody = body ?? Data("{}".utf8)
         }
         let configuration = URLSessionConfiguration.ephemeral
         configuration.timeoutIntervalForResource = 12
@@ -576,9 +500,11 @@ enum AccountProbe {
         case .cursor: "The provider returned no quota windows."
         case .grok: "Grok account quota is available through /usage in Grok Build."
         case .claude: "Claude Code quota requires a readable sign-in or a status-line snapshot."
-        case .opencode: "OpenCode Go quota requires a Go API key."
-        case .kimi: "Kimi Code quota requires a Kimi Code API key."
-        case .zcode: "ZCode quota requires a Z.ai Coding Plan API key."
+        case .opencode: "OpenCode Go quota requires a Go API key or a console session cookie and workspace."
+        case .kimi: "Kimi Code quota requires a current CLI sign-in or a Coding Plan API key."
+        case .zcode: "ZCode quota requires a Z.ai or BigModel Coding Plan API key."
+        case .minimax: "MiniMax quota requires a Token Plan key or a console session cookie."
+        case .devin: "Devin account quota is unavailable."
         case .codex, .antigravity: installed ? "The provider returned no quota windows." : "CLI executable not found."
         }
     }

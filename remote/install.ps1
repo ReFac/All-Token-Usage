@@ -3,11 +3,11 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
-$python = Get-Command py.exe -ErrorAction SilentlyContinue
-$arguments = @("-3")
+$python = Get-Command python.exe -ErrorAction SilentlyContinue
+$arguments = @()
 if (-not $python) {
-    $python = Get-Command python.exe -ErrorAction SilentlyContinue
-    $arguments = @()
+    $python = Get-Command py.exe -ErrorAction SilentlyContinue
+    $arguments = @("-3")
 }
 if (-not $python) {
     throw "Python 3.9 or later is required."
@@ -19,14 +19,17 @@ if ($LASTEXITCODE -ne 0) {
 
 $InstallDirectory = [IO.Path]::GetFullPath($InstallDirectory)
 New-Item -ItemType Directory -Path $InstallDirectory -Force | Out-Null
-Copy-Item -LiteralPath (Join-Path $PSScriptRoot "token_usage_agent.py") -Destination $InstallDirectory -Force
+foreach ($name in @("token_usage.py", "token_usage_agent.py", "portable_accounts.py", "portable_profiles.py")) {
+    Copy-Item -LiteralPath (Join-Path $PSScriptRoot $name) -Destination $InstallDirectory -Force
+}
 
 if ($arguments.Count) {
-    $launcher = '@py.exe -3 "%~dp0token_usage_agent.py" %*'
+    $pythonCommand = '@py.exe -3'
 } else {
-    $launcher = '@python.exe "%~dp0token_usage_agent.py" %*'
+    $pythonCommand = '@python.exe'
 }
-Set-Content -LiteralPath (Join-Path $InstallDirectory "token-usage-agent.cmd") -Value $launcher -Encoding ASCII
+Set-Content -LiteralPath (Join-Path $InstallDirectory "token-usage-agent.cmd") -Value ($pythonCommand + ' "%~dp0token_usage_agent.py" %*') -Encoding ASCII
+Set-Content -LiteralPath (Join-Path $InstallDirectory "token-usage.cmd") -Value ($pythonCommand + ' "%~dp0token_usage.py" %*') -Encoding ASCII
 
 $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
 if (($userPath -split ';') -notcontains $InstallDirectory) {
@@ -37,4 +40,4 @@ if (($env:Path -split ';') -notcontains $InstallDirectory) {
     $env:Path += ";$InstallDirectory"
 }
 
-Write-Output "Installed $InstallDirectory\token-usage-agent.cmd"
+Write-Output "Installed token-usage.cmd and token-usage-agent.cmd in $InstallDirectory"

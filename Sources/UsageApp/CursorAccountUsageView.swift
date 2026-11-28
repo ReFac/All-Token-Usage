@@ -1,0 +1,145 @@
+import SwiftUI
+import UsageCore
+
+struct CursorAccountUsageView: View {
+    let model: UsageAppModel
+    let since: Date?
+    @State private var expanded = false
+
+    private var l: AppLanguage { model.language }
+    private var report: CursorAccountUsage? { model.snapshot.cursorAccountUsage }
+
+    var body: some View {
+        let rows = report?.buckets.filter { bucket in since.map { bucket.day >= $0 } ?? true } ?? []
+        VStack(alignment: .leading, spacing: 11) {
+            HStack(spacing: 8) {
+                ProviderMark(provider: .cursor)
+                Text(l.text("Cursor account usage", "Cursor 账户用量")).font(.headline)
+                Spacer()
+                Button(l.text("Refresh account usage", "刷新账户用量"), systemImage: "arrow.clockwise") {
+                    model.requestCursorQuotaAccess()
+                }
+                .disabled(model.isRefreshing)
+            }
+
+            Text(l.text("Account-wide billing events from the past 30 days. Daily buckets use UTC and can include events shown in conversations.",
+                        "来自最近 30 天的整个账户计费事件。按 UTC 日期汇总，可能包含已在对话中展示的事件。"))
+                .font(.caption).foregroundStyle(.secondary)
+            if let message = model.snapshot.cursorAccountUsageMessage {
+                Text(localizedMessage(message)).font(.caption).foregroundStyle(.secondary)
+            }
+            if let report {
+                HStack(spacing: 4) {
+                    Text(l.text("Last synced", "上次同步"))
+                    Text(report.fetchedAt, format: .dateTime.month(.abbreviated).day().hour().minute())
+                }
+                .font(.caption2).foregroundStyle(.secondary)
+
+                if rows.isEmpty {
+                    Text(l.text("No account usage for this period.", "此时段暂无账户用量。"))
+                        .font(.caption).foregroundStyle(.secondary)
+                } else {
+                    totals(rows)
+                    bucketTable(rows)
+                }
+            } else if model.snapshot.cursorAccountUsageMessage == nil {
+                Text(l.text("Waiting for the first account sync.", "等待首次同步账户用量。"))
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+        }
+        .dashboardPanel()
+    }
+
+    private func totals(_ rows: [CursorAccountUsageBucket]) -> some View {
+        LazyVGrid(columns: [GridItem(.adaptive(minimum: 132), alignment: .leading)], spacing: 8) {
+            metric(l.text("Total tokens", "Token 总量"), sum(rows, \.resolvedTotal))
+            metric(l.text("Input", "输入"), sum(rows, \.input))
+            metric(l.text("Output", "输出"), sum(rows, \.output))
+            metric(l.text("Cache reads", "缓存读取"), sum(rows, \.cachedInput))
+            metric(l.text("Billing events", "计费事件"), rows.reduce(0) { $0 + $1.events }.formatted(.number.locale(l.locale)))
+        }
+        .padding(9)
+        .background(.quaternary.opacity(0.36), in: RoundedRectangle(cornerRadius: 8))
+    }
+
+    private func metric(_ title: String, _ value: String) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(title).font(.caption).foregroundStyle(.secondary)
+            Text(value).font(.system(.body, design: .monospaced).weight(.medium)).textSelection(.enabled)
+        }
+    }
+
+    private func bucketTable(_ rows: [CursorAccountUsageBucket]) -> some View {
+        VStack(spacing: 8) {
+            HStack(spacing: 8) {
+                Text(l.text("Day (UTC)", "日期（UTC）")).frame(width: 93, alignment: .leading)
+                Text(l.text("Model / source", "模型 / 来源")).frame(maxWidth: .infinity, alignment: .leading)
+                Text(l.text("Tokens", "Token 数")).frame(minWidth: 105, alignment: .trailing)
+                Text(l.text("Events", "事件")).frame(width: 60, alignment: .trailing)
+            }
+            .font(.caption.weight(.medium)).foregroundStyle(.secondary)
+            ForEach(rows.prefix(expanded ? rows.count : 8)) { row in
+                Divider()
+                HStack(spacing: 8) {
+                    Text(utcDay(row.day)).frame(width: 93, alignment: .leading)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(row.model ?? l.text("Unknown model", "未知模型")).lineLimit(1)
+                        Text(row.source.map(sourceTitle) ?? l.text("Source unknown · account-wide", "来源未知 · 全账户"))
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    Text(row.tokens.resolvedTotal?.formatted(.number.locale(l.locale)) ?? "—")
+                        .frame(minWidth: 105, alignment: .trailing)
+                    Text(row.events.formatted(.number.locale(l.locale))).frame(width: 60, alignment: .trailing)
+                }
+                .font(.callout.monospacedDigit())
+            }
+            if rows.count > 8 {
+                Button(expanded ? l.text("Show fewer days and models", "收起明细") : l.text("Show all days and models", "展开日期和模型明细")) {
+                    expanded.toggle()
+                }
+                .buttonStyle(.link).frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+    }
+
+    private func sum(_ rows: [CursorAccountUsageBucket], _ field: KeyPath<TokenCounts, Int64?>) -> String {
+        var total: Int64 = 0
+        var measured = 0
+        for row in rows {
+            guard let value = row.tokens[keyPath: field] else { continue }
+            let (next, overflow) = total.addingReportingOverflow(value)
+            if overflow { return "—" }
+            total = next
+            measured += 1
+        }
+        guard measured > 0 else { return "—" }
+        return total.formatted(.number.locale(l.locale)) + (measured < rows.count ? " +" : "")
+    }
+
+    private func utcDay(_ date: Date) -> String {
+        var style = Date.FormatStyle.dateTime.month(.abbreviated).day().locale(l.locale)
+        style.timeZone = .gmt
+        return date.formatted(style)
+    }
+
+    private func sourceTitle(_ source: String) -> String {
+        switch source {
+        case "ide": "IDE"
+        case "cli": "CLI"
+        case "cloud": l.text("Cloud", "云端")
+        default: source
+        }
+    }
+
+    private func localizedMessage(_ message: String) -> String {
+        guard l.isChinese else { return message }
+        switch message {
+        case "Allow Cursor sign-in access to load dashboard token usage.": return "允许访问 Cursor 登录状态后可读取账户用量。"
+        case "Sign in to Cursor to load dashboard token usage.": return "登录 Cursor 后可读取账户用量。"
+        case "Cursor dashboard token usage is temporarily unavailable.": return "Cursor 账户用量暂不可用。"
+        case "Cursor dashboard returned an incomplete usage history.": return "Cursor 返回的用量历史不完整。"
+        default: return l.accountNote(message)
+        }
+    }
+}

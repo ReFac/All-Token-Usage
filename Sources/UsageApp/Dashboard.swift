@@ -50,6 +50,14 @@ struct DashboardView: View {
         Set(model.snapshot.records.compactMap(\.origin) + model.settings.remoteHosts.map(\.destination)).sorted()
     }
 
+    private var conversationInventory: [ConversationInventoryEntry] {
+        model.snapshot.filteredInventory(provider: provider, since: window.since).filter { origin.includes($0.origin) }
+    }
+
+    private var usageProviders: [Provider] {
+        model.settings.orderedProviders.filter(Provider.usageProviders.contains)
+    }
+
     var body: some View {
         NavigationSplitView {
             sidebar
@@ -91,7 +99,7 @@ struct DashboardView: View {
                         }
                         Picker(l.text("CLI", "CLI"), selection: $provider) {
                             Text(l.text("All CLIs", "所有 CLI")).tag(Provider?.none)
-                            ForEach(Provider.allCases) { item in Text(item.name).tag(Optional(item)) }
+                            ForEach(usageProviders) { item in Text(item.name).tag(Optional(item)) }
                         }
                         .pickerStyle(.menu)
                         .labelsHidden()
@@ -174,6 +182,9 @@ struct DashboardView: View {
                 Text(heading).font(.system(size: 29, weight: .semibold))
                 if let provider {
                     providerOverview(provider, records: visibleRecords, summary: summary)
+                    if provider == .cursor && origin.includes(nil) {
+                        CursorAccountUsageView(model: model, since: window.sinceUTC)
+                    }
                 } else {
                     overallOverview(visibleRecords, summary: summary)
                 }
@@ -202,10 +213,10 @@ struct DashboardView: View {
     }
 
     private func overallOverview(_ events: [UsageRecord], summary: UsageSummary) -> some View {
-        let conversations = Set(events.map(\.conversation)).count
+        let conversations = Set(events.map(\.conversation)).union(conversationInventory.map(\.id)).count
         let models = Set(events.compactMap(\.model)).count
         let days = Set(events.compactMap(\.timestamp).map { Calendar.current.startOfDay(for: $0) }).count
-        let ratio = cacheHitRatio(events)
+        let ratio = summary.cacheHitRate?.formatted(.percent.precision(.fractionLength(0...1)).locale(l.locale)) ?? "—"
         return VStack(alignment: .leading, spacing: 16) {
             LazyVGrid(columns: metricColumns(3), spacing: 10) {
                 metric(l.text("Conversations", "对话"), number(conversations), "bubble.left.and.bubble.right", .indigo)
@@ -235,7 +246,7 @@ struct DashboardView: View {
     }
 
     private func providerOverview(_ cli: Provider, records: [UsageRecord], summary: UsageSummary) -> some View {
-        let conversations = Set(records.map(\.conversation)).count
+        let conversations = Set(records.map(\.conversation)).union(conversationInventory.map(\.id)).count
         return VStack(alignment: .leading, spacing: 14) {
             VStack(alignment: .leading, spacing: 14) {
                 analyticsHeader(l.text("Usage summary", "用量概要"), provider: cli)
@@ -284,7 +295,7 @@ struct DashboardView: View {
 
     private func providerCards(_ events: [UsageRecord]) -> some View {
         let grouped = Dictionary(grouping: events, by: \.provider)
-        let sources = Provider.allCases.map { cli in
+        let sources = usageProviders.map { cli in
             ProviderCardData(provider: cli, records: grouped[cli, default: []], pricing: model.snapshot.pricing)
         }
         let maximum = sources.map(\.summary.total.sum).max() ?? 0
@@ -367,20 +378,8 @@ struct DashboardView: View {
         Array(repeating: GridItem(.flexible(), spacing: 10, alignment: .top), count: count)
     }
 
-    private func cacheHitRatio(_ records: [UsageRecord]) -> String {
-        var input = 0.0
-        var cached = 0.0
-        for record in records {
-            guard let measured = record.tokens.input, let hits = record.tokens.cachedInput else { continue }
-            input += Double(measured)
-            cached += Double(hits)
-        }
-        guard input > 0 else { return "—" }
-        return (cached / input).formatted(.percent.precision(.fractionLength(0...1)).locale(l.locale))
-    }
-
     private var recentPanel: some View {
-        let items = ConversationUsage.group(records).prefix(5)
+        let items = ConversationUsage.group(records, inventory: conversationInventory).prefix(5)
         return VStack(alignment: .leading, spacing: 12) {
             HStack {
                 Text(l.text("Recent conversations", "最近对话")).font(.headline)
@@ -401,7 +400,7 @@ struct DashboardView: View {
                         ProviderMark(provider: item.id.provider)
                         VStack(alignment: .leading, spacing: 3) {
                             Text(item.title).fontWeight(.medium).lineLimit(1)
-                            Text([item.id.provider.name, item.id.origin].compactMap { $0 }.joined(separator: " · "))
+                            Text(conversationSource(item))
                                 .font(.caption).foregroundStyle(.secondary)
                         }
                         Spacer(minLength: 4)
@@ -417,7 +416,7 @@ struct DashboardView: View {
     }
 
     private var conversations: some View {
-        let grouped = ConversationUsage.group(records).filter { conversation in
+        let grouped = ConversationUsage.group(records, inventory: conversationInventory).filter { conversation in
             search.isEmpty || [conversation.title, conversation.project ?? "", conversation.id.conversationID, conversation.id.origin ?? ""]
                 .contains { $0.localizedStandardContains(search) }
                 || conversation.models.contains { $0.localizedStandardContains(search) }
@@ -446,7 +445,7 @@ struct DashboardView: View {
                                 ProviderMark(provider: item.id.provider)
                                 VStack(alignment: .leading, spacing: 3) {
                                     Text(item.title).lineLimit(1)
-                                    Text([item.id.provider.name, item.id.origin].compactMap { $0 }.joined(separator: " · "))
+                                    Text(conversationSource(item))
                                         .font(.caption).foregroundStyle(.secondary)
                                 }
                                 Spacer(minLength: 0)
@@ -478,13 +477,17 @@ struct DashboardView: View {
         }
     }
 
+    private func conversationSource(_ item: ConversationUsage) -> String {
+        [item.id.provider.name, item.source == "ide" ? "IDE" : nil, item.id.origin].compactMap { $0 }.joined(separator: " · ")
+    }
+
     private func conversationDetail(_ item: ConversationUsage) -> some View {
         let summary = UsageSummary(item.records, pricing: model.snapshot.pricing)
         return ScrollView {
             VStack(alignment: .leading, spacing: 17) {
                 HStack {
                     ProviderMark(provider: item.id.provider)
-                    Text([item.id.provider.name, item.id.origin].compactMap { $0 }.joined(separator: " · "))
+                    Text(conversationSource(item))
                         .foregroundStyle(.secondary)
                     Spacer()
                     if let latest = item.latest { Text(latest, format: .dateTime.year().month().day()).foregroundStyle(.secondary) }
@@ -499,9 +502,15 @@ struct DashboardView: View {
                     Text(item.id.conversationID).font(.system(.caption, design: .monospaced))
                         .foregroundStyle(.secondary).textSelection(.enabled)
                 }
-                countBreakdown(summary)
-                Text(l.text("Model breakdown", "按模型统计")).font(.headline)
-                modelRows(item.records)
+                if item.records.isEmpty {
+                    Label(l.text("Token counts unavailable", "暂无 Token 计数"), systemImage: "number")
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(.secondary)
+                } else {
+                    countBreakdown(summary)
+                    Text(l.text("Model breakdown", "按模型统计")).font(.headline)
+                    modelRows(item.records)
+                }
             }
             .padding(20)
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -612,10 +621,14 @@ private enum UsageOrigin: Hashable {
     case all, local, remote(String)
 
     func includes(_ record: UsageRecord) -> Bool {
+        includes(record.origin)
+    }
+
+    func includes(_ source: String?) -> Bool {
         switch self {
         case .all: true
-        case .local: record.origin == nil
-        case .remote(let host): record.origin == host
+        case .local: source == nil
+        case .remote(let host): source == host
         }
     }
 }
@@ -626,7 +639,16 @@ private enum UsageWindow: String, CaseIterable, Identifiable {
     var id: Self { self }
 
     var since: Date? {
-        let calendar = Calendar.current
+        since(in: .current)
+    }
+
+    var sinceUTC: Date? {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = .gmt
+        return since(in: calendar)
+    }
+
+    private func since(in calendar: Calendar) -> Date? {
         let today = calendar.startOfDay(for: Date())
         switch self {
         case .all: return nil
@@ -1134,6 +1156,8 @@ struct ProviderMark: View {
         case .opencode: "chevron.left.forwardslash.chevron.right"
         case .zcode: "z.square"
         case .kimi: "moon"
+        case .devin: "point.3.connected.trianglepath.dotted"
+        case .minimax: "waveform.path"
         }
     }
 }
@@ -1148,6 +1172,8 @@ func providerColor(_ provider: Provider) -> Color {
     case .opencode: .teal
     case .zcode: .pink
     case .kimi: .cyan
+    case .devin: .mint
+    case .minimax: .red
     }
 }
 

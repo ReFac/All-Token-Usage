@@ -1,39 +1,42 @@
 import SwiftUI
 import UsageCore
 
-struct PreferencesView: View {
-    @Bindable var model: UsageAppModel
-    @State private var selected: SectionName = .general
+enum SettingsPage: String, CaseIterable, Identifiable {
+    case general, accounts, menuBar, checks, remote, pricing
+    var id: Self { self }
 
-    private var l: AppLanguage { model.language }
-
-    private enum SectionName: String, CaseIterable, Identifiable {
-        case general, checks, remote, pricing
-        var id: Self { self }
-
-        func title(_ l: AppLanguage) -> String {
-            switch self {
-            case .general: l.text("General", "通用")
-            case .checks: l.text("Polling", "检测频率")
-            case .remote: l.text("Remote hosts", "远程主机")
-            case .pricing: l.text("Pricing", "价格")
-            }
+    func title(_ l: AppLanguage) -> String {
+        switch self {
+        case .general: l.text("General", "通用")
+        case .accounts: l.text("Accounts", "账户")
+        case .menuBar: l.text("Menu bar", "菜单栏")
+        case .checks: l.text("Polling", "检测频率")
+        case .remote: l.text("Remote hosts", "远程主机")
+        case .pricing: l.text("Pricing", "价格")
         }
     }
+}
+
+struct PreferencesView: View {
+    @Bindable var model: UsageAppModel
+
+    private var l: AppLanguage { model.language }
 
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
                 pageHeading(l.text("Settings", "设置"), subtitle: l.text("Manage how Token Usage runs and collects data.", "管理 Token 用量的运行与数据采集方式。"))
-                Picker(l.text("Settings section", "设置分类"), selection: $selected) {
-                    ForEach(SectionName.allCases) { item in Text(item.title(l)).tag(item) }
+                Picker(l.text("Settings section", "设置分类"), selection: $model.settingsPage) {
+                    ForEach(SettingsPage.allCases) { item in Text(item.title(l)).tag(item) }
                 }
                 .pickerStyle(.segmented)
                 .labelsHidden()
-                .frame(maxWidth: 495)
+                .frame(maxWidth: 640)
 
-                switch selected {
+                switch model.settingsPage {
                 case .general: GeneralSettings(model: model)
+                case .accounts: AccountSettingsView(model: model)
+                case .menuBar: MenuBarSettingsView(model: model)
                 case .checks: polling
                 case .remote: RemoteSettings(model: model)
                 case .pricing: PricingSettings(model: model)
@@ -55,7 +58,7 @@ struct PreferencesView: View {
             Text(l.text("Set separate intervals for local and remote token usage, and for local account quota.",
                         "分别设置本机与远程 Token 用量以及本机账户配额的检测间隔。"))
                 .foregroundStyle(.secondary)
-            ForEach(Provider.allCases) { provider in
+            ForEach(model.settings.orderedProviders) { provider in
                 Divider()
                 PollingRow(model: model, provider: provider)
             }
@@ -165,7 +168,7 @@ private struct GeneralSettings: View {
     }
 }
 
-private struct PollingRow: View {
+struct PollingRow: View {
     let model: UsageAppModel
     let provider: Provider
     @State private var usage = ""
@@ -175,12 +178,14 @@ private struct PollingRow: View {
 
     private var l: AppLanguage { model.language }
     private var original: PollingSettings { model.settings.polling(for: provider) }
+    private var supportsUsage: Bool { Provider.usageProviders.contains(provider) }
 
     private var candidate: PollingSettings? {
         let parsedUsage = PollingInterval.parse(minutes: usage)
         let parsedQuota = PollingInterval.parse(minutes: quota)
-        guard !useUsage || parsedUsage != nil, !useQuota || parsedQuota != nil else { return nil }
-        return PollingSettings(usageSeconds: useUsage ? parsedUsage : nil, quotaSeconds: useQuota ? parsedQuota : nil)
+        guard !supportsUsage || !useUsage || parsedUsage != nil, !useQuota || parsedQuota != nil else { return nil }
+        let usageSeconds = supportsUsage ? (useUsage ? parsedUsage : nil) : original.usageSeconds
+        return PollingSettings(usageSeconds: usageSeconds, quotaSeconds: useQuota ? parsedQuota : nil)
     }
 
     var body: some View {
@@ -190,7 +195,9 @@ private struct PollingRow: View {
                 Text(provider.name).fontWeight(.medium).lineLimit(1)
             }
             .frame(minWidth: 113, alignment: .leading)
-            SpanField(title: l.text("Token usage", "Token 用量"), language: l, enabled: $useUsage, value: $usage)
+            if supportsUsage {
+                SpanField(title: l.text("Token usage", "Token 用量"), language: l, enabled: $useUsage, value: $usage)
+            }
             SpanField(title: l.text("Account quota", "账户配额"), language: l, enabled: $useQuota, value: $quota)
             Spacer(minLength: 0)
             Button(l.text("Save", "保存")) {
@@ -242,15 +249,38 @@ private struct RemoteSettings: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 13) {
             Text(l.text("SSH connections", "SSH 连接")).font(.headline)
-            Text(l.text("Connect to a Linux, Windows, or Mac host running the server collector. Use an SSH alias or user@host with key authentication.",
-                        "连接运行服务端采集器的 Linux、Windows 或 Mac 主机。请使用支持密钥登录的 SSH 别名或 user@host。"))
+            Text(l.text("Install the collector on a Linux, Windows, or Mac host over SSH. The host needs Python 3.9 or later and key-based sign-in.",
+                        "通过 SSH 在 Linux、Windows 或 Mac 上安装采集器。主机需要 Python 3.9 或以上版本，并支持密钥登录。"))
                 .foregroundStyle(.secondary)
             HStack {
-                TextField("user@host", text: $destination).onSubmit(add)
-                Button(l.text("Add host", "添加主机"), action: add)
-                    .disabled(destination.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                TextField("user@host", text: $destination).font(.system(.body, design: .monospaced)).onSubmit(add)
+                Menu {
+                    if model.remoteAliases.isEmpty {
+                        Text(l.text("No SSH aliases found", "未找到 SSH 别名"))
+                    } else {
+                        ForEach(model.remoteAliases, id: \.self) { alias in
+                            Button(alias) { destination = alias }
+                        }
+                    }
+                    Divider()
+                    Button(l.text("Refresh SSH aliases", "刷新 SSH 别名")) { model.discoverSSHAliases() }
+                } label: {
+                    Label(l.text("SSH aliases", "SSH 别名"), systemImage: "list.bullet")
+                }
+                .fixedSize()
+                Button(l.text("Add and install", "添加并安装"), action: add)
+                    .disabled(destination.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || model.isRefreshing)
             }
             if let validation { Label(validation, systemImage: "exclamationmark.circle").foregroundStyle(.orange) }
+            if let installing = model.remoteDeployment {
+                HStack(spacing: 7) {
+                    ProgressView().controlSize(.small)
+                    Text(l.text("Preparing collector on \(installing.destination)…", "正在 \(installing.destination) 上准备采集器…"))
+                }
+                .font(.caption).foregroundStyle(.secondary)
+            } else if let message = model.remoteSetupMessage {
+                Text(message).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+            }
             ForEach(model.settings.remoteHosts) { host in
                 Divider()
                 HStack(spacing: 10) {
@@ -261,26 +291,45 @@ private struct RemoteSettings: View {
                             .font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
                     }
                     Spacer()
+                    Button {
+                        model.deployRemoteAgent(host)
+                    } label: {
+                        Label(l.text("Install or repair collector", "安装或修复采集器"), systemImage: "arrow.down.circle")
+                            .labelStyle(.iconOnly)
+                    }
+                    .buttonStyle(.borderless)
+                    .disabled(model.isRefreshing)
                     Button(role: .destructive) {
                         model.modifySettings { $0.remoteHosts.removeAll { $0.id == host.id } }
                     } label: {
                         Label(l.text("Remove host", "移除主机"), systemImage: "minus.circle").labelStyle(.iconOnly)
                     }
                     .buttonStyle(.borderless)
+                    .disabled(model.remoteDeployment == host)
                 }
             }
             Button(l.text("Refresh connections", "刷新连接")) { model.refresh() }
                 .disabled(model.settings.remoteHosts.isEmpty || model.isRefreshing)
         }
         .dashboardPanel()
+        .onAppear { model.discoverSSHAliases() }
+        .onChange(of: model.settings.remoteHosts) {
+            if model.settings.remoteHosts.contains(where: { $0.destination == destination }) { destination = "" }
+        }
     }
 
     private func hostStatus(_ result: String?) -> String {
         guard let result else { return l.text("Waiting for first check", "等待首次检测") }
-        return result == "Connected" ? l.text("Connected", "已连接") : result
+        if result == "Connected" { return l.text("Connected", "已连接") }
+        let reasons = result.components(separatedBy: .newlines).map { line in
+            line.components(separatedBy: ": ").dropFirst().joined(separator: ": ")
+        }
+        if let first = reasons.first, !first.isEmpty, reasons.allSatisfy({ $0 == first }) { return l.remoteError(first) }
+        return result
     }
 
     private func add() {
+        guard !model.isRefreshing else { return }
         guard let host = try? RemoteHost(destination: destination) else {
             validation = l.text("Enter an SSH alias or user@host.", "请输入 SSH 别名或 user@host。")
             return
@@ -289,9 +338,24 @@ private struct RemoteSettings: View {
             validation = l.text("This host is already listed.", "此主机已添加。")
             return
         }
-        model.modifySettings { $0.remoteHosts.append(host) }
-        destination = ""
         validation = nil
+        model.deployRemoteAgent(host)
+    }
+}
+
+extension AppLanguage {
+    func remoteError(_ message: String) -> String {
+        guard isChinese else { return message }
+        switch message {
+        case "SSH authentication or host verification failed (exit 255).": return "SSH 身份验证或主机校验失败（退出码 255）。"
+        case "SSH connected, but the remote collector could not be installed.": return "SSH 已连接，但无法安装远程采集器。"
+        case "SSH connected, but Python 3.9 or later could not be found on the remote host.":
+            return "SSH 已连接，但远程主机上未找到 Python 3.9 或以上版本。"
+        case "The bundled server collector is unavailable.": return "找不到应用内的服务端采集器。"
+        case "TOKEN_USAGE_SSH_CONFIG must be an absolute path.": return "TOKEN_USAGE_SSH_CONFIG 必须是绝对路径。"
+        case "Process timed out.": return "SSH 操作超时。"
+        default: return message
+        }
     }
 }
 

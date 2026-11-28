@@ -6,10 +6,16 @@ public actor UsageEngine {
     private let context: ScanContext
     private var usageAt: [Provider: Date] = [:]
     private var accountAt: [Provider: Date] = [:]
+    private var profileContexts: [String: ScanContext] = [:]
+    private var cursorUsageAt: Date?
     private var priceAttemptAt: Date?
     private struct Observations: Codable, Equatable {
         var sources: [String: SourceStatus] = [:]
         var accounts: [String: AccountStatus] = [:]
+        var accountSelection: [String: String]?
+        var inventory: [ConversationInventoryEntry]?
+        var cursorAccountUsage: CursorAccountUsage?
+        var cursorAccountUsageMessage: String?
         var remoteStatus: [String: String] = [:]
         var scannedAt: Date?
     }
@@ -32,9 +38,14 @@ public actor UsageEngine {
         snapshot.pricing = try store.read("prices.json", default: PricingCatalog())
         snapshot.settings = try store.read("settings.json", default: AppSettings())
         let observed = try store.read("observations.json", default: Observations())
-        snapshot.sources = Provider.allCases.compactMap { observed.sources[$0.rawValue] }
-        snapshot.accounts = Provider.allCases.map { provider in
-            let prior = observed.accounts[provider.rawValue]
+        snapshot.conversationInventory = observed.inventory ?? []
+        snapshot.cursorAccountUsage = observed.cursorAccountUsage
+        snapshot.cursorAccountUsageMessage = observed.cursorAccountUsageMessage
+        snapshot.sources = snapshot.settings.orderedProviders.compactMap { observed.sources[$0.rawValue] }
+        snapshot.accounts = snapshot.settings.orderedProviders.map { provider in
+            let selected = try? AccountProfiles.activeID(provider, paths: paths)
+            let prior = observed.accountSelection?[provider.rawValue] == selected
+                ? observed.accounts[provider.rawValue] : nil
             let executable = AccountProbe.findExecutable(provider, home: paths.home, environment: context.environment)
             return AccountStatus(
                 provider: provider, executablePath: executable?.path, windows: prior?.windows ?? [],
@@ -62,6 +73,14 @@ public actor UsageEngine {
         }
     }
 
+    public func sshHosts() throws -> [String] {
+        try RemoteUsage.sshHosts(home: paths.home, sshConfig: context.environment["TOKEN_USAGE_SSH_CONFIG"])
+    }
+
+    public func deployRemoteAgent(_ host: RemoteHost) async throws {
+        try await RemoteUsage.deploy(host, sshConfig: context.environment["TOKEN_USAGE_SSH_CONFIG"])
+    }
+
     public func tick(
         force: Bool = false, provider: Provider? = nil, fetch: CheckKind = .all,
         allowCursorKeychainPrompt: Bool = false
@@ -70,7 +89,8 @@ public actor UsageEngine {
         let now = Date()
         let all = provider.map { [$0] } ?? Provider.allCases
         let usage = fetch == .quota ? [] : all.filter {
-            force || Self.due(usageAt[$0], interval: settings.polling(for: $0).usageSeconds, now: now)
+            Provider.usageProviders.contains($0)
+                && (force || Self.due(usageAt[$0], interval: settings.polling(for: $0).usageSeconds, now: now))
         }
         let quotas = fetch == .usage ? [] : all.filter {
             force || Self.due(accountAt[$0], interval: settings.polling(for: $0).quotaSeconds, now: now)
@@ -81,8 +101,18 @@ public actor UsageEngine {
         let hosts = settings.remoteHosts
         let home = paths.home
         let environment = context.environment
+        let selectedProfiles = Dictionary(uniqueKeysWithValues: quotas.compactMap { provider in
+            (try? AccountProfiles.selectedProfile(for: provider, paths: paths)).map { (provider, $0) }
+        })
+        let accountEnvironments = Dictionary(uniqueKeysWithValues: quotas.map { provider in
+            let plan = (try? PlanCredentials.environment(for: provider, paths: paths, base: environment)) ?? environment
+            let scoped = selectedProfiles[provider].flatMap {
+                try? AccountProfiles.environment(for: $0, paths: paths, base: plan)
+            } ?? plan
+            return (provider, scoped)
+        })
         async let accountResults = Self.checkAccounts(
-            quotas, home: home, environment: environment, allowCursorKeychainPrompt: allowCursorKeychainPrompt
+            quotas, home: home, environments: accountEnvironments, allowCursorKeychainPrompt: allowCursorKeychainPrompt
         )
         async let remoteResults = Self.readRemote(
             hosts, providers: usage, sshConfig: environment["TOKEN_USAGE_SSH_CONFIG"]
@@ -90,17 +120,15 @@ public actor UsageEngine {
 
         var incoming: [UsageRecord] = []
         var sources: [Provider: SourceStatus] = [:]
+        var inventory: [ConversationInventoryEntry]?
         for provider in usage {
-            let scan: SourceScan = switch provider {
-            case .codex: CodexAdapter.scan(context)
-            case .claude: ClaudeAdapter.scan(context)
-            case .grok: GrokAdapter.scan(context)
-            case .cursor: CursorAdapter.scan(context)
-            case .antigravity: AntigravityAdapter.scan(context)
-            case .opencode: OpenCodeAdapter.scan(context)
-            case .zcode: ZcodeAdapter.scan(context)
-            case .kimi: KimiAdapter.scan(context)
+            var scan = Self.scan(provider, using: context)
+            if provider == .cursor {
+                let desktop = CursorIDEAdapter.scan(context)
+                scan.merge(desktop.usage)
+                inventory = desktop.inventory
             }
+            scan.merge(scanProfiles(for: provider))
             let valid = scan.records.filter(\.isValid)
             sources[provider] = SourceStatus(
                 provider: provider, files: scan.files, failures: scan.failures,
@@ -108,9 +136,27 @@ public actor UsageEngine {
             )
             incoming += valid
         }
-        if usage.count == Provider.allCases.count { context.finishPass() }
+        if usage.count == Provider.usageProviders.count { context.finishPass() }
 
         let fetched = await accountResults
+        var cursorReading: CursorAccountUsageResult?
+        if quotas.contains(.cursor),
+           force || Self.due(cursorUsageAt, interval: 3600, now: now) {
+            cursorUsageAt = now
+            let found = inventory ?? ((try? store.read("observations.json", default: Observations()))?.inventory ?? [])
+            cursorReading = await CursorAccountUsageProbe.scan(
+                home: home, environment: accountEnvironments[.cursor] ?? environment,
+                localIDEIDs: Set(found.filter { $0.provider == .cursor && $0.source == "ide" }.map(\.conversationID))
+            )
+            if let cursorReading, !cursorReading.records.isEmpty {
+                let previous = (try? store.read("usage.json", default: [String: UsageRecord]())) ?? [:]
+                let alreadyMeasured = Set((incoming + Array(previous.values)).filter {
+                    $0.provider == .cursor && $0.origin == nil && $0.source == "ide"
+                        && !$0.eventID.hasPrefix("cursor-dashboard:")
+                }.map(\.conversationID))
+                incoming += cursorReading.records.filter { !alreadyMeasured.contains($0.conversationID) }
+            }
+        }
         let remote = await remoteResults
         var remoteErrors: [String: [String]] = [:]
         for result in remote {
@@ -119,15 +165,28 @@ public actor UsageEngine {
                 remoteErrors[result.host, default: []].append(result.provider.name + ": " + error)
             }
         }
-        if !usage.isEmpty { _ = try merge(incoming) }
+        if !incoming.isEmpty { _ = try merge(incoming) }
         if !usage.isEmpty || !fetched.isEmpty {
             _ = try store.mutate("observations.json", default: Observations()) { observations in
                 for (provider, source) in sources {
                     observations.sources[provider.rawValue] = source
                 }
+                if let inventory {
+                    observations.inventory = inventory
+                }
+                if let cursorReading {
+                    if let report = cursorReading.report { observations.cursorAccountUsage = report }
+                    observations.cursorAccountUsageMessage = cursorReading.message
+                }
                 for status in fetched {
-                    let prior = observations.accounts[status.provider.rawValue]
+                    let key = status.provider.rawValue
+                    let selected = selectedProfiles[status.provider]?.id
+                    guard (try? AccountProfiles.activeID(status.provider, paths: paths)) == selected else { continue }
+                    let prior = observations.accountSelection?[key] == selected ? observations.accounts[key] : nil
                     if (status.checkedAt ?? .distantPast) >= (prior?.checkedAt ?? .distantPast) {
+                        var accountSelection = observations.accountSelection ?? [:]
+                        accountSelection[key] = selected
+                        observations.accountSelection = accountSelection
                         let canKeepLastReading = status.message == "Allow Cursor sign-in access to load account quota."
                             || status.message == "The provider did not return account quota. Check your sign-in or API key."
                         if let prior, !prior.windows.isEmpty, status.windows.isEmpty, canKeepLastReading {
@@ -161,16 +220,50 @@ public actor UsageEngine {
 
     public enum CheckKind: Sendable { case all, usage, quota }
 
+    private static func scan(_ provider: Provider, using context: ScanContext) -> SourceScan {
+        switch provider {
+        case .codex: CodexAdapter.scan(context)
+        case .claude: ClaudeAdapter.scan(context)
+        case .antigravity: AntigravityAdapter.scan(context)
+        case .grok: GrokAdapter.scan(context)
+        case .cursor: CursorAdapter.scan(context)
+        case .opencode: OpenCodeAdapter.scan(context)
+        case .zcode: ZcodeAdapter.scan(context)
+        case .kimi: KimiAdapter.scan(context)
+        case .devin, .minimax: SourceScan()
+        }
+    }
+
+    private func scanProfiles(for provider: Provider) -> SourceScan {
+        var result = SourceScan()
+        guard AccountProfiles.supported.contains(provider),
+              let profiles = try? AccountProfiles.list(provider, paths: paths) else { return result }
+        for profile in profiles {
+            guard let environment = try? AccountProfiles.environment(
+                for: profile, paths: paths, base: context.environment
+            ) else { continue }
+            let sourceHome = environment["HOME"].map { URL(filePath: $0) } ?? paths.home
+            let profileContext = profileContexts[profile.id] ?? ScanContext(home: sourceHome, environment: environment)
+            profileContexts[profile.id] = profileContext
+            var extra = Self.scan(provider, using: profileContext)
+            extra.note = nil
+            result.merge(extra)
+            profileContext.finishPass()
+        }
+        return result
+    }
+
     private static func due(_ previous: Date?, interval: Int?, now: Date) -> Bool {
         guard let interval else { return false }
         return previous.map { now.timeIntervalSince($0) >= Double(interval) } ?? true
     }
 
     private static func checkAccounts(
-        _ providers: [Provider], home: URL, environment: [String: String], allowCursorKeychainPrompt: Bool
+        _ providers: [Provider], home: URL, environments: [Provider: [String: String]], allowCursorKeychainPrompt: Bool
     ) async -> [AccountStatus] {
         await withTaskGroup(of: AccountStatus.self, returning: [AccountStatus].self) { group in
             for provider in providers {
+                let environment = environments[provider] ?? [:]
                 group.addTask {
                     await AccountProbe.scan(
                         provider: provider, home: home, environment: environment,
@@ -215,9 +308,18 @@ public actor UsageEngine {
                     return rank == 0 || rank >= (priorities[record.conversation] ?? 0)
                 }
             }
+            let preciseIDE = Set(incoming.filter {
+                $0.provider == .cursor && $0.source == "ide" && !$0.eventID.hasPrefix("cursor-dashboard:")
+            }.map(\.conversation))
+            if !preciseIDE.isEmpty {
+                existing = existing.filter { _, record in
+                    !preciseIDE.contains(record.conversation) || !record.eventID.hasPrefix("cursor-dashboard:")
+                }
+            }
             for record in incoming {
                 let rank = Self.grokPriority(record)
                 if rank > 0, rank < (priorities[record.conversation] ?? 0) { continue }
+                if preciseIDE.contains(record.conversation), record.eventID.hasPrefix("cursor-dashboard:") { continue }
                 let old = existing[record.id]
                 let enriched = record.withMetadata(title: record.title ?? old?.title)
                 if old != enriched {
@@ -291,7 +393,7 @@ public enum Interchange {
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .custom { date, writer in
             var container = writer.singleValueContainer()
-            try container.encode(date.ISO8601Format(.iso8601.time(includingFractionalSeconds: true)))
+            try container.encode(date.ISO8601Format(Date.ISO8601FormatStyle(includingFractionalSeconds: true)))
         }
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         return try encoder.encode(records)

@@ -15,10 +15,10 @@ enum JSONFields {
 
     static func date(_ value: Any?) -> Date? {
         if let string = value as? String {
-            if let parsed = try? Date(string, strategy: .iso8601) { return parsed }
-            if let parsed = try? Date(string, strategy: .iso8601.time(includingFractionalSeconds: true)) {
+            if let parsed = try? Date(string, strategy: Date.ISO8601FormatStyle(includingFractionalSeconds: true)) {
                 return parsed
             }
+            if let parsed = try? Date(string, strategy: .iso8601) { return parsed }
         }
         if let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID(), number.doubleValue.isFinite {
             let seconds = number.doubleValue

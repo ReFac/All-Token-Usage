@@ -9,8 +9,14 @@ struct SourcesView: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
-                pageHeading(l.text("CLI sources and quotas", "CLI 数据源与配额"),
-                            subtitle: l.text("Check local installations, usage records, and account limits.", "查看本机 CLI 安装状态、用量记录和账户配额。"))
+                HStack(alignment: .top) {
+                    pageHeading(l.text("CLI sources and quotas", "CLI 数据源与配额"),
+                                subtitle: l.text("Check local installations, usage records, and account limits.", "查看本机 CLI 安装状态、用量记录和账户配额。"))
+                    Button(l.text("Manage accounts", "管理账户"), systemImage: "person.crop.circle") {
+                        model.settingsPage = .accounts
+                        model.page = .settings
+                    }
+                }
                 HStack {
                     Picker(l.text("File format", "文件格式"), selection: $model.importProvider) {
                         Text(l.text("Token Usage JSON", "Token 用量 JSON")).tag(Provider?.none)
@@ -28,7 +34,7 @@ struct SourcesView: View {
                     Text(message).font(.callout).foregroundStyle(.secondary)
                 }
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 282), spacing: 12, alignment: .top)], spacing: 12) {
-                    ForEach(Provider.allCases) { provider in
+                    ForEach(model.settings.orderedProviders) { provider in
                         SourceCard(model: model, provider: provider)
                     }
                 }
@@ -47,6 +53,7 @@ private struct SourceCard: View {
     private var l: AppLanguage { model.language }
     private var source: SourceStatus? { model.snapshot.sources.first { $0.provider == provider } }
     private var account: AccountStatus? { model.snapshot.accounts.first { $0.provider == provider } }
+    private var supportsUsage: Bool { Provider.usageProviders.contains(provider) }
     private var savedCursorEvents: Int {
         provider == .cursor ? model.snapshot.records.count { $0.provider == .cursor } : 0
     }
@@ -58,9 +65,11 @@ private struct SourceCard: View {
                 Text(provider.name).font(.headline)
                 Spacer()
                 Button {
-                    model.refresh(provider)
+                    if supportsUsage { model.refresh(provider) }
+                    else { model.refreshQuota(provider) }
                 } label: {
-                    Label(l.text("Refresh source", "刷新数据源"), systemImage: "arrow.clockwise").labelStyle(.iconOnly)
+                    Label(supportsUsage ? l.text("Refresh source", "刷新数据源") : l.text("Refresh quota", "刷新配额"),
+                          systemImage: "arrow.clockwise").labelStyle(.iconOnly)
                 }
                 .buttonStyle(.borderless)
                 .disabled(model.isRefreshing)
@@ -124,10 +133,14 @@ private struct SourceCard: View {
     }
 
     private var usageStatus: String {
+        if !supportsUsage { return l.text("Account quota only", "账户配额") }
         if savedCursorEvents > 0 && (source?.events ?? 0) == 0 {
             return l.text("Saved usage available", "已保存用量")
         }
         guard let source else { return l.text("Waiting for first scan", "等待首次扫描") }
+        if source.events > 0 && source.failures > 0 {
+            return l.text("Usage available · partial read", "已读取用量 · 部分来源失败")
+        }
         if source.failures > 0 { return l.text("Some files could not be read", "部分文件无法读取") }
         if source.events > 0 { return l.text("Usage available", "已读取用量") }
         if source.files > 0 { return l.text("No usage in source", "数据源暂无用量") }

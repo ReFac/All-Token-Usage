@@ -3,6 +3,7 @@
 
 import argparse
 import contextlib
+import contextvars
 import datetime
 import json
 import math
@@ -13,11 +14,25 @@ import subprocess
 import sys
 
 MAX_COUNT = (1 << 63) - 1
+SCAN_ENVIRONMENT = contextvars.ContextVar("scan_environment", default=None)
+
+
+def scan_env():
+    scope = SCAN_ENVIRONMENT.get()
+    return os.environ if scope is None else scope
+
+
+def scan_home():
+    scope = scan_env()
+    key = "USERPROFILE" if os.name == "nt" else "HOME"
+    return Path(scope[key]) if scope.get(key) else Path.home()
 
 
 def directory(default, variable=None):
-    value = os.environ.get(variable, "") if variable else ""
-    return Path(value).expanduser() if value else Path.home() / default
+    value = scan_env().get(variable, "") if variable else ""
+    if value.startswith("~/") or value.startswith("~\\"):
+        return scan_home() / value[2:]
+    return Path(value).expanduser() if value else scan_home() / default
 
 
 def obj(value):
@@ -181,7 +196,7 @@ def opencode_db(path):
 
 def opencode_sources():
     home = directory(".local/share", "XDG_DATA_HOME") / "opencode"
-    db_override = os.environ.get("OPENCODE_DB")
+    db_override = scan_env().get("OPENCODE_DB")
     if db_override and db_override != ":memory:":
         override = Path(db_override)
         path = override if override.is_absolute() else home / override
@@ -460,7 +475,7 @@ def capture_paths(subdirectory):
     if sys.platform == "darwin":
         default = "Library/Application Support/CLI Token Usage/Captures"
     elif os.name == "nt":
-        default = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "CLI Token Usage" / "Captures"
+        default = Path(scan_env().get("LOCALAPPDATA", scan_home())) / "CLI Token Usage" / "Captures"
     else:
         default = ".local/share/cli-token-usage/captures"
     root = directory(default, "TOKEN_USAGE_CAPTURE_DIR") / subdirectory
@@ -489,6 +504,9 @@ def cursor_file(path):
     using_subagent = set()
     row_number = 0
     for _, line in capture_lines(path):
+        if isinstance(line.get("resourceLogs"), list):
+            yield from cursor_telemetry(line["resourceLogs"])
+            continue
         session = first(line, "sessionId", "session_id")
         if not isinstance(session, str):
             continue
@@ -513,11 +531,125 @@ def cursor_file(path):
             )
             if row:
                 row_number += 1
+                row["source"] = "cli"
                 yield row
 
 
+def cursor_telemetry(resources):
+    def attributes(fields):
+        if not isinstance(fields, list):
+            return {}
+        return {field["key"]: first(obj(field.get("value")), "stringValue", "intValue")
+                for field in fields if isinstance(field, dict) and isinstance(field.get("key"), str)}
+
+    for resource in resources:
+        source = attributes(obj(obj(resource).get("resource")).get("attributes") or [])
+        raw_surface = source.get("cursor.surface")
+        surface = {"desktop": "ide", "cli": "cli"}.get(raw_surface) if isinstance(raw_surface, str) else None
+        if source.get("service.name") != "cursor" or surface is None:
+            continue
+        for scope in resource.get("scopeLogs") or []:
+            if obj(obj(scope).get("scope")).get("name") != "cursor.telemetry":
+                continue
+            for log in scope.get("logRecords") or []:
+                if obj(obj(log).get("body")).get("stringValue") != "api_request":
+                    continue
+                fields = attributes(log.get("attributes") or [])
+                event = fields.get("cursor.event.id")
+                if not isinstance(event, str) or not event:
+                    continue
+                fresh, output, read, write = (integer(fields.get("cursor.api.request." + meter)) for meter in
+                                               ("input_tokens", "output_tokens", "cache_read_tokens", "cache_creation_tokens"))
+                if None in (fresh, output, read, write) or fresh + read + write > MAX_COUNT:
+                    continue
+                model = explicit_model(fields.get("cursor.model.name"))
+                if model and model.lower() in ("thinking", "pro", "premium"):
+                    model = None
+                nanos = integer(log.get("timeUnixNano"))
+                row = record("cursor", fields.get("cursor.conversation.id"), "otel:" + event,
+                             {"input": fresh + read + write, "output": output, "cachedInput": read, "cacheWrite": write},
+                             model=model, time=nanos / 1_000_000_000 if nanos else None,
+                             project=fields.get("cursor.project.name"))
+                if row:
+                    row["source"] = surface
+                    yield row
+
+
+CURSOR_IDE_NOTE = "Cursor IDE conversation metadata is available. Token counts appear only when Cursor reports usage for the conversation."
+
+
+def cursor_ide_directory(environment, system=None, home=None):
+    system = sys.platform if system is None else system
+    default_home = environment.get("USERPROFILE" if system == "win32" else "HOME")
+    home = Path(home or default_home or Path.home())
+    if environment.get("CURSOR_USER_DATA_DIR"):
+        root = Path(environment["CURSOR_USER_DATA_DIR"]).expanduser()
+    elif system == "darwin":
+        root = home / "Library" / "Application Support" / "Cursor"
+    elif system == "win32":
+        root = Path(environment.get("APPDATA") or home / "AppData" / "Roaming") / "Cursor"
+    else:
+        root = Path(environment.get("XDG_CONFIG_HOME") or home / ".config") / "Cursor"
+    return root / "User" / "globalStorage"
+
+
+def scan_cursor_ide(environment=None):
+    root = cursor_ide_directory(scan_env() if environment is None else environment)
+    result = {}
+    statuses = {"files": 0, "failures": 0}
+
+    def read(name, query):
+        path = root / name
+        if not path.is_file():
+            return None
+        statuses["files"] += 1
+        try:
+            with database(path) as db:
+                return list(db.execute(query))
+        except (OSError, sqlite3.Error):
+            statuses["failures"] += 1
+            return None
+
+    def save(identity, title, project, created):
+        row = {"provider": "cursor", "conversationID": identity, "source": "ide"}
+        for key, value in (("title", title), ("project", project), ("timestamp", created)):
+            if isinstance(value, str) and value:
+                row[key] = value
+        result[identity] = row
+
+    index = read("conversation-search.db", """
+        SELECT id,title,updated_at FROM conversations WHERE source='local' AND id IS NOT NULL
+    """)
+    for identity, title, updated in index or ():
+        if isinstance(identity, str) and identity and not identity.startswith("bc-"):
+            save(identity, title, None, timestamp(updated))
+
+    state = read("state.vscdb", """
+        SELECT substr(key,14),json_extract(CAST(value AS TEXT),'$.name'),
+            json_extract(CAST(value AS TEXT),'$.createdAt'),json_extract(CAST(value AS TEXT),'$.lastUpdatedAt'),
+            COALESCE(json_extract(CAST(value AS TEXT),'$.workspaceIdentifier.uri.fsPath'),
+                     json_extract(CAST(value AS TEXT),'$.workspaceIdentifier.configPath.fsPath')),
+            json_extract(CAST(value AS TEXT),'$.isDraft'),json_type(CAST(value AS TEXT),'$.subagentInfo'),
+            json_extract(CAST(value AS TEXT),'$.isBestOfNSubcomposer')
+        FROM cursorDiskKV WHERE key >= 'composerData:' AND key < 'composerData;'
+            AND json_valid(CAST(value AS TEXT))
+    """)
+    for identity, title, created, updated, project, draft, subagent, best_of_n in state or ():
+        if not isinstance(identity, str) or not identity or identity.startswith("bc-"):
+            continue
+        saved = result.get(identity)
+        if saved is None and (index is not None or draft or subagent == "object" or best_of_n):
+            continue
+        saved = saved or {}
+        save(identity, saved.get("title") or title, project,
+             timestamp(created) or saved.get("timestamp") or timestamp(updated))
+    if result:
+        statuses["note"] = CURSOR_IDE_NOTE
+    return [result[key] for key in sorted(result)], statuses
+
+
 def cursor_sources():
-    for path in sorted((Path.home() / ".cursor" / "projects").rglob("*.txt")):
+    for path in sorted((scan_home() / ".cursor" / "projects").rglob("*.txt")):
         if path.parent.name == "agent-tools" and path.is_file():
             yield path, cursor_file
     for path in capture_paths("Cursor"):
@@ -722,7 +854,7 @@ def zcode_sources():
     db = directory(".zcode/cli/db/db.sqlite", "ZCODE_SESSION_DB_PATH")
     if db.is_file():
         yield db, zcode_db
-    for path in sorted((Path.home() / ".zcode" / "cli" / "rollout").rglob("model-io-*.jsonl")):
+    for path in sorted((scan_home() / ".zcode" / "cli" / "rollout").rglob("model-io-*.jsonl")):
         if path.is_file():
             yield path, zcode_rollout
 
@@ -895,8 +1027,8 @@ def antigravity_file(path):
 def antigravity_sources():
     roots = sorted({
         directory(".gemini/antigravity-cli", "ANTIGRAVITY_CLI_DIR"),
-        Path.home() / ".gemini" / "antigravity",
-        Path.home() / ".gemini" / "antigravity-ide",
+        scan_home() / ".gemini" / "antigravity",
+        scan_home() / ".gemini" / "antigravity-ide",
     })
     for root in roots:
         for path in sorted((root / "conversations").rglob("*.db")):
@@ -920,10 +1052,18 @@ SOURCES = {
     "cursor": cursor_sources,
     "zcode": zcode_sources,
     "antigravity": antigravity_sources,
+    "devin": tuple,
+    "minimax": tuple,
 }
 
 
-def scan(provider):
+def scan(provider, status=None, environment=None):
+    if environment is not None:
+        scope = SCAN_ENVIRONMENT.set(environment)
+        try:
+            return scan(provider, status=status)
+        finally:
+            SCAN_ENVIRONMENT.reset(scope)
     result = {}
     selected = [provider] if provider else SOURCES
     for name in selected:
@@ -957,10 +1097,31 @@ def scan(provider):
                         for field in ("model", "modelVendor", "timestamp", "title", "project"):
                             if field not in old and field in row:
                                 old[field] = row[field]
+        if not os.environ.get("TOKEN_USAGE_SKIP_MANAGED") and name in ("codex", "claude", "antigravity", "opencode"):
+            try:
+                import portable_profiles
+                from token_usage import Store, data_root
+                store = Store(data_root())
+                profile_rows = portable_profiles.history(store, Store(store.root / "Credentials"), name)
+            except (ImportError, OSError, ValueError):
+                profile_rows = []
+            if profile_rows:
+                succeeded = max(1, succeeded)
+            for row in profile_rows:
+                key = (row["provider"], row["conversationID"], row["eventID"])
+                result.setdefault(key, row)
         if failures:
-            print(f"{name}: could not read {failures} usage source(s)", file=sys.stderr)
-            if provider and not succeeded:
-                raise SystemExit(1)
+            if status is None:
+                print(f"{name}: could not read {failures} usage source(s)", file=sys.stderr)
+                if provider and not succeeded:
+                    raise SystemExit(1)
+        if status is not None:
+            status[name] = {
+                "provider": name,
+                "files": failures + succeeded,
+                "failures": failures,
+                "events": sum(key[0] == name for key in result),
+            }
     return list(result.values())
 
 
@@ -969,8 +1130,11 @@ def main():
     commands = parser.add_subparsers(dest="command", required=True)
     scan_command = commands.add_parser("scan", help="Emit available local usage records as a JSON array")
     scan_command.add_argument("--provider", choices=sorted(SOURCES))
+    inventory = commands.add_parser("inventory", help="Emit available Cursor IDE conversation metadata as a JSON array")
+    inventory.add_argument("--provider", choices=("cursor",), default="cursor")
     args = parser.parse_args()
-    json.dump(scan(args.provider), sys.stdout, ensure_ascii=True, separators=(",", ":"))
+    rows = scan_cursor_ide()[0] if args.command == "inventory" else scan(args.provider)
+    json.dump(rows, sys.stdout, ensure_ascii=True, separators=(",", ":"))
     sys.stdout.write("\n")
 
 

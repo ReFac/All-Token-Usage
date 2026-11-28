@@ -1,0 +1,1214 @@
+#!/usr/bin/env python3
+"""Terminal edition of Clis Token Usage for Linux, Windows, and macOS."""
+
+import argparse
+import base64
+import contextlib
+import datetime as dt
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+import glob
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from urllib import parse, request
+import zipfile
+
+import token_usage_agent as agent
+import portable_accounts as accounts
+import portable_profiles
+
+VERSION = "1.2.0"
+NAMES = {
+    "codex": "Codex", "claude": "Claude Code", "grok": "Grok", "cursor": "Cursor", "antigravity": "Antigravity",
+    "opencode": "OpenCode", "zcode": "ZCode", "kimi": "Kimi CLI", "devin": "Devin", "minimax": "MiniMax",
+}
+PROVIDERS = tuple(NAMES)
+TOKEN_KEYS = ("input", "output", "total", "cachedInput", "cacheWrite", "reasoning")
+REFERENCE = dt.datetime(2001, 1, 1, tzinfo=dt.timezone.utc)
+DESTINATION = re.compile(r"(?:[A-Za-z0-9_.-]+@)?(?:[A-Za-z0-9][A-Za-z0-9_.-]*|\[[0-9a-fA-F:]+\])")
+DEFAULTS = {
+    "language": "english", "showMenuBar": True, "showDock": True, "refreshPricesAutomatically": True,
+    "polling": {}, "remoteHosts": [],
+}
+MENU_DEFAULTS = {"label": "quota", "density": "compact", "measure": "remaining", "order": "configured"}
+RUNTIME_FILES = ("token_usage_agent.py", "token_usage.py", "portable_accounts.py", "portable_profiles.py")
+GITHUB = "https://github.com/ReFac/Clis-Token-Usage"
+GITHUB_RELEASE = "https://api.github.com/repos/ReFac/Clis-Token-Usage/releases/latest"
+SERVER_ASSET = "Clis-Token-Usage-server.zip"
+SIGNING_PUBLIC_KEY = "DSSB65hsVNP2FnR26cKjM1pV00EjOKNM0/6hhMoUFzM="
+
+
+def data_root():
+    custom = os.environ.get("TOKEN_USAGE_DATA_DIR")
+    if custom:
+        return Path(custom).expanduser()
+    if os.name == "nt":
+        return Path(os.environ.get("LOCALAPPDATA", Path.home())) / "CLI Token Usage"
+    if sys.platform == "darwin":
+        home = Path(os.environ.get("CFFIXED_USER_HOME", Path.home()))
+        return home / "Library" / "Application Support" / "CLI Token Usage"
+    return Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local" / "share")) / "cli-token-usage"
+
+
+class Store:
+    def __init__(self, root):
+        self.root = root
+
+    def read(self, name, default):
+        try:
+            return json.loads((self.root / name).read_bytes())
+        except FileNotFoundError:
+            return default
+
+    @contextlib.contextmanager
+    def lock(self):
+        self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with (self.root / ".lock").open("ab+") as stream:
+            if os.name == "nt":
+                import msvcrt
+                if stream.seek(0, os.SEEK_END) == 0:
+                    stream.write(b"\0")
+                    stream.flush()
+                stream.seek(0)
+                msvcrt.locking(stream.fileno(), msvcrt.LK_LOCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(stream.fileno(), fcntl.LOCK_EX)
+            yield
+
+    def mutate(self, name, default, update):
+        with self.lock():
+            value = self.read(name, default)
+            update(value)
+            with tempfile.NamedTemporaryFile(dir=self.root, prefix=".temp-", delete=False) as stream:
+                temporary = Path(stream.name)
+                stream.write(json.dumps(value, ensure_ascii=True, separators=(",", ":")).encode())
+            try:
+                os.replace(temporary, self.root / name)
+            finally:
+                temporary.unlink(missing_ok=True)
+            return value
+
+    def settings(self):
+        return {**DEFAULTS, **self.read("settings.json", {})}
+
+    def observations(self):
+        return {"sources": {}, "accounts": {}, "remoteStatus": {}, **self.read("observations.json", {})}
+
+
+def as_date(raw):
+    stamp = agent.timestamp(raw)
+    return dt.datetime.fromisoformat(stamp.replace("Z", "+00:00")) if stamp else None
+
+
+def wire_date(value):
+    return value.astimezone(dt.timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def storage_date(raw):
+    value = as_date(raw)
+    return (value - REFERENCE).total_seconds() if value else None
+
+
+def read_storage_date(value):
+    if type(value) in (int, float):
+        try:
+            return wire_date(REFERENCE + dt.timedelta(seconds=value))
+        except (OverflowError, ValueError):
+            return None
+    return agent.timestamp(value)
+
+
+def normalize(record):
+    if not isinstance(record, dict) or record.get("provider") not in PROVIDERS:
+        raise ValueError("Invalid usage provider")
+    for key in ("eventID", "conversationID"):
+        if not isinstance(record.get(key), str) or not record[key]:
+            raise ValueError("Usage requires a conversation and event ID")
+    tokens = record.get("tokens")
+    if not isinstance(tokens, dict):
+        raise ValueError("Usage requires token counts")
+    clean = {key: tokens[key] for key in TOKEN_KEYS if tokens.get(key) is not None}
+    if not clean or any(type(value) is not int or not 0 <= value <= agent.MAX_COUNT for value in clean.values()):
+        raise ValueError("Invalid token counts")
+    if clean.get("input") is not None and (clean.get("cachedInput", 0) + clean.get("cacheWrite", 0)) > clean["input"]:
+        raise ValueError("Cache counters cannot exceed input")
+    if clean.get("output") is not None and clean.get("reasoning", 0) > clean["output"]:
+        raise ValueError("Reasoning counter cannot exceed output")
+    result = {key: record[key] for key in ("provider", "conversationID", "eventID")}
+    result["tokens"] = clean
+    for key in ("model", "title", "project", "origin", "modelVendor", "source"):
+        if isinstance(record.get(key), str) and record[key]:
+            result[key] = record[key]
+    if record.get("timestamp") is not None:
+        date = agent.timestamp(record["timestamp"])
+        if not date:
+            raise ValueError("Invalid usage timestamp")
+        result["timestamp"] = date
+    if isinstance(record.get("cacheWriteLong"), int) and 0 <= record["cacheWriteLong"] <= clean.get("cacheWrite", 0):
+        result["cacheWriteLong"] = record["cacheWriteLong"]
+    return result
+
+
+def record_id(record):
+    parts = (record["provider"], record["conversationID"], record.get("origin", ""), record["eventID"])
+    return "".join(f"{len(value.encode())}:{value}" for value in parts)
+
+
+def conversation_key(record):
+    return record["provider"], record["conversationID"], record.get("origin", "")
+
+
+def grok_rank(record):
+    if record["provider"] != "grok":
+        return 0
+    return {"native-turn": 3, "native-update": 2, "headless": 1}.get(record["eventID"].split(":")[0], 0)
+
+
+def records(store):
+    result = []
+    for record in store.read("usage.json", {}).values():
+        row = dict(record)
+        if row.get("timestamp") is not None:
+            row["timestamp"] = read_storage_date(row["timestamp"])
+        result.append(row)
+    return result
+
+
+def merge(store, incoming):
+    if not incoming:
+        return 0
+    updates = 0
+
+    def edit(existing):
+        nonlocal updates
+        grok = {}
+        for row in incoming:
+            rank = grok_rank(row)
+            if rank:
+                key = conversation_key(row)
+                grok[key] = max(rank, grok.get(key, 0))
+        if grok:
+            for row in existing.values():
+                key = conversation_key(row)
+                if key in grok:
+                    grok[key] = max(grok_rank(row), grok[key])
+            for key, row in list(existing.items()):
+                rank = grok_rank(row)
+                if rank and rank < grok.get(conversation_key(row), rank):
+                    del existing[key]
+        for source in incoming:
+            row = normalize(source)
+            rank = grok_rank(row)
+            if rank and rank < grok.get(conversation_key(row), 0):
+                continue
+            if row.get("timestamp") is not None:
+                row["timestamp"] = storage_date(row["timestamp"])
+            key = record_id(row)
+            old = existing.get(key)
+            if old and old.get("title") and not row.get("title"):
+                row["title"] = old["title"]
+            if old and row["provider"] == "claude" and old["tokens"].get("output", 0) > row["tokens"].get("output", 0):
+                continue
+            if old != row:
+                existing[key] = row
+                updates += 1
+
+    store.mutate("usage.json", {}, edit)
+    return updates
+
+
+def provider(value):
+    value = {"claudecode": "claude", "claude-code": "claude"}.get(value.lower(), value.lower())
+    if value not in PROVIDERS:
+        raise argparse.ArgumentTypeError("Unknown provider " + value)
+    return value
+
+
+def duration(value):
+    value = value.strip().lower().translate(str.maketrans("“”″＂‘’′＇", '""""' + "''''"))
+    if value == "off":
+        return None
+    try:
+        match = re.fullmatch(r"""([0-9]+)\s*["']\s*([0-9]+)["']?""", value)
+        if match:
+            minutes, seconds = map(int, match.groups())
+            if seconds >= 60:
+                raise ValueError()
+            amount = minutes * 60 + seconds
+        else:
+            if not re.fullmatch(r"(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)", value):
+                raise ValueError()
+            exact = Decimal(value) * 60
+            if not 15 <= exact <= 86_400:
+                raise ValueError()
+            amount = int(exact.quantize(Decimal(1), rounding=ROUND_HALF_UP))
+        if 15 <= amount <= 86_400:
+            return amount
+    except (InvalidOperation, ValueError):
+        pass
+    raise argparse.ArgumentTypeError('Enter 0.25–1,440 minutes, e.g. 4.5 or 4"30, or off.')
+
+
+def displayed_duration(seconds, zh):
+    if seconds is None:
+        return "关闭" if zh else "Off"
+    minutes, remainder = divmod(seconds, 60)
+    if remainder % 3 == 0:
+        value = format((Decimal(seconds) / 60).normalize(), "f")
+    else:
+        value = f'{minutes}"{remainder:02d}'
+    return value + (" 分钟" if zh else " min")
+
+
+def display_order(config):
+    return list(dict.fromkeys([item for item in config.get("providerOrder") or [] if item in PROVIDERS] + list(PROVIDERS)))
+
+
+def polling_for(config, name):
+    return config.get("polling", {}).get(name, {"usageSeconds": 60, "quotaSeconds": 300})
+
+
+def toggle(value):
+    return value.lower() == "on"
+
+
+def show_json(value, compact=False):
+    print(json.dumps(value, ensure_ascii=True, indent=None if compact else 2,
+                     separators=(",", ":") if compact else None, sort_keys=not compact), flush=True)
+
+
+def safe(text):
+    return "".join(character for character in str(text) if ord(character) >= 32 and not 127 <= ord(character) <= 159)
+
+
+def ssh_configuration():
+    raw = os.environ.get("TOKEN_USAGE_SSH_CONFIG")
+    if not raw:
+        return []
+    path = Path(raw)
+    if not path.is_absolute():
+        raise ValueError("TOKEN_USAGE_SSH_CONFIG must be an absolute path")
+    return ["-F", str(path)]
+
+
+def ssh_hosts():
+    directory = Path.home() / ".ssh"
+    config = ssh_configuration()
+    pending = [Path(config[-1]) if config else directory / "config"]
+    aliases, visited = set(), set()
+    while pending and len(visited) < 128:
+        path = pending.pop().resolve()
+        if path in visited:
+            continue
+        visited.add(path)
+        try:
+            if path.stat().st_size > 1_048_576:
+                continue
+            lines = path.read_text(encoding="utf-8").splitlines()
+        except (OSError, UnicodeError):
+            continue
+        for line in lines:
+            try:
+                words = shlex.split(re.sub(r"^\s*(host|include)\s*=\s*", r"\1 ", line, flags=re.I),
+                                    comments=True, posix=os.name != "nt")
+            except ValueError:
+                continue
+            if not words:
+                continue
+            keyword, *rest = words
+            if keyword.lower() == "host":
+                aliases.update(word for word in rest if "@" not in word and DESTINATION.fullmatch(word))
+            elif keyword.lower() == "include":
+                for match in rest:
+                    item = Path(match.strip('"')).expanduser()
+                    pending.extend(Path(name) for name in glob.glob(str(item if item.is_absolute() else directory / item))[:128])
+    return sorted(aliases, key=str.casefold)
+
+
+def ssh(host, command, payload=None):
+    if not DESTINATION.fullmatch(host):
+        raise ValueError("Enter an SSH alias or user@host")
+    executable = shutil.which("ssh")
+    if not executable:
+        raise OSError("OpenSSH client is not installed")
+    args = [executable, *ssh_configuration(), "-o", "BatchMode=yes", "-o", "ConnectTimeout=8",
+            "-o", "StrictHostKeyChecking=yes", "--", host, *command]
+    return subprocess.run(args, input=payload or b"", stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                          timeout=45, check=False)
+
+
+def ssh_runner(host):
+    directory = Path(__file__).resolve().parent
+    files = {}
+    for name in RUNTIME_FILES:
+        path = directory / name
+        if path.is_file():
+            files[name] = base64.b64encode(path.read_bytes()).decode("ascii")
+    if "token_usage_agent.py" not in files:
+        return ["token-usage-agent"]
+    wire = json.dumps(files, sort_keys=True, separators=(",", ":")).encode()
+    digest = hashlib.sha256(wire).hexdigest()
+    prelude = f'''import hashlib,pathlib,sys
+if sys.version_info < (3,9): sys.exit(91)
+digest = {digest!r}
+base = pathlib.Path.home()/'.cli-token-usage'/'ssh'
+target = base/digest
+def valid():
+    try:
+        return (target/'.verified').read_text(encoding='ascii') == digest and (target/'token_usage_agent.py').is_file()
+    except OSError:
+        return False
+'''
+
+    def command(python, script):
+        code = base64.b64encode((prelude + script).encode()).decode("ascii")
+        return [*python, "-c", f'"exec(__import__(\'base64\').b64decode(\'{code}\'))"']
+
+    for python in (["python3"], ["py", "-3"], ["python"]):
+        status = ssh(host, command(python, "print('TOKEN_USAGE_READY' if valid() else 'TOKEN_USAGE_INSTALL')"))
+        if status.returncode == 255:
+            raise OSError("SSH authentication or host verification failed")
+        message = status.stdout.strip().splitlines()
+        if status.returncode != 0 or not message:
+            continue
+        if message[-1] == b"TOKEN_USAGE_INSTALL":
+            script = '''import base64,json,shutil,tempfile
+wire = sys.stdin.buffer.read(8000000)
+if hashlib.sha256(wire).hexdigest() != digest: sys.exit(92)
+files = json.loads(wire)
+if 'token_usage_agent.py' not in files or files.keys()-{'token_usage_agent.py','token_usage.py','portable_accounts.py','portable_profiles.py'}: sys.exit(93)
+base.mkdir(parents=True,exist_ok=True,mode=0o700)
+stage = pathlib.Path(tempfile.mkdtemp(prefix='install-',dir=base))
+try:
+    for name,value in files.items():
+        (stage/name).write_bytes(base64.b64decode(value,validate=True))
+        (stage/name).chmod(0o600)
+    (stage/'.verified').write_text(digest,encoding='ascii')
+    try:
+        stage.rename(target)
+    except OSError:
+        if not valid(): raise
+finally:
+    if stage.exists(): shutil.rmtree(stage)
+print('TOKEN_USAGE_READY')
+'''
+            installed = ssh(host, command(python, script), wire)
+            if installed.returncode or not installed.stdout.strip().endswith(b"TOKEN_USAGE_READY"):
+                raise OSError("SSH connected, but the remote collector could not be installed")
+        elif message[-1] != b"TOKEN_USAGE_READY":
+            continue
+        return command(python, """import runpy
+if not valid(): sys.exit(94)
+runner=target/'token_usage_agent.py'
+sys.path.insert(0,str(target))
+sys.argv[0]=str(runner)
+runpy.run_path(str(runner),run_name='__main__')
+""")
+    raise OSError("SSH connected, but Python 3.9 or later was not found on the remote host")
+
+
+def fetch_remote(host, providers):
+    received = []
+    try:
+        runner = ssh_runner(host)
+        for name in providers:
+            result = ssh(host, [*runner, "scan", "--provider", name])
+            if result.returncode:
+                raise OSError(f"Collector returned exit {result.returncode} for {name}")
+            parsed = json.loads(result.stdout)
+            if not isinstance(parsed, list):
+                raise ValueError("Remote collector returned the wrong data format")
+            for record in parsed:
+                record = normalize(record)
+                if record["provider"] == name:
+                    record["origin"] = host
+                    received.append(record)
+        return received, "Connected"
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        return received, safe(error)
+
+
+class Collector:
+    def __init__(self, store):
+        self.store = store
+        self.due_at = {}
+        self.last_prices = None
+
+    def tick(self, selector=None, mode="usage", force=False):
+        config = self.store.settings()
+        now = time.monotonic()
+        sources, results, remote, observed_accounts = {}, [], {}, {}
+        cursor_inventory = None
+
+        def due(name, kind):
+            field = kind + "Seconds"
+            interval = polling_for(config, name).get(field)
+            key = name, kind
+            if force or interval is not None and self.due_at.get(key, 0) <= now:
+                self.due_at[key] = now + (interval or 0)
+                return True
+            return False
+
+        candidates = [selector] if selector else display_order(config)
+        usage = [name for name in candidates if mode != "quota" and due(name, "usage")]
+        quota = [name for name in candidates if mode != "usage" and due(name, "quota")]
+        secrets = Store(self.store.root / "Credentials")
+        profiles = portable_profiles.registry(self.store)["profiles"]
+        for name in usage:
+            local = agent.scan(name, status=sources)
+            if name == "cursor":
+                cursor_inventory, ide_status = agent.scan_cursor_ide()
+                for key in ("files", "failures"):
+                    sources[name][key] += ide_status[key]
+                if ide_status.get("note"):
+                    sources[name]["note"] = ide_status["note"]
+            for profile in profiles:
+                if profile["provider"] != name:
+                    continue
+                reading = {}
+                environment = portable_profiles.profile_environment(self.store, secrets, profile, os.environ)
+                local.extend(agent.scan(name, status=reading, environment=environment))
+                for key in ("files", "failures"):
+                    sources[name][key] += reading[name][key]
+            sources[name]["events"] = len({record_id(row) for row in local})
+            results.extend(local)
+        for name in quota:
+            environment = portable_profiles.environment(self.store, secrets, name, os.environ)
+            observed_accounts[name] = accounts.probe(name, NAMES[name], self.store.root, environment)
+        if usage:
+            for host in config.get("remoteHosts", []):
+                destination = host["destination"]
+                actual, status = fetch_remote(destination, usage)
+                results.extend(actual)
+                remote[destination] = status
+            merge(self.store, results)
+        if usage or quota:
+            def edit(state):
+                state.setdefault("sources", {}).update(sources)
+                state.setdefault("accounts", {}).update(observed_accounts)
+                state.setdefault("remoteStatus", {}).update(remote)
+                if cursor_inventory is not None:
+                    remaining = [row for row in state.get("inventory") or []
+                                 if row.get("provider") != "cursor" or row.get("source") != "ide" or row.get("origin")]
+                    for row in cursor_inventory:
+                        if row.get("timestamp"):
+                            row = {**row, "timestamp": storage_date(row["timestamp"])}
+                        remaining.append(row)
+                    state["inventory"] = remaining
+                if usage:
+                    state["scannedAt"] = (dt.datetime.now(dt.timezone.utc) - REFERENCE).total_seconds()
+            self.store.mutate("observations.json", {}, edit)
+        if mode == "all" and not selector and config.get("refreshPricesAutomatically") and (self.last_prices is None or now - self.last_prices > 86_400):
+            self.last_prices = now
+            catalog = self.store.read("prices.json", {})
+            previous = catalog.get("lastAttemptAt")
+            if previous is None or (dt.datetime.now(dt.timezone.utc) - REFERENCE).total_seconds() - previous >= 86_400:
+                accounts.refresh_prices(self.store, REFERENCE)
+        return self.store.observations()
+
+
+def record_total(tokens):
+    if "total" in tokens:
+        return tokens["total"]
+    if "input" in tokens and "output" in tokens:
+        return tokens["input"] + tokens["output"]
+    return None
+
+
+def aggregated(values):
+    known = [value for value in values if value is not None]
+    total = sum(known)
+    return {"sum": min(total, agent.MAX_COUNT), "knownEvents": len(known),
+            "missingEvents": len(values) - len(known), "overflowed": total > agent.MAX_COUNT}
+
+
+def measure(row, key):
+    tokens = row["tokens"]
+    if key == "total":
+        return record_total(tokens)
+    if key == "cacheHit":
+        return tokens.get("cachedInput")
+    if key == "cacheMiss":
+        known = tokens.get("input"), tokens.get("cachedInput")
+        return known[0] - known[1] if None not in known else None
+    if key == "cacheTokens":
+        known = tokens.get("cachedInput"), tokens.get("cacheWrite")
+        return sum(known) if None not in known else None
+    return tokens.get(key)
+
+
+def summarize(rows, catalog):
+    keys = ("total", "input", "output", "cacheHit", "cacheMiss", "cacheWrite", "cacheTokens", "reasoning")
+    report = {key: aggregated([measure(row, key) for row in rows]) for key in keys}
+    estimate = [cost for row in rows if (cost := accounts.price(row, catalog)) is not None]
+    report["eventCount"] = len(rows)
+    paired = [(row["tokens"]["input"], row["tokens"]["cachedInput"]) for row in rows
+              if row["tokens"].get("input") is not None and row["tokens"].get("cachedInput") is not None]
+    measured_input = sum(value for value, _ in paired)
+    measured_hits = sum(value for _, value in paired)
+    report["cacheHitRateEvents"] = len(paired)
+    report["cacheHitRate"] = measured_hits / measured_input if 0 < measured_input <= agent.MAX_COUNT else None
+    report["cost"] = {"estimatedUSD": float(sum(estimate)), "pricedEvents": len(estimate),
+                      "unpricedEvents": len(rows) - len(estimate)}
+    return report
+
+
+def select(rows, args):
+    since = dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=args.days) if args.days else None
+    for row in rows:
+        if args.provider and row["provider"] != args.provider:
+            continue
+        if args.model and (row.get("model") or "Unknown model") != args.model:
+            continue
+        if args.session and row["conversationID"] != args.session:
+            continue
+        if since:
+            stamp = as_date(row.get("timestamp"))
+            if not stamp or stamp < since:
+                continue
+        if args.search and not any(args.search.casefold() in row.get(key, "").casefold()
+                                   for key in ("model", "conversationID", "project", "title", "origin")):
+            continue
+        yield row
+
+
+def group(rows, key):
+    grouped = {}
+    for row in rows:
+        grouped.setdefault(key(row), []).append(row)
+    return grouped
+
+
+def build_report(command, rows, catalog, order, inventory=()):
+    def models_for(items):
+        indexed = group(items, lambda row: (row["provider"], row.get("model"), row.get("modelVendor")))
+        values = []
+        for (name, model, vendor), events in indexed.items():
+            values.append({"name": model or "Unknown model", "provider": name, "modelVendor": vendor,
+                           "usage": summarize(events, catalog)})
+        return sorted(values, key=lambda value: (-value["usage"]["total"]["sum"], value["name"].casefold()))
+
+    if command == "models":
+        values = models_for(rows)
+    elif command == "sessions":
+        values = []
+        indexed = {conversation_key(row): row for row in inventory}
+        measured = group(rows, conversation_key)
+        for name, identity, origin in dict.fromkeys([*measured, *indexed]):
+            key = (name, identity, origin)
+            events = measured.get(key, [])
+            metadata = indexed.get(key, {})
+            events.sort(key=lambda value: value.get("timestamp") or "", reverse=True)
+            values.append({
+                "provider": name, "conversationID": identity, "origin": origin or None,
+                "source": next((event["source"] for event in events if event.get("source")), metadata.get("source")),
+                "name": next((event["title"] for event in events if event.get("title")), metadata.get("title") or identity),
+                "project": next((event["project"] for event in events if event.get("project")), metadata.get("project")),
+                "latest": (events[0].get("timestamp") if events else None) or metadata.get("timestamp"),
+                "usage": summarize(events, catalog) if events else None, "models": models_for(events),
+            })
+        values.sort(key=lambda value: value.get("latest") or "", reverse=True)
+    else:
+        indexed = group(rows, lambda row: row["provider"])
+        values = [{"provider": name, "name": NAMES[name], "usage": summarize(indexed[name], catalog)}
+                  for name in order if name in indexed]
+    return {"summary": summarize(rows, catalog), "rows": values}
+
+
+def print_report(command, report, zh):
+    titles = {"overview": ("Usage overview", "用量概览"), "sessions": ("Conversation usage", "对话用量"),
+              "models": ("Model usage", "模型用量")}
+    labels = [("total", "Tokens", "Token"), ("input", "Input", "输入"), ("output", "Output", "输出"),
+              ("cacheHit", "Cache hit", "缓存命中"), ("cacheMiss", "Cache miss", "未命中缓存"),
+              ("cacheWrite", "Cache write", "缓存写入"), ("cacheTokens", "Cache tokens", "缓存 Token"),
+              ("reasoning", "Reasoning", "推理")]
+
+    def counts(summary):
+        values = []
+        for key, english, chinese in labels:
+            item = summary[key]
+            amount = "—" if not item["knownEvents"] or item["overflowed"] else f"{item['sum']:,}"
+            if amount != "—" and item["missingEvents"]:
+                amount += " +"
+            values.append((chinese if zh else english) + " " + amount)
+        rate = summary.get("cacheHitRate")
+        rate_text = f"{rate:.2%}" if rate is not None else "—"
+        if rate is not None and summary["cacheHitRateEvents"] < summary["eventCount"]:
+            rate_text += " +"
+        values.append(("缓存命中率" if zh else "Cache hit rate") + " " + rate_text)
+        cost = summary["cost"]
+        estimated = f"${cost['estimatedUSD']:.6f}".rstrip("0").rstrip(".") if cost["pricedEvents"] else "—"
+        values.append(("预估成本" if zh else "Estimated cost") + " " + estimated)
+        return " · ".join(values)
+
+    def item(row, indent):
+        name = "未知模型" if zh and row["name"] == "Unknown model" else safe(row["name"])
+        source = {"ide": "IDE", "cli": "CLI"}.get(row.get("source"))
+        print(indent + " · ".join([name, *([source] if source else []),
+                                    *[safe(row[key]) for key in ("origin", "modelVendor") if row.get(key)]]))
+        if row.get("conversationID"):
+            print(indent + "  " + safe(row["conversationID"]))
+        print(indent + "  " + (counts(row["usage"]) if row["usage"] else
+                              ("暂无 Token 用量" if zh else "Token usage unavailable")))
+        for model in row.get("models", []):
+            item(model, indent + "  ")
+
+    print(titles[command][zh])
+    print(counts(report["summary"]))
+    for row in report["rows"]:
+        item(row, "  ")
+
+
+def read_import(path, name):
+    data = path.read_bytes()
+    try:
+        decoded = json.loads(data)
+        entries = [normalize(row) for row in (decoded if isinstance(decoded, list) else [decoded])]
+        return [row for row in entries if not name or row["provider"] == name]
+    except (ValueError, UnicodeError):
+        try:
+            entries = [normalize(json.loads(line)) for line in data.splitlines() if line.strip()]
+            return [row for row in entries if not name or row["provider"] == name]
+        except (ValueError, UnicodeError):
+            parsers = {"cursor": agent.cursor_file, "grok": agent.grok_capture, "codex": lambda source: agent.codex_file(source, {}),
+                       "claude": agent.claude_file, "antigravity": agent.antigravity_transcript}
+            if name not in parsers:
+                raise ValueError("Provide canonical JSON/JSONL or a supported native usage file")
+            return [row for row in parsers[name](path) if row]
+
+
+def query_options(parser):
+    parser.add_argument("--provider", type=provider, help="Only include this CLI")
+    parser.add_argument("--model", help="Exact model ID")
+    parser.add_argument("--session", help="Exact conversation ID")
+    parser.add_argument("--search", default="", help="Search models and conversation metadata")
+    parser.add_argument("--days", type=day_count, metavar="N", help="Limit to the last N days")
+    parser.add_argument("--json", action="store_true", help="Print machine-readable output")
+    parser.add_argument("--cached", action="store_true", help="Use saved readings without a new scan")
+
+
+def day_count(value):
+    days = int(value)
+    if 1 <= days <= 36_500:
+        return days
+    raise argparse.ArgumentTypeError("Days must be between 1 and 36,500")
+
+
+def argument_parser():
+    root = argparse.ArgumentParser(prog="token-usage", description="Track tokens by CLI, conversation, model and host.")
+    root.add_argument("--version", action="version", version=f"token-usage {VERSION}")
+    sub = root.add_subparsers(dest="command", required=True)
+    for command, description in {
+        "overview": "Total usage and usage by CLI", "sessions": "Usage by conversation and model",
+        "models": "Usage by model", "sources": "Check local sources and remote connections",
+        "accounts": "Account plans and quota windows", "scan": "Refresh usage and quota immediately",
+        "watch": "Follow automatically refreshed usage and quotas",
+    }.items():
+        node = sub.add_parser(command, help=description, description=description)
+        query_options(node)
+        if command == "watch":
+            node.add_argument("--every", type=int, choices=range(1, 61), default=5, metavar="DISPLAY_SECONDS")
+    cmd = sub.add_parser("settings", help="Show or change shared preferences")
+    cmd.add_argument("--json", action="store_true")
+    prefs = cmd.add_subparsers(dest="setting")
+    for key, values in (("language", ("system", "en", "zh-CN", "english", "simplifiedChinese")),
+                        ("theme", ("system", "light", "dark")), ("menu-bar", ("on", "off")),
+                        ("dock", ("on", "off")), ("price-auto", ("on", "off")),
+                        ("update-auto", ("on", "off")), ("menu-label", ("iconOnly", "tokensToday", "quota")),
+                        ("menu-layout", ("compact", "detailed")), ("menu-measure", ("used", "remaining")),
+                        ("menu-order", ("configured", "mostUsed", "nearestReset", "name"))):
+        option = prefs.add_parser(key, help=f"Set {key}")
+        option.add_argument("value", choices=values)
+    option = prefs.add_parser("polling", help='Set usage or quota interval in minutes, e.g. 4.5 or 4"30')
+    option.add_argument("provider", type=provider)
+    option.add_argument("kind", choices=("usage", "quota"))
+    option.add_argument("minutes", type=duration)
+    option = prefs.add_parser("update-feed", help="Configure an HTTPS update feed")
+    option.add_argument("value")
+    for key, description in (("provider-order", "Set comma-separated display order, or use default"),
+                             ("menu-providers", "Set comma-separated menu providers, all or none")):
+        option = prefs.add_parser(key, help=description)
+        option.add_argument("values", nargs="+")
+    for command, descriptions in (
+        ("remote", {"list": "List saved SSH hosts", "discover": "List OpenSSH config aliases", "add": "Add and deploy an SSH host",
+                    "remove": "Remove a saved SSH host", "install": "Install the collector on an SSH host",
+                    "deploy": "Install the collector on an SSH host",
+                    "scan": "Refresh local and SSH sources", "check": "Check SSH source connectivity"}),
+        ("pricing", {"sources": "Show official pricing sources", "refresh": "Refresh rates from official sources"}),
+        ("updates", {"check": "Check for a newer release", "install": "Install the signed portable update"}),
+    ):
+        parent = sub.add_parser(command, help=f"Manage {command}")
+        children = parent.add_subparsers(dest="action")
+        for action, description in descriptions.items():
+            node = children.add_parser(action, help=description, description=description)
+            node.add_argument("--json", action="store_true")
+            if command == "remote" and action in ("add", "remove", "install", "deploy"):
+                node.add_argument("host")
+            if command == "remote" and action in ("scan", "check"):
+                node.add_argument("--provider", type=provider)
+    node = sub.add_parser("import", help="Import normalized events or a CLI capture")
+    node.add_argument("file", type=Path)
+    node.add_argument("--provider", type=provider)
+    node = sub.add_parser("export", help="Export normalized usage as JSON")
+    node.add_argument("file")
+    query_options(node)
+    node = sub.add_parser("cursor-usage", help="Show separate Cursor dashboard billing totals by UTC day and model")
+    node.add_argument("--days", type=day_count, metavar="N")
+    node.add_argument("--json", action="store_true")
+    node.add_argument("--cached", action="store_true", help="Use the saved account report without a dashboard request")
+    node = sub.add_parser("capture", help="Import structured Cursor or Grok results from stdin")
+    node.add_argument("provider", choices=("cursor", "grok"))
+    sub.add_parser("help", help="Print command help").add_argument("topic", nargs="*")
+    sub.add_parser("version", help="Show the installed version")
+    portable_profiles.add_parsers(sub)
+    return root
+
+
+def set_preferences(store, args, zh):
+    if not args.setting:
+        config = store.settings()
+        if args.json:
+            return show_json(config)
+        print(("语言" if zh else "Language") + " · " + config["language"])
+        print(("主题" if zh else "Theme") + " · " + (config.get("theme") or "system"))
+        for label, key, default in (
+            (("Menu bar", "菜单栏"), "showMenuBar", True), (("Dock", "程序坞"), "showDock", True),
+            (("Automatic pricing refresh", "自动刷新价格"), "refreshPricesAutomatically", True),
+            (("Automatic updates", "自动更新"), "installUpdatesAutomatically", True),
+        ):
+            print(label[zh] + " · " + (("开启" if config.get(key, default) else "关闭") if zh
+                                       else ("On" if config.get(key, default) else "Off")))
+        menu = {**MENU_DEFAULTS, **(config.get("menuBarOptions") or {})}
+        print(("菜单栏布局" if zh else "Menu layout") + " · " + " / ".join(menu[key] for key in MENU_DEFAULTS))
+        for name in display_order(config):
+            p = polling_for(config, name)
+            usage = displayed_duration(p.get("usageSeconds"), zh)
+            quota = displayed_duration(p.get("quotaSeconds"), zh)
+            print(f"{NAMES[name]} · {'用量' if zh else 'Usage'} {usage} · {'配额' if zh else 'Quota'} {quota}")
+        return
+
+    def edit(config):
+        if args.setting == "polling":
+            current = polling_for(config, args.provider)
+            current[args.kind + "Seconds"] = args.minutes
+            config.setdefault("polling", {})[args.provider] = current
+        elif args.setting in ("provider-order", "menu-providers"):
+            if args.values == (["default"] if args.setting == "provider-order" else ["all"]):
+                identifiers = None
+            elif args.setting == "menu-providers" and args.values == ["none"]:
+                identifiers = []
+            else:
+                identifiers = [provider(x.strip()) for item in args.values for x in item.split(",")]
+                if len(set(identifiers)) != len(identifiers):
+                    raise ValueError("Enter each CLI only once")
+            if args.setting == "provider-order":
+                config["providerOrder"] = identifiers
+            else:
+                config["menuBarOptions"] = {**MENU_DEFAULTS, **(config.get("menuBarOptions") or {}),
+                                             "visibleProviders": identifiers}
+        elif args.setting in ("menu-label", "menu-layout", "menu-measure", "menu-order"):
+            key = {"menu-label": "label", "menu-layout": "density", "menu-measure": "measure",
+                   "menu-order": "order"}[args.setting]
+            config["menuBarOptions"] = {**MENU_DEFAULTS, **(config.get("menuBarOptions") or {}), key: args.value}
+        elif args.setting == "language":
+            config["language"] = {"en": "english", "zh-CN": "simplifiedChinese"}.get(args.value, args.value)
+        elif args.setting == "update-feed":
+            if args.value != "off" and not args.value.startswith("https://"):
+                raise ValueError("The update feed must use HTTPS")
+            config["updateManifestURL"] = None if args.value == "off" else args.value
+        elif args.setting == "theme":
+            config["theme"] = args.value
+        else:
+            key = {"menu-bar": "showMenuBar", "dock": "showDock", "price-auto": "refreshPricesAutomatically",
+                   "update-auto": "installUpdatesAutomatically"}[args.setting]
+            config[key] = toggle(args.value)
+
+    saved = store.mutate("settings.json", dict(DEFAULTS), edit)
+    print("设置已保存。" if saved.get("language") == "simplifiedChinese" else "Settings saved.")
+
+
+def print_sources(state, selected, as_json, zh):
+    sources = [value for key, value in state["sources"].items() if not selected or key == selected]
+    if as_json:
+        return show_json({"sources": sources, "remote": state["remoteStatus"]})
+    for source in sources:
+        print(f"{NAMES[source['provider']]} · {source['files']} {'个文件' if zh else 'files'} · "
+              f"{source['events']} {'个事件' if zh else 'events'} · {source['failures']} {'项错误' if zh else 'errors'}")
+        if source.get("note") == agent.CURSOR_IDE_NOTE:
+            print("已读取 Cursor IDE 的会话信息。只有 Cursor 提供该会话的用量时，才显示 Token 计数。"
+                  if zh else agent.CURSOR_IDE_NOTE)
+    for host, status in sorted(state["remoteStatus"].items()):
+        print(f"{safe(host)} · {safe(status)}")
+
+
+def account_rows(state, chosen):
+    values = []
+    for name in PROVIDERS:
+        if chosen and name != chosen:
+            continue
+        existing = state["accounts"].get(name, {})
+        row = {"provider": name, "windows": [], **existing}
+        row["executablePath"] = accounts.find_executable(name)
+        if row.get("checkedAt") is not None:
+            row["checkedAt"] = read_storage_date(row["checkedAt"])
+        row["windows"] = [{**item, "resetsAt": read_storage_date(item.get("resetsAt"))}
+                          for item in row.get("windows", [])]
+        values.append(row)
+    return values
+
+
+def print_accounts(values, as_json):
+    if as_json:
+        return show_json(values)
+    for row in values:
+        plan = [safe(row["planName"])] if row.get("planName") else []
+        print(" · ".join([NAMES[row["provider"]], *plan]))
+        if row.get("executablePath"):
+            print("  " + safe(row["executablePath"]))
+        for window in row["windows"]:
+            print(f"  {safe(window['name'])} · {window['usedPercent']:.2f}% · {window.get('resetsAt') or '—'}")
+        if row.get("message"):
+            print("  " + safe(row["message"]))
+
+
+def version_parts(value):
+    if isinstance(value, str) and re.fullmatch(r"\d+\.\d+\.\d+", value):
+        return tuple(int(part) for part in value.split("."))
+    return ()
+
+
+class ReleaseRedirects(request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not valid_github_url(newurl):
+            raise ValueError("The release redirected to an untrusted host")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def valid_github_url(address):
+    url = parse.urlsplit(address)
+    return url.scheme == "https" and url.hostname in (
+        "api.github.com", "github.com", "objects.githubusercontent.com", "release-assets.githubusercontent.com",
+    ) and not url.username and not url.password
+
+
+def download(address, limit, strict=False):
+    url = parse.urlsplit(address)
+    if url.scheme != "https" or not url.hostname or url.username or url.password or strict and not valid_github_url(address):
+        raise ValueError("The update feed must be an HTTPS URL")
+    opener = request.build_opener(ReleaseRedirects()) if strict else request.build_opener()
+    message = request.Request(address, headers={"User-Agent": "CLI-Token-Usage"})
+    with opener.open(message, timeout=45 if strict else 15) as stream:
+        final = stream.geturl()
+        if not final.startswith("https://") or strict and not valid_github_url(final):
+            raise ValueError("The update was served from an untrusted address")
+        contents = stream.read(limit + 1)
+        if len(contents) > limit:
+            raise ValueError("The update download is larger than expected")
+        return contents
+
+
+def check_update(feed):
+    info = obj_release(json.loads(download(feed, 1_000_000, strict=feed == GITHUB_RELEASE)))
+    if feed == GITHUB_RELEASE:
+        tag = info.get("tag_name")
+        if not isinstance(tag, str) or not tag.startswith("v") or info.get("draft") or info.get("prerelease"):
+            return None
+        release = {"version": tag[1:], "url": f"{GITHUB}/releases/tag/{tag}", "notes": info.get("body"),
+                   "assets": info.get("assets")}
+    else:
+        release = {"version": info.get("version"), "url": info.get("url"), "notes": info.get("notes")}
+        if not isinstance(release["url"], str) or not release["url"].startswith("https://"):
+            raise ValueError("The update feed contains an invalid download URL")
+    if not version_parts(release["version"]):
+        raise ValueError("The update feed contains an invalid version")
+    return release if version_parts(release["version"]) > version_parts(VERSION) else None
+
+
+def obj_release(value):
+    if not isinstance(value, dict):
+        raise ValueError("Invalid release metadata")
+    return value
+
+
+def verified_asset(release, name, maximum):
+    assets = [item for item in release.get("assets") or [] if item.get("name") == name and item.get("state") == "uploaded"]
+    if len(assets) != 1:
+        raise ValueError("This release does not contain a signed portable update")
+    asset = assets[0]
+    digest, size = asset.get("digest"), asset.get("size")
+    if not isinstance(digest, str) or not re.fullmatch(r"sha256:[a-f0-9]{64}", digest) or type(size) is not int or not 0 < size <= maximum:
+        raise ValueError("Invalid release asset metadata")
+    url = f"{GITHUB}/releases/download/v{release['version']}/{name}"
+    data = download(url, size, strict=True)
+    if size != len(data) or f"sha256:{hashlib.sha256(data).hexdigest()}" != digest:
+        raise ValueError("The release asset checksum does not match")
+    return data
+
+
+def openssl():
+    executable = shutil.which("openssl")
+    if executable:
+        return executable
+    if os.name == "nt":
+        for variable in ("ProgramFiles", "ProgramFiles(x86)"):
+            if variable in os.environ:
+                path = Path(os.environ[variable]) / "Git" / "usr" / "bin" / "openssl.exe"
+                if path.is_file():
+                    return str(path)
+    return None
+
+
+def verify_signature(payload, signature, staging, public_key=SIGNING_PUBLIC_KEY):
+    executable = openssl()
+    if executable is None:
+        raise ValueError("Installing updates requires OpenSSL with Ed25519 support (3.0 or later)")
+    signed = base64.b64decode(signature.strip(), validate=True)
+    raw_key = base64.b64decode(public_key, validate=True)
+    if len(signed) != 64 or len(raw_key) != 32:
+        raise ValueError("Invalid release signature")
+    archive = staging / "archive.zip"
+    signature_path = staging / "archive.sig"
+    key_path = staging / "public.der"
+    archive.write_bytes(payload)
+    signature_path.write_bytes(signed)
+    key_path.write_bytes(bytes.fromhex("302a300506032b6570032100") + raw_key)
+    result = subprocess.run(
+        (executable, "pkeyutl", "-verify", "-pubin", "-inkey", str(key_path), "-keyform", "DER", "-rawin",
+         "-in", str(archive), "-sigfile", str(signature_path)),
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10, check=False,
+    )
+    if result.returncode:
+        raise ValueError("The release signature could not be verified with OpenSSL")
+
+
+def install_update(release, store):
+    runtime = Path(__file__).resolve().parent
+    if runtime.name != ".token-usage-runtime" and not (runtime / "token-usage.cmd").is_file():
+        raise ValueError("Run the installed portable token-usage command to install updates")
+    data = verified_asset(release, SERVER_ASSET, 20_000_000)
+    signed = verified_asset(release, SERVER_ASSET + ".sig", 512)
+    with tempfile.TemporaryDirectory(prefix=".update-", dir=runtime) as scratch:
+        staging = Path(scratch)
+        verify_signature(data, signed, staging)
+        with zipfile.ZipFile(io.BytesIO(data)) as archive:
+            for name in RUNTIME_FILES:
+                member = archive.getinfo("Clis-Token-Usage-server/" + name)
+                if not 0 < member.file_size < 2_000_000:
+                    raise ValueError("The signed update does not contain a valid portable runtime")
+                (staging / name).write_bytes(archive.read(member))
+        check = subprocess.run((sys.executable, str(staging / "token_usage.py"), "--version"),
+                               capture_output=True, text=True, timeout=10, check=False)
+        if check.returncode or check.stdout.strip() != "token-usage " + release["version"]:
+            raise ValueError("The signed runtime version does not match the release")
+        with store.lock():
+            for name in RUNTIME_FILES:
+                (staging / ("old-" + name)).write_bytes((runtime / name).read_bytes())
+            changed = []
+            try:
+                for name in RUNTIME_FILES:
+                    os.replace(staging / name, runtime / name)
+                    changed.append(name)
+            except OSError:
+                for name in changed:
+                    os.replace(staging / ("old-" + name), runtime / name)
+                raise
+
+
+def show_cursor_dashboard(store, args, zh):
+    state = store.observations()
+    report, message = state.get("cursorAccountUsage"), state.get("cursorAccountUsageMessage")
+    if not args.cached:
+        fresh, message = accounts.cursor_dashboard(os.environ)
+        if fresh is not None:
+            report = fresh
+
+        def edit(observations):
+            if fresh is not None:
+                observations["cursorAccountUsage"] = fresh
+            observations["cursorAccountUsageMessage"] = message
+
+        store.mutate("observations.json", {}, edit)
+    output = {}
+    if report is not None:
+        start = read_storage_date(report.get("startAt"))
+        fetched = read_storage_date(report.get("fetchedAt"))
+        since = (dt.datetime.now(dt.timezone.utc).date() - dt.timedelta(days=args.days - 1)).isoformat() if args.days else None
+        rows = []
+        for bucket in report.get("buckets") or []:
+            day = read_storage_date(bucket.get("day"))
+            if day and (since is None or day[:10] >= since):
+                rows.append({**bucket, "day": day})
+        output["report"] = {"startAt": start, "fetchedAt": fetched, "buckets": rows}
+    if message:
+        output["message"] = message
+    if args.json:
+        return show_json(output)
+    print("Cursor 账户活动" if zh else "Cursor account activity")
+    if report is not None:
+        print(("更新于" if zh else "Updated") + " · " + (fetched or "—"))
+        sources = {"ide": "IDE", "cli": "CLI", "cloud": "云端" if zh else "Cloud"}
+        for row in rows:
+            amount = record_total(row["tokens"])
+            values = [row["day"][:10], row.get("model") or ("未知模型" if zh else "Unknown model"),
+                      sources.get(row.get("source"), "来源未知（全账户）" if zh else "Source unknown (account-wide)"),
+                      f"{amount:,}" if amount is not None else "—"]
+            print("  " + " · ".join(map(safe, values)))
+    if message:
+        localized = {
+            "Sign in to Cursor to load dashboard token usage.": "设置 CURSOR_USAGE_COOKIE 后可读取 Cursor 账户用量。",
+            "Cursor dashboard token usage is temporarily unavailable.": "暂时无法读取 Cursor 账户面板的 Token 用量。",
+            "Cursor dashboard returned an incomplete usage history.": "Cursor 账户面板返回的用量记录不完整。",
+        }
+        print(safe(localized.get(message, message) if zh else message))
+
+
+def run(root, store, args):
+    config = store.settings()
+    zh = config["language"] == "simplifiedChinese" or (config["language"] == "system" and
+                                                         os.environ.get("LANG", "").lower().startswith("zh_cn"))
+    collector = Collector(store)
+    command = args.command
+    if command in ("account", "plan"):
+        def check_quota(provider_id, output_json):
+            state = collector.tick(selector=provider_id, mode="quota", force=True)
+            print_accounts(account_rows(state, provider_id), output_json)
+
+        return portable_profiles.run(args, store, Store(store.root / "Credentials"), zh, check_quota=check_quota)
+    if command == "version":
+        print(f"token-usage {VERSION}")
+    elif command == "help":
+        root.parse_args([*args.topic, "--help"])
+    elif command == "settings":
+        set_preferences(store, args, zh)
+    elif command == "cursor-usage":
+        show_cursor_dashboard(store, args, zh)
+    elif command in ("overview", "sessions", "models", "scan", "watch", "sources", "accounts", "export"):
+        mode = "quota" if command == "accounts" else "all" if command in ("scan", "watch") else "usage"
+        while True:
+            state = store.observations() if args.cached else collector.tick(
+                selector=args.provider, mode=mode, force=command in ("scan", "sources", "accounts"))
+            if command == "sources":
+                return print_sources(state, args.provider, args.json, zh)
+            if command == "accounts":
+                return print_accounts(account_rows(state, args.provider), args.json)
+            inventory = []
+            if command == "sessions":
+                for stored in state.get("inventory") or []:
+                    row = {key: value for key, value in stored.items() if value is not None}
+                    if row.get("provider") in PROVIDERS and isinstance(row.get("conversationID"), str):
+                        date = read_storage_date(row.get("timestamp"))
+                        if date:
+                            row["timestamp"] = date
+                        inventory.append(row)
+            metadata = {conversation_key(row): {key: row[key] for key in ("title", "project", "source") if key in row}
+                        for row in inventory}
+            rows = list(select(({**metadata.get(conversation_key(row), {}), **row} for row in records(store)), args))
+            if command == "export":
+                if args.file == "-":
+                    return show_json(rows)
+                Path(args.file).write_text(json.dumps(rows, ensure_ascii=True, indent=2) + "\n", encoding="utf-8")
+                print(f"{len(rows)} {'条用量记录已导出' if zh else 'usage records exported'}")
+                return
+            inventory = [] if args.model else list(select(inventory, args))
+            report = build_report(command, rows, store.read("prices.json", {}), display_order(config), inventory)
+            if command == "watch":
+                report["accounts"] = account_rows(state, args.provider)
+                report["remote"] = state["remoteStatus"]
+            if args.json:
+                show_json(report, compact=command == "watch")
+            else:
+                print_report(command if command in ("sessions", "models") else "overview", report, zh)
+            if command != "watch":
+                break
+            time.sleep(args.every)
+    elif command in ("import", "capture"):
+        if command == "capture":
+            with tempfile.TemporaryDirectory(prefix="token-usage-capture-") as folder:
+                path = Path(folder) / f"{Path(folder).name}.jsonl"
+                with path.open("wb") as stream:
+                    shutil.copyfileobj(sys.stdin.buffer, stream)
+                incoming = read_import(path, args.provider)
+        else:
+            incoming = read_import(args.file, args.provider)
+        if not incoming:
+            raise ValueError("No attributable usage records were found")
+        count = merge(store, incoming)
+        print(f"{count} {'条用量记录已更新' if zh else 'usage records updated'}")
+    elif command == "remote":
+        action = args.action or "list"
+        output_json = getattr(args, "json", False)
+        if action in ("list", "discover"):
+            values = ssh_hosts() if action == "discover" else [row["destination"] for row in config["remoteHosts"]]
+            if output_json:
+                return show_json(values)
+            for item in values:
+                print(item)
+        elif action in ("add", "remove", "install", "deploy"):
+            host = args.host.strip()
+            if not DESTINATION.fullmatch(host):
+                raise ValueError("Enter an SSH alias or user@host")
+            if action in ("add", "install", "deploy"):
+                ssh_runner(host)
+            if action in ("add", "remove"):
+                def edit(settings):
+                    hosts = [value for value in settings.get("remoteHosts", []) if value["destination"] != host]
+                    if action == "add":
+                        hosts.append({"destination": host})
+                    settings["remoteHosts"] = hosts
+                store.mutate("settings.json", dict(DEFAULTS), edit)
+            print(("SSH 主机已更新" if zh else "SSH host updated") + " · " + host)
+        else:
+            print_sources(collector.tick(args.provider, force=True), args.provider, output_json, zh)
+    elif command == "pricing":
+        prices = accounts.refresh_prices(store, REFERENCE) if args.action == "refresh" else store.read("prices.json", {})
+        if getattr(args, "json", False):
+            return show_json(prices or {"sources": accounts.PRICE_SOURCES})
+        for source in prices.get("sources", accounts.PRICE_SOURCES):
+            print(f"{source['name']} · {source['url']} · {len(source.get('rates', []))} {'个价格条目' if zh else 'rates'}")
+            if source.get("message"):
+                print("  " + safe(source["message"]))
+    elif command == "updates":
+        install = args.action == "install"
+        result = check_update(GITHUB_RELEASE if install else config.get("updateManifestURL") or GITHUB_RELEASE)
+        if result and install:
+            install_update(result, store)
+            print(("已安装更新" if zh else "Update installed") + " · " + result["version"])
+            return
+        if result:
+            result.pop("assets", None)
+        if getattr(args, "json", False):
+            return show_json(result)
+        if result:
+            print(f"{'有可用更新' if zh else 'Update available'} · {safe(result['version'])} · {safe(result['url'])}")
+        else:
+            print("当前已是最新版本。" if zh else "You're using the latest version.")
+
+
+def main():
+    parser = argument_parser()
+    args = sys.argv[1:] or ["overview"]
+    if args[0] in {"--provider", "--days", "--model", "--search", "--session", "--json", "--cached"}:
+        args.insert(0, "overview")
+    parsed = parser.parse_args(args)
+    try:
+        run(parser, Store(data_root()), parsed)
+    except KeyboardInterrupt:
+        return 130
+    except (ValueError, OSError, KeyError, zipfile.BadZipFile, subprocess.SubprocessError, argparse.ArgumentTypeError) as error:
+        print(f"Error · {safe(error)}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
