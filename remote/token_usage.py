@@ -1315,6 +1315,21 @@ def print_sources(state, selected, as_json, zh, store=None, show_all=False, sear
         elif source.get("note") == agent.CURSOR_HOOK_NOTE:
             print("  " + ("读取 Cursor 桌面端钩子记录的每轮用量。子智能体用量和自动路由的实际模型可能缺失。"
                   if zh else agent.CURSOR_HOOK_NOTE))
+        elif source["provider"] in ("trae", "trae-cn") and source.get("note"):
+            note = source["note"]
+            localized = {
+                "Import an authorized usage export with explicit conversation, model, and token fields.": "请导入含有对话、模型及 Token 计数的用量文件。",
+                "Rows without a vendor conversation ID are omitted from conversation usage.": "只有含服务商对话 ID 的记录才会计入对话用量。",
+                "Read-only SQLCipher usage for the explicitly configured TRAE database.": "已从指定的 TRAE 数据库以只读方式获取用量。",
+                "The TRAE database could not be read with the supplied key and SQLCipher 4 runtime.": "无法读取 TRAE 数据库，请检查提供的密钥和 SQLCipher 4 运行环境。",
+                "A compatible TRAE database requires an explicit SQLCipher key and SQLCipher 4 runtime.": "读取此 TRAE 数据库需要提供密钥并安装 SQLCipher 4。",
+                "TRAE Enterprise API usage for the explicitly selected Work member.": "通过 TRAE 企业接口读取所选 Work 成员的用量。",
+                "TRAE Enterprise usage could not be read. Check the scoped access token and member ID.": "无法读取 TRAE 企业用量，请检查访问令牌的权限和成员 ID。",
+                "Kiro usage does not report exact token counts with conversation identifiers in this version.": "此版本的 Kiro 未提供可关联到对话 ID 的精确 Token 计数。",
+                "Could not read the configured usage source.": "无法读取指定的用量来源。",
+                "The source reader is unavailable.": "用量采集器不可用。",
+            }
+            print("  " + safe(localized.get(note, note) if zh else note))
     for host, status in sorted(state["remoteStatus"].items()):
         print(f"{safe(host)} · {safe(status)}")
 
