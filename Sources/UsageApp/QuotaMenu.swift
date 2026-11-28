@@ -20,11 +20,12 @@ struct QuotaMenu: View {
     private var tab: MenuBarTab { settings.showsPlanQuota ? settings.preferredTab : .tokens }
 
     var body: some View {
+        let host = settings.tokenUsageHost
         VStack(spacing: 0) {
-            header
+            header(host: host)
             Divider()
-            TimelineView(.periodic(from: .now, by: 60)) { context in
-                if tab == .plans {
+            if tab == .plans {
+                TimelineView(.periodic(from: .now, by: 60)) { context in
                     let groups = QuotaMenuData.groups(snapshot: model.snapshot, settings: model.settings, now: context.date)
                     Group {
                         if groups.isEmpty {
@@ -36,9 +37,12 @@ struct QuotaMenu: View {
                     .onChange(of: groups.flatMap(\.rows).map(\.id)) { _, ids in
                         if let selection, !ids.contains(selection) { closeDetails() }
                     }
-                } else {
-                    MenuTokensDashboard(model: model, now: context.date, origin: tokenHost)
                 }
+            } else {
+                TimelineView(.periodic(from: .now, by: 60)) { context in
+                    MenuTokensDashboard(model: model, now: context.date, origin: host)
+                }
+                .id(host)
             }
             Divider()
             commands
@@ -60,7 +64,7 @@ struct QuotaMenu: View {
         }
     }
 
-    private var header: some View {
+    private func header(host: UsageOrigin) -> some View {
         VStack(alignment: .leading, spacing: 9) {
             HStack(spacing: 9) {
                 Image(systemName: tab == .plans ? "gauge.with.dots.needle.50percent" : "chart.bar.xaxis")
@@ -70,7 +74,7 @@ struct QuotaMenu: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(tab == .plans ? l.text("Account quota", "账户配额") : l.text("Token usage", "Token 用量"))
                         .font(.headline)
-                    Text(tab == .plans ? todayUsage : tokenHost.title(l))
+                    Text(tab == .plans ? todayUsage : host.title(l))
                         .font(.caption2).foregroundStyle(.secondary).lineLimit(1)
                 }
                 Spacer(minLength: 6)
@@ -81,7 +85,7 @@ struct QuotaMenu: View {
                 .disabled(model.isSyncing || model.isRefreshing)
                 .help(l.text("Refresh usage and quota", "刷新用量与配额"))
                 .accessibilityLabel(l.text("Refresh usage and quota", "刷新用量与配额"))
-                displayOptions
+                displayOptions(host: host)
                 Button { openSettings(.menuBar) } label: { Image(systemName: "gearshape") }
                     .buttonStyle(.borderless)
                     .accessibilityLabel(l.text("Menu bar settings", "菜单栏设置"))
@@ -101,11 +105,7 @@ struct QuotaMenu: View {
         .padding(.vertical, 10)
     }
 
-    private var tokenHost: UsageOrigin {
-        settings.tokenUsageHost.available(in: model.snapshot.remoteOrigins)
-    }
-
-    private var displayOptions: some View {
+    private func displayOptions(host: UsageOrigin) -> some View {
         let title = tab == .plans ? l.text("Plan display options", "配额显示选项") : l.text("Token display options", "用量显示选项")
         return Menu {
             if tab == .plans {
@@ -118,7 +118,19 @@ struct QuotaMenu: View {
                 Divider()
                 Button(l.text("Manage accounts", "管理账户")) { openSettings(.accounts) }
             } else {
-                MenuTokenHostPicker(model: model)
+                Section(l.text("Host", "主机")) {
+                    ForEach(model.menuTokenHosts, id: \.self) { origin in
+                        Button {
+                            model.modifySettings { $0.menuBar.tokenUsageHost = origin }
+                        } label: {
+                            if origin == host {
+                                Label(origin.title(l), systemImage: "checkmark")
+                            } else {
+                                Text(origin.title(l))
+                            }
+                        }
+                    }
+                }
             }
         } label: {
             Label(title, systemImage: "slider.horizontal.3").labelStyle(.iconOnly)

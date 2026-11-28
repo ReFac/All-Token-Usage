@@ -7,8 +7,7 @@ struct MenuTokensDashboard: View {
     let origin: UsageOrigin
 
     @Environment(\.appPalette) private var palette
-    @State private var analytics: MenuTokenAnalytics?
-    @State private var lastBuild: BuildKey?
+    @State private var build: (key: BuildKey, analytics: MenuTokenAnalytics)?
 
     private var l: AppLanguage { model.language }
     private var settings: MenuBarPreferences { model.settings.menuBar }
@@ -34,7 +33,8 @@ struct MenuTokensDashboard: View {
                     .font(.caption).foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(13)
-            } else if let analytics, lastBuild?.origin == origin {
+            } else if let build, build.key.origin == origin {
+                let analytics = build.analytics
                 let count = min(4, analytics.models[settings.tokenTrendRange]?.count ?? 0)
                 let height = 18 + (shown.cards ? 65 : 0) + (shown.heatmap ? 132 : 0)
                     + (shown.trend ? 127 : 0) + (shown.models ? 40 + 25 * count : 0)
@@ -48,7 +48,7 @@ struct MenuTokensDashboard: View {
             }
         }
         .task(id: key) {
-            guard lastBuild != key, enabled else { return }
+            guard build?.key != key, enabled else { return }
             let snapshot = activeSnapshot()
             let work = Task.detached(priority: .utility) {
                 MenuTokenAnalytics(snapshot: snapshot, now: now, calendar: calendar, origin: key.origin)
@@ -59,8 +59,7 @@ struct MenuTokensDashboard: View {
                 work.cancel()
             }
             guard !Task.isCancelled else { return }
-            analytics = result
-            lastBuild = key
+            build = (key, result)
         }
     }
 
@@ -230,26 +229,30 @@ private struct MenuTokenHeatmap: View {
         VStack(alignment: .leading, spacing: 3) {
             GeometryReader { proxy in
                 let grid = DayGrid(size: proxy.size, days: days, calendar: calendar)
-                Canvas { context, _ in
+                Canvas { context, size in
                     let maximum = Double(max(1, days.compactMap(\.tokens).max() ?? 1))
                     var lastMonth: Int?
                     var nextLabel = 0.0
                     for (offset, point) in days.enumerated() {
                         let rect = grid.rect(for: offset)
                         let month = calendar.component(.month, from: point.date)
-                        if lastMonth != month && rect.minX >= nextLabel {
-                            let name = point.date.formatted(.dateTime.month(.abbreviated).locale(language.locale))
-                            context.draw(Text(name).font(.system(size: 8)).foregroundStyle(.secondary),
-                                         at: CGPoint(x: rect.minX, y: 0), anchor: .topLeading)
+                        if lastMonth != month {
                             lastMonth = month
-                            nextLabel = rect.minX + 27
+                            let name = point.date.formatted(.dateTime.month(.abbreviated).locale(language.locale))
+                            let caption = context.resolve(Text(name).font(.system(size: 8)).foregroundStyle(.secondary))
+                            let width = caption.measure(in: size).width
+                            let x = min(rect.minX, max(0, size.width - width))
+                            if x >= nextLabel {
+                                context.draw(caption, at: CGPoint(x: x, y: 0), anchor: .topLeading)
+                                nextLabel = x + width + 3
+                            }
                         }
                         let fill = point.hasEvents
                             ? palette.accent.opacity(0.23 + 0.77 * pow(Double(point.tokens ?? 0) / maximum, 0.46))
                             : palette.border.opacity(0.6)
                         let tile = Path(roundedRect: rect, cornerRadius: 1.7)
                         context.fill(tile, with: .color(fill))
-                        if offset == index { context.stroke(tile, with: .color(palette.accent), lineWidth: 1) }
+                        if offset == index { context.stroke(tile, with: .color(.primary.opacity(0.55)), lineWidth: 0.8) }
                     }
                 }
                 .contentShape(Rectangle())
@@ -274,6 +277,7 @@ private struct MenuTokenHeatmap: View {
             }
         }
         .focusable()
+        .focusEffectDisabled()
         .onKeyPress(.leftArrow) { move(by: -1); return .handled }
         .onKeyPress(.rightArrow) { move(by: 1); return .handled }
         .accessibilityElement(children: .ignore)
@@ -308,7 +312,7 @@ private struct MenuTokenHeatmap: View {
     }
 
     private struct DayGrid {
-        let cell: CGFloat
+        let geometry: ActivityCalendarGeometry
         let weekdayOffset: Int
         let count: Int
         private let gap: CGFloat = 2
@@ -318,25 +322,19 @@ private struct MenuTokenHeatmap: View {
             let weekday = days.first.map { calendar.component(.weekday, from: $0.date) } ?? calendar.firstWeekday
             weekdayOffset = (weekday - calendar.firstWeekday + 7) % 7
             count = days.count
-            let columns = CGFloat(max(1, (days.count + weekdayOffset + 6) / 7))
-            cell = max(1, min((size.width - (columns - 1) * gap) / columns, (size.height - top - 6 * gap) / 7))
+            geometry = ActivityCalendarGeometry(width: size.width, weeks: (count + weekdayOffset + 6) / 7,
+                                                headerHeight: top, rowHeight: max(1, (size.height - top - 6 * gap) / 7),
+                                                rowGap: gap, maximumColumnGap: gap)
         }
 
         func rect(for index: Int) -> CGRect {
-            let offset = index + weekdayOffset
-            let x = CGFloat(offset / 7) * (cell + gap)
-            let y = top + CGFloat(offset % 7) * (cell + gap)
-            return CGRect(x: x, y: y, width: cell, height: cell)
+            geometry.frame(at: index + weekdayOffset)
         }
 
         func index(at point: CGPoint) -> Int? {
-            guard point.x >= 0, point.y >= top else { return nil }
-            let row = Int((point.y - top) / (cell + gap))
-            guard row < 7 else { return nil }
-            let column = Int(point.x / (cell + gap))
-            let index = column * 7 + row - weekdayOffset
-            guard (0..<count).contains(index), rect(for: index).contains(point) else { return nil }
-            return index
+            guard let offset = geometry.index(at: point) else { return nil }
+            let index = offset - weekdayOffset
+            return (0..<count).contains(index) ? index : nil
         }
     }
 }

@@ -19,17 +19,28 @@ struct ProviderMoveActions: View {
     let provider: Provider
     let peers: [Provider]
     let model: UsageAppModel
+    var preserveHidden = false
 
     var body: some View {
         let index = peers.firstIndex(of: provider)
         Button(model.language.text("Move earlier", "向前移动"), systemImage: "arrow.up") {
-            if let index, index > 0 { moveProvider(provider, to: peers[index - 1], model: model) }
+            if let index, index > 0 { move(from: index, to: index - 1) }
         }
         .disabled(index == nil || index == peers.startIndex)
         Button(model.language.text("Move later", "向后移动"), systemImage: "arrow.down") {
-            if let index, index + 1 < peers.count { moveProvider(provider, to: peers[index + 1], model: model) }
+            if let index, index + 1 < peers.count { move(from: index, to: index + 1) }
         }
         .disabled(index == nil || index == peers.indices.last)
+    }
+
+    private func move(from: Int, to: Int) {
+        if preserveHidden {
+            var order = peers
+            order.swapAt(from, to)
+            model.modifySettings { $0.applyVisibleProviderOrder(order) }
+        } else {
+            moveProvider(provider, to: peers[to], model: model)
+        }
     }
 }
 

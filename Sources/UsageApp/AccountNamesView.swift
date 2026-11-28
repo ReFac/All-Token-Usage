@@ -5,10 +5,13 @@ struct AccountNamesView: View {
     let model: UsageAppModel
     let provider: Provider
     var excluding: Set<String> = []
+    var matchingAccountIDs: Set<String>?
 
     var body: some View {
         if model.snapshot.showsAccountNames(for: provider) {
-            let people = (model.snapshot.accountIdentities[provider] ?? []).filter { !excluding.contains($0.id) }
+            let people = (model.snapshot.accountIdentities[provider] ?? []).filter {
+                !excluding.contains($0.id) && matchingAccountIDs?.contains($0.id) != false
+            }
             if !people.isEmpty {
                 VStack(alignment: .leading, spacing: 6) {
                     ForEach(people) { account in

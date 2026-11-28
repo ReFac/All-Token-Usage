@@ -31,7 +31,7 @@ import Testing
     #expect(today.cost.estimatedUSD == 0)
     #expect(week.total.sum == 200)
     #expect(week.cost.estimatedUSD == 1)
-    #expect(details.activity.count == 182)
+    #expect(details.activity.count == 365)
     #expect(details.activity.last?.tokens == 110)
     #expect(details.activity.dropLast().last?.tokens == 90)
     #expect(details.trends[.day]?.count == 24)
@@ -88,6 +88,39 @@ import Testing
     #expect(remote.activity.compactMap(\.tokens) == [50])
     #expect(remote.trends.values.allSatisfy { $0.compactMap(\.tokens) == [50] })
     #expect(remote.models.values.allSatisfy { $0.map(\.name) == ["ssh-model"] && $0.first?.share == 1 })
+
+    let empty = MenuTokenAnalytics(snapshot: snapshot, now: now, calendar: calendar, origin: .remote("empty-build"))
+    #expect(empty.cards.values.allSatisfy { $0.total.knownEvents == 0 && $0.cost.pricedEvents == 0 })
+    #expect(empty.activity.count == all.activity.count)
+    #expect(empty.activity.allSatisfy { !$0.hasEvents })
+    #expect(empty.trends.values.allSatisfy { $0.allSatisfy { !$0.hasEvents } })
+    #expect(empty.models.isEmpty)
+}
+
+@Test func menuActivityIncludesAnEntireLeapYearThroughToday() throws {
+    var calendar = Calendar(identifier: .gregorian)
+    calendar.timeZone = .gmt
+    let formatter = ISO8601DateFormatter()
+    let now = try #require(formatter.date(from: "2024-02-29T18:00:00Z"))
+    let first = try #require(formatter.date(from: "2023-03-01T00:00:00Z"))
+    let today = calendar.startOfDay(for: now)
+    var snapshot = UsageSnapshot()
+    snapshot.records = [
+        UsageRecord(provider: .codex, conversationID: "old", eventID: "old", model: "fixture",
+                    timestamp: first.addingTimeInterval(-1), tokens: TokenCounts(total: 10)),
+        UsageRecord(provider: .codex, conversationID: "first", eventID: "first", model: "fixture",
+                    timestamp: first, tokens: TokenCounts(total: 20)),
+        UsageRecord(provider: .codex, conversationID: "today", eventID: "today", model: "fixture",
+                    timestamp: today, tokens: TokenCounts(total: 30)),
+    ]
+    let analytics = MenuTokenAnalytics(snapshot: snapshot, now: now, calendar: calendar)
+    #expect(analytics.activity.count == 366)
+    #expect(analytics.activity.first?.date == first && analytics.activity.first?.tokens == 20)
+    #expect(analytics.activity.last?.date == today && analytics.activity.last?.tokens == 30)
+    #expect(analytics.activity.compactMap(\.tokens) == [20, 30])
+    let previous = try #require(calendar.date(byAdding: .day, value: -1, to: now))
+    let withoutLeapDay = MenuTokenAnalytics(snapshot: snapshot, now: previous, calendar: calendar)
+    #expect(withoutLeapDay.activity.count == 365)
 }
 
 @Test func menuOrderAndTokenSectionsStayIndependentOfDashboardPreferences() throws {

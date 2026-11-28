@@ -6,6 +6,12 @@ public struct UsageTimeGrouping: Sendable {
     public let domain: DateInterval
     private let calendar: Calendar
 
+    public static func activityYearStart(through end: Date, calendar: Calendar = .current) -> Date {
+        let lastDay = calendar.startOfDay(for: end)
+        guard let anniversary = calendar.date(byAdding: .year, value: -1, to: lastDay) else { return lastDay }
+        return calendar.date(byAdding: .day, value: 1, to: anniversary) ?? anniversary
+    }
+
     public init(timestamps: [Date], start: Date? = nil, end: Date, calendar: Calendar = .current) {
         self.calendar = calendar
         let finalDay = calendar.dateInterval(of: .day, for: end)

@@ -513,20 +513,26 @@ final class UsageAppModel {
         }
     }
 
-    @ObservationIgnored private var cachedStatusCosts: [Bool: (revision: Int, day: Date, cost: CostSummary)] = [:]
+    var menuTokenHosts: [UsageOrigin] {
+        var hosts = Set(snapshot.remoteOrigins)
+        if case .remote(let host) = settings.menuBar.tokenUsageHost { hosts.insert(host) }
+        return [.all, .local] + hosts.sorted().map(UsageOrigin.remote)
+    }
 
-    func statusCost(allTime: Bool) -> CostSummary {
+    @ObservationIgnored private var cachedStatusCosts: [Bool: (revision: Int, day: Date, origin: UsageOrigin, cost: CostSummary)] = [:]
+
+    func statusCost(allTime: Bool, origin: UsageOrigin) -> CostSummary {
         let calendar = Calendar.current
         let day = calendar.startOfDay(for: Date())
-        if let cached = cachedStatusCosts[allTime], cached.revision == tokenMenuRevision, cached.day == day {
+        if let cached = cachedStatusCosts[allTime], cached.revision == tokenMenuRevision, cached.day == day, cached.origin == origin {
             return cached.cost
         }
         let removed = Set(Provider.allCases.filter { settings.sourcePreference(for: $0).mode == .removed })
         let rows = snapshot.records.filter {
-            !removed.contains($0.provider) && (allTime || $0.timestamp.map(calendar.isDateInToday) == true)
+            origin.includes($0) && !removed.contains($0.provider) && (allTime || $0.timestamp.map(calendar.isDateInToday) == true)
         }
         let cost = UsageSummary(rows, pricing: snapshot.pricing).cost
-        cachedStatusCosts[allTime] = (tokenMenuRevision, day, cost)
+        cachedStatusCosts[allTime] = (tokenMenuRevision, day, origin, cost)
         return cost
     }
 

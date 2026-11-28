@@ -7,12 +7,17 @@ struct SourcesView: View {
     @State private var showAll = false
     @State private var search = ""
     @State private var editing: Provider?
+    @State private var drag: SourceCardDrag?
+    @State private var cardFrames: [Provider: CGRect] = [:]
+    @Namespace private var cardsSpace
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var l: AppLanguage { model.language }
 
     var body: some View {
         let detected = model.snapshot.detectedSources()
         let active = Set(model.settings.activeSources(in: model.snapshot))
+        let cardsSpace = cardsSpace
         let query = search.trimmingCharacters(in: .whitespacesAndNewlines)
         let providers = model.settings.orderedProviders.filter {
             (showAll || !query.isEmpty || active.contains($0)) && SourceCatalog.matches($0, query: query)
@@ -64,13 +69,46 @@ struct SourcesView: View {
                     }
                     .frame(maxWidth: .infinity)
                 } else {
-                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 282), spacing: 12, alignment: .top)], spacing: 12) {
-                        ForEach(providers) { provider in
+                    AdaptiveCardColumns(minimumCardWidth: 282) {
+                        ForEach(drag?.order ?? providers) { provider in
                             SourceCard(model: model, provider: provider, peers: providers, detected: detected.contains(provider), active: active.contains(provider),
-                                       saved: saved[provider, default: 0], editPath: { editing = provider }, change: { change(provider, to: $0, path: $1) },
+                                       saved: saved[provider, default: 0], reorderHandle: { session in handleDrag(session, provider: provider, visible: providers) },
+                                       editPath: { editing = provider }, change: { change(provider, to: $0, path: $1) },
                                        restore: { model.modifySettings { $0.restoreSource(provider) } })
-                                .providerOrderTarget(provider, peers: providers, model: model)
-                                .contextMenu { ProviderMoveActions(provider: provider, peers: providers, model: model) }
+                                .opacity(drag?.provider == provider ? 0.55 : 1)
+                                .onGeometryChange(for: CGRect.self) { proxy in
+                                    proxy.frame(in: .named(cardsSpace))
+                                } action: { frame in cardFrames[provider] = frame }
+                                .contextMenu { ProviderMoveActions(provider: provider, peers: providers, model: model, preserveHidden: true) }
+                        }
+                    }
+                    .coordinateSpace(name: cardsSpace)
+                    .contentShape(Rectangle())
+                    .dropDestination(for: String.self, isEnabled: providers.count > 1) { items, session in
+                        guard session.localSession != nil, items.count == 1,
+                              var drag, items.first == Self.dragPayload(drag.provider), drag.baseOrder == providers
+                        else { return }
+                        if let target = providers.first(where: { cardFrames[$0]?.contains(session.location) == true }) {
+                            _ = drag.hover(over: target, at: session.location)
+                        }
+                        model.modifySettings { $0.applyVisibleProviderOrder(drag.order) }
+                        self.drag = nil
+                    }
+                    .dropConfiguration { session in
+                        DropConfiguration(operation: drag != nil && session.localSession != nil && session.itemsCount == 1 ? .move : .cancel)
+                    }
+                    .onDropSessionUpdated { session in
+                        guard session.localSession != nil, var drag, drag.baseOrder == providers else { return }
+                        switch session.phase {
+                        case .entering, .active:
+                            guard let target = providers.first(where: { cardFrames[$0]?.contains(session.location) == true }),
+                                  drag.hover(over: target, at: session.location) else { return }
+                            withAnimation(reorderAnimation) { self.drag = drag }
+                        case .exiting:
+                            drag.restore()
+                            withAnimation(reorderAnimation) { self.drag = drag }
+                        default:
+                            break
                         }
                     }
                 }
@@ -79,6 +117,7 @@ struct SourcesView: View {
             .frame(maxWidth: 1200)
             .frame(maxWidth: .infinity)
         }
+        .onChange(of: providers) { drag = nil }
         .sheet(item: $editing) { provider in
             SourcePathSheet(provider: provider, initialPath: model.settings.sourcePreference(for: provider).path ?? "", language: l) { path in
                 let preference = model.settings.sourcePreference(for: provider)
@@ -86,6 +125,44 @@ struct SourcesView: View {
                 return change(provider, to: mode, path: path)
             }
         }
+    }
+
+    private var reorderAnimation: Animation? { reduceMotion ? nil : .easeInOut(duration: 0.17) }
+
+    fileprivate static func dragPayload(_ provider: Provider) -> String {
+        "clis-token-usage/source-card/" + provider.rawValue
+    }
+
+    private func handleDrag(_ session: DragSession, provider: Provider, visible: [Provider]) {
+        switch session.phase {
+        case .initial, .active:
+            guard visible.count > 1, drag?.id != session.id else { return }
+            drag = SourceCardDrag(id: session.id, provider: provider, baseOrder: visible)
+        case .ended(let operation):
+            let id = session.id
+            if operation == .move {
+                // The destination may still be resolving its payload, or the
+                // gesture may have been accepted by an unrelated destination.
+                Task { @MainActor in
+                    try? await Task.sleep(for: .milliseconds(600))
+                    clearDrag(id)
+                }
+            } else {
+                clearDrag(id)
+            }
+        case .dataTransferCompleted:
+            let id = session.id
+            Task { @MainActor in
+                await Task.yield()
+                clearDrag(id)
+            }
+        @unknown default:
+            clearDrag(session.id)
+        }
+    }
+
+    private func clearDrag(_ id: DragSession.ID) {
+        if drag?.id == id { withAnimation(reorderAnimation) { drag = nil } }
     }
 
     @discardableResult
@@ -101,6 +178,38 @@ struct SourcesView: View {
     }
 }
 
+private struct SourceCardDrag {
+    let id: DragSession.ID
+    let provider: Provider
+    let baseOrder: [Provider]
+    private(set) var order: [Provider]
+    private var lastMove: CGPoint?
+
+    init(id: DragSession.ID, provider: Provider, baseOrder: [Provider]) {
+        self.id = id
+        self.provider = provider
+        self.baseOrder = baseOrder
+        order = baseOrder
+    }
+
+    mutating func hover(over target: Provider, at point: CGPoint) -> Bool {
+        // Cards move beneath the pointer during the animation. Wait for actual
+        // pointer movement before making another change to the draft.
+        if let lastMove, hypot(point.x - lastMove.x, point.y - lastMove.y) < 4 { return false }
+        guard provider != target, let from = order.firstIndex(of: provider),
+              let to = order.firstIndex(of: target) else { return false }
+        order.remove(at: from)
+        order.insert(provider, at: to)
+        lastMove = point
+        return true
+    }
+
+    mutating func restore() {
+        order = baseOrder
+        lastMove = nil
+    }
+}
+
 private struct SourceCard: View {
     let model: UsageAppModel
     let provider: Provider
@@ -108,6 +217,7 @@ private struct SourceCard: View {
     let detected: Bool
     let active: Bool
     let saved: Int
+    let reorderHandle: (DragSession) -> Void
     let editPath: () -> Void
     let change: (SourceMode, String?) -> Void
     let restore: () -> Void
@@ -136,7 +246,22 @@ private struct SourceCard: View {
                     .disabled(model.isRefreshing)
                 }
                 if active { sourceActions }
-                providerOrderGrip(provider, language: l)
+                if peers.count > 1 {
+                    Image(systemName: "line.3.horizontal")
+                        .font(.caption.weight(.medium)).foregroundStyle(.tertiary)
+                        .padding(4)
+                        .contentShape(Rectangle())
+                        .draggable(SourcesView.dragPayload(provider)) {
+                            Label(provider.name, systemImage: "line.3.horizontal").padding(8)
+                        }
+                        .dragConfiguration(DragConfiguration(
+                            operationsWithinApp: .init(allowCopy: false, allowMove: true),
+                            operationsOutsideApp: .init(allowCopy: false)
+                        ))
+                        .onDragSessionUpdated(reorderHandle)
+                        .help(l.text("Drag to reorder this source", "拖动以重新排序此数据源"))
+                        .accessibilityHidden(true)
+                }
             }
             if active {
                 sourceStatus
@@ -181,7 +306,7 @@ private struct SourceCard: View {
                 Button(l.text("Disable capture hook", "停用采集钩子")) { updateHook("disable") }
             }
             Divider()
-            ProviderMoveActions(provider: provider, peers: peers, model: model)
+            ProviderMoveActions(provider: provider, peers: peers, model: model, preserveHidden: true)
             Divider()
             Button(l.text("Remove source", "移除数据源"), role: .destructive) { change(.removed, nil) }
         } label: {

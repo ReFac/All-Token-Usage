@@ -168,12 +168,11 @@ struct MenuTokenHostPicker: View {
 
     var body: some View {
         let l = model.language
-        let hosts = model.snapshot.remoteOrigins
         Picker(l.text("Host", "主机"), selection: Binding(
-            get: { model.settings.menuBar.tokenUsageHost.available(in: hosts) },
+            get: { model.settings.menuBar.tokenUsageHost },
             set: { value in model.modifySettings { $0.menuBar.tokenUsageHost = value } }
         )) {
-            ForEach([UsageOrigin.all, .local] + hosts.map(UsageOrigin.remote), id: \.self) { origin in
+            ForEach(model.menuTokenHosts, id: \.self) { origin in
                 Text(origin.title(l)).tag(origin)
             }
         }
@@ -200,8 +199,9 @@ struct MenuBarStatusLabel: View {
         case .iconOnly:
             Label(title, systemImage: "chart.bar.xaxis").labelStyle(.iconOnly)
         case .tokensToday:
-            Label(Self.todayTokens(model, compact: true), systemImage: "chart.bar.xaxis")
-                .accessibilityLabel(l.text("Today's tokens", "今日 Token") + " " + Self.todayTokens(model, compact: false))
+            let host = model.settings.menuBar.tokenUsageHost
+            Label(Self.todayTokens(model, compact: true, origin: host), systemImage: "chart.bar.xaxis")
+                .accessibilityLabel(l.text("Today's tokens", "今日 Token") + " " + Self.todayTokens(model, compact: false, origin: host))
         case .spendToday, .spendTotal:
             let allTime = model.settings.menuBar.label == .spendTotal
             if let spend = Self.spend(model, allTime: allTime) {
@@ -236,12 +236,14 @@ struct MenuBarStatusLabel: View {
         return (labels.map(\.0).joined(separator: " · "), labels.map(\.1).joined(separator: ", "))
     }
 
-    static func todayTokens(_ model: UsageAppModel, compact: Bool) -> String {
+    static func todayTokens(_ model: UsageAppModel, compact: Bool, origin: UsageOrigin = .all) -> String {
         let calendar = Calendar.current
         var total: Int64 = 0
         var known = false
         var partial = false
-        for record in model.snapshot.records where record.timestamp.map(calendar.isDateInToday) == true {
+        for record in model.snapshot.records where origin.includes(record)
+            && model.settings.sourcePreference(for: record.provider).mode != .removed
+            && record.timestamp.map(calendar.isDateInToday) == true {
             guard let count = record.tokens.resolvedTotal else {
                 partial = true
                 continue
@@ -257,7 +259,7 @@ struct MenuBarStatusLabel: View {
     }
 
     static func spend(_ model: UsageAppModel, allTime: Bool) -> String? {
-        let estimate = model.statusCost(allTime: allTime)
+        let estimate = model.statusCost(allTime: allTime, origin: model.settings.menuBar.tokenUsageHost)
         guard estimate.pricedEvents > 0 else { return nil }
         let amount = estimate.estimatedUSD.formatted(
             .currency(code: "USD").precision(.fractionLength(2...6)).locale(model.language.locale)

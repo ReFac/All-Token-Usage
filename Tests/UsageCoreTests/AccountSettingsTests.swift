@@ -120,6 +120,15 @@ import Testing
     #expect(restored.menuBar.density == .detailed)
 }
 
+@Test func reorderingVisibleSourcesPreservesHiddenPositions() {
+    var settings = AppSettings()
+    settings.providerOrder = [.codex, .claude, .cursor, .antigravity, .grok]
+    settings.applyVisibleProviderOrder([.grok, .codex, .cursor])
+    #expect(Array(settings.orderedProviders.prefix(5)) == [.grok, .claude, .codex, .antigravity, .cursor])
+    settings.applyVisibleProviderOrder([.codex, .codex])
+    #expect(Array(settings.orderedProviders.prefix(5)) == [.grok, .claude, .codex, .antigravity, .cursor])
+}
+
 @Test func measuredCacheRateUsesOnlyKnownInputAndHitPairs() throws {
     func record(_ id: String, input: Int64?, hits: Int64?) -> UsageRecord {
         UsageRecord(

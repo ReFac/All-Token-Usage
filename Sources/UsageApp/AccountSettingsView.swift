@@ -2,8 +2,15 @@ import AppKit
 import SwiftUI
 import UsageCore
 
+private extension PlanKind {
+    func displayTitle(_ language: AppLanguage) -> String {
+        self == .kimi ? language.text("Kimi Membership", "Kimi 会员") : name
+    }
+}
+
 struct AccountSettingsView: View {
     let model: UsageAppModel
+    @State private var search = ""
 
     private var l: AppLanguage { model.language }
     private var plans: [PlanKind] {
@@ -14,21 +21,65 @@ struct AccountSettingsView: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
+        let query = search.trimmingCharacters(in: .whitespacesAndNewlines)
+        let namedMatches = matchingAccounts(query)
+        let catalogMatches = Set(model.settings.orderedProviders.filter { provider in
+            query.isEmpty || (query.contains { $0.isLetter || $0.isNumber } && SourceCatalog.matches(provider, query: query))
+        })
+        let native = model.settings.orderedProviders.filter {
+            AccountProfiles.supported.contains($0) && (catalogMatches.contains($0) || namedMatches[$0] != nil)
+        }
+        let wholePlans = Set(plans.filter {
+            catalogMatches.contains($0.provider) || $0.name.localizedStandardContains(query)
+                || $0.displayTitle(l).localizedStandardContains(query)
+        })
+        let matchingPlans = plans.filter { wholePlans.contains($0) || namedMatches[$0.provider] != nil }
+
+        return VStack(alignment: .leading, spacing: 14) {
             VStack(alignment: .leading, spacing: 5) {
                 Text(l.text("CLI accounts", "CLI 账户")).font(.headline)
                 Text(l.text("Manage accounts on this Mac. SSH collectors use credentials on their own hosts.",
                             "管理这台 Mac 上的账户。SSH 采集器使用各自主机上的凭证。"))
                     .font(.callout).foregroundStyle(.secondary)
             }
-            ForEach(model.settings.orderedProviders.filter(AccountProfiles.supported.contains)) { provider in
-                NativeAccountCard(model: model, provider: provider)
+            HStack(spacing: 7) {
+                Image(systemName: "magnifyingglass").foregroundStyle(.secondary).accessibilityHidden(true)
+                TextField(l.text("Search accounts and providers", "搜索账户和服务商"), text: $search)
+                    .textFieldStyle(.plain)
+                if !search.isEmpty {
+                    Button(l.text("Clear account search", "清除账户搜索"), systemImage: "xmark.circle.fill") { search = "" }
+                        .labelStyle(.iconOnly).buttonStyle(.borderless)
+                }
             }
+            .padding(9)
+            .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 8))
 
-            Text(l.text("Subscription credentials", "订阅凭证")).font(.headline).padding(.top, 7)
-            ForEach(plans) { plan in
-                PlanAccountCard(model: model, plan: plan)
+            if native.isEmpty && matchingPlans.isEmpty {
+                ContentUnavailableView(l.text("No matching accounts", "没有匹配的账户"), systemImage: "magnifyingglass")
+                    .frame(maxWidth: .infinity)
             }
+            ForEach(native) { provider in
+                NativeAccountCard(model: model, provider: provider,
+                                  matchingAccountIDs: catalogMatches.contains(provider) ? nil : namedMatches[provider])
+            }
+            if !matchingPlans.isEmpty {
+                Text(l.text("Subscription credentials", "订阅凭证")).font(.headline).padding(.top, 7)
+                ForEach(matchingPlans) { plan in
+                    PlanAccountCard(model: model, plan: plan,
+                                    matchingAccountIDs: wholePlans.contains(plan) ? nil : namedMatches[plan.provider])
+                }
+            }
+        }
+    }
+
+    private func matchingAccounts(_ query: String) -> [Provider: Set<String>] {
+        guard !query.isEmpty else { return [:] }
+        return model.snapshot.accountIdentities.reduce(into: [:]) { matches, group in
+            guard group.value.count > 1 else { return }
+            let ids = group.value.filter {
+                $0.name(settings: model.settings, language: l).localizedStandardContains(query)
+            }.map(\.id)
+            if !ids.isEmpty { matches[group.key] = Set(ids) }
         }
     }
 }
@@ -36,6 +87,7 @@ struct AccountSettingsView: View {
 private struct NativeAccountCard: View {
     let model: UsageAppModel
     let provider: Provider
+    let matchingAccountIDs: Set<String>?
     @State private var profiles: [AccountProfile] = []
     @State private var activeID: String?
     @State private var adding = false
@@ -68,9 +120,11 @@ private struct NativeAccountCard: View {
                         "通过 token-usage 启动即可使用所选账户。配额检测使用所选登录或已配置的订阅凭证。"))
                 .font(.caption).foregroundStyle(.secondary)
 
-            systemRow
+            if matchingAccountIDs?.contains("default") != false { systemRow }
             ForEach(Array(profiles.enumerated()), id: \.element.id) { index, profile in
-                profileRow(profile, position: index + 1)
+                if matchingAccountIDs?.contains(profile.id) != false {
+                    profileRow(profile, position: index + 1)
+                }
             }
 
             HStack {
@@ -373,6 +427,7 @@ private struct AddProfileSheet: View {
 private struct PlanAccountCard: View {
     let model: UsageAppModel
     let plan: PlanKind
+    let matchingAccountIDs: Set<String>?
     @State private var status: PlanStatus?
     @State private var authentication: PlanAuthentication = .automatic
     @State private var region = "global"
@@ -393,13 +448,13 @@ private struct PlanAccountCard: View {
         VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 9) {
                 ProviderMark(provider: provider)
-                Text(plan == .kimi ? l.text("Kimi Membership", "Kimi 会员") : plan.name).font(.headline)
+                Text(plan.displayTitle(l)).font(.headline)
                 Spacer()
                 Link(plan == .kimi ? l.text("Kimi Membership", "Kimi 会员") : l.text("Account portal", "账户页面"), destination: portal)
                 Button(l.text("Refresh quota", "刷新配额"), systemImage: "arrow.clockwise") { model.refreshQuota(provider) }
                     .disabled(model.isRefreshing)
             }
-            AccountNamesView(model: model, provider: provider)
+            AccountNamesView(model: model, provider: provider, matchingAccountIDs: matchingAccountIDs)
 
             Picker(l.text("Quota authentication", "配额认证方式"), selection: $authentication) {
                 Text(l.text("Automatic", "自动")).tag(PlanAuthentication.automatic)

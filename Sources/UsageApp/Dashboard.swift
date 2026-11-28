@@ -1398,7 +1398,7 @@ private struct DailyHeatmap: View {
     var body: some View {
         let calendar = Calendar.current
         let today = calendar.startOfDay(for: through)
-        let yearStart = calendar.date(byAdding: .day, value: -364, to: today) ?? today
+        let yearStart = UsageTimeGrouping.activityYearStart(through: through, calendar: calendar)
         let earliest = min(today, max(yearStart, since.map { calendar.startOfDay(for: $0) } ?? yearStart))
         let grouping = UsageTimeGrouping(timestamps: [], start: earliest, end: through, calendar: calendar)
         let activity = grouping.activity(in: records, granularity: layout == .hours ? .hour : .day)
@@ -1564,30 +1564,29 @@ private struct ActivityCalendarGrid: View {
     let label: (Date) -> String
     let open: (Date) -> Void
 
-    @State private var position = ScrollPosition()
-    @State private var visibleWeeks: Range<Int>?
     @State private var hovered: Date?
     @State private var focusedDay: Date?
     @FocusState private var focused: Bool
 
-    private let cell: CGFloat = 12
+    private let rowHeight: CGFloat = 12
     private let spacing: CGFloat = 3
-    private let monthHeight: CGFloat = 17
-    private var step: CGFloat { cell + spacing }
-    private var height: CGFloat { monthHeight + 7 * step - spacing }
+    private let headerHeight: CGFloat = 17
+    private var height: CGFloat { headerHeight + 7 * rowHeight + 6 * spacing }
 
     var body: some View {
-        let last = (calendar.dateComponents([.day], from: first, to: today).day ?? 0)
-        let weekCount = last / 7 + 1
-        let width = CGFloat(weekCount) * step + 11
-        ScrollView(.horizontal) {
-            Canvas { context, _ in
-                draw(context, through: last)
+        let last = calendar.dateComponents([.day], from: first, to: today).day ?? 0
+        let weeks = last / 7 + 1
+        GeometryReader { proxy in
+            let width = weeks < 8 ? min(proxy.size.width, CGFloat(weeks) * 32) : proxy.size.width
+            let grid = ActivityCalendarGeometry(width: width, weeks: weeks, headerHeight: headerHeight,
+                                                rowHeight: rowHeight, rowGap: spacing, maximumColumnGap: spacing)
+            Canvas { context, size in
+                draw(context, size: size, grid: grid, through: last)
             }
-            .frame(width: width, height: height)
+            .frame(width: width)
             .contentShape(Rectangle())
             .gesture(SpatialTapGesture().onEnded { value in
-                if let date = day(at: value.location, weekCount: weekCount) {
+                if let date = day(at: value.location, in: grid) {
                     focusedDay = date
                     focused = true
                     open(date)
@@ -1595,7 +1594,7 @@ private struct ActivityCalendarGrid: View {
             })
             .onContinuousHover { phase in
                 switch phase {
-                case .active(let location): hovered = day(at: location, weekCount: weekCount)
+                case .active(let location): hovered = day(at: location, in: grid)
                 case .ended: hovered = nil
                 }
             }
@@ -1617,69 +1616,52 @@ private struct ActivityCalendarGrid: View {
             }
             .accessibilityLabel(language.text("Activity dates", "活动日期"))
             .accessibilityChildren {
-                let weeks = visibleWeeks ?? max(0, weekCount - 30)..<weekCount
                 ZStack(alignment: .topLeading) {
-                    ForEach(Array(weeks), id: \.self) { week in
-                        ForEach(0..<7, id: \.self) { day in
-                            let index = week * 7 + day
-                            if let date = date(at: index), date >= earliest, date <= today {
-                                Button(label(date)) { open(date) }
-                                    .buttonStyle(.plain)
-                                    .frame(width: cell, height: cell)
-                                    .position(x: frame(at: index).midX, y: frame(at: index).midY)
-                                    .accessibilitySortPriority(Double(-index))
-                            }
+                    ForEach(0...last, id: \.self) { index in
+                        if let date = date(at: index), date >= earliest {
+                            let rect = grid.frame(at: index)
+                            Button(label(date)) { open(date) }
+                                .buttonStyle(.plain)
+                                .frame(width: rect.width, height: rect.height)
+                                .position(x: rect.midX, y: rect.midY)
+                                .accessibilitySortPriority(Double(-index))
                         }
                     }
                 }
                 .frame(width: width, height: height)
             }
         }
-        .defaultScrollAnchor(.trailing, for: .initialOffset)
-        .scrollPosition($position)
-        .onScrollGeometryChange(for: Range<Int>.self) { geometry in
-            let left = min(weekCount - 1, max(0, Int(geometry.visibleRect.minX / step)))
-            let right = min(weekCount, max(left + 1, Int(ceil(geometry.visibleRect.maxX / step))))
-            return left..<right
-        } action: { _, weeks in
-            visibleWeeks = weeks
-        }
+        .frame(height: height)
         .accessibilityLabel(language.text("Activity calendar", "活动日历"))
     }
 
     private func date(at index: Int) -> Date? { calendar.date(byAdding: .day, value: index, to: first) }
 
-    private func frame(at index: Int) -> CGRect {
-        CGRect(x: CGFloat(index / 7) * step, y: monthHeight + CGFloat(index % 7) * step, width: cell, height: cell)
-    }
-
-    private func day(at point: CGPoint, weekCount: Int) -> Date? {
-        guard point.x >= 0, point.y >= monthHeight, point.y < height else { return nil }
-        let week = Int(point.x / step)
-        guard week < weekCount else { return nil }
-        let day = Int((point.y - monthHeight) / step)
-        let index = week * 7 + day
-        guard frame(at: index).contains(point), let date = date(at: index), date >= earliest, date <= today else { return nil }
+    private func day(at point: CGPoint, in grid: ActivityCalendarGeometry) -> Date? {
+        guard let index = grid.index(at: point), let date = date(at: index), date >= earliest, date <= today else { return nil }
         return date
     }
 
     private func focus(_ date: Date, offset: Int) {
         guard let next = calendar.date(byAdding: .day, value: offset, to: date) else { return }
-        let target = min(today, max(earliest, next))
-        focusedDay = target
-        let index = calendar.dateComponents([.day], from: first, to: target).day ?? 0
-        if visibleWeeks?.contains(index / 7) == false { position.scrollTo(x: frame(at: index).minX) }
+        focusedDay = min(today, max(earliest, next))
     }
 
-    private func draw(_ context: GraphicsContext, through last: Int) {
+    private func draw(_ context: GraphicsContext, size: CGSize, grid: ActivityCalendarGeometry, through last: Int) {
         var paths = [Path](repeating: Path(), count: 5)
         let month = Date.FormatStyle.dateTime.month(.abbreviated).locale(language.locale)
+        var nextLabel = 0.0
         for index in 0...last {
             guard let date = date(at: index) else { continue }
-            let rect = frame(at: index)
+            let rect = grid.frame(at: index)
             if index.isMultiple(of: 7), index == 0 || calendar.component(.day, from: date) <= 7 {
-                context.draw(Text(date.formatted(month)).font(.caption2).foregroundStyle(.secondary),
-                             at: CGPoint(x: rect.minX, y: 0), anchor: .topLeading)
+                let caption = context.resolve(Text(date.formatted(month)).font(.caption2).foregroundStyle(.secondary))
+                let width = caption.measure(in: size).width
+                let x = min(rect.minX, max(0, size.width - width))
+                if x >= nextLabel {
+                    context.draw(caption, at: CGPoint(x: x, y: 0), anchor: .topLeading)
+                    nextLabel = x + width + 3
+                }
             }
             guard date >= earliest else { continue }
             paths[levels[date, default: 0]].addRoundedRect(in: rect, cornerSize: CGSize(width: 2, height: 2))
@@ -1687,8 +1669,8 @@ private struct ActivityCalendarGrid: View {
         for (level, path) in paths.enumerated() { context.fill(path, with: .color(Self.color(level: level))) }
         if let highlight = hovered ?? (focused ? focusedDay ?? today : nil),
            let index = calendar.dateComponents([.day], from: first, to: highlight).day, (0...last).contains(index) {
-            let path = Path(roundedRect: frame(at: index), cornerRadius: 2)
-            context.stroke(path, with: .color(Color.accentColor), lineWidth: 1.2)
+            let path = Path(roundedRect: grid.frame(at: index), cornerRadius: 2)
+            context.stroke(path, with: .color(.primary.opacity(0.55)), lineWidth: 0.8)
         }
     }
 

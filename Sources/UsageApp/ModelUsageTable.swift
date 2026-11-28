@@ -59,6 +59,9 @@ struct ModelUsageTable: View {
         .name, .input, .output, .tokens, .cacheHit, .cacheMiss, .cacheWrite, .cacheTokens, .reasoning, .cost, .cacheHitRate, .events, .recent,
     ]
     private static let defaultColumns: Set<ModelUsageSort> = [.name, .tokens, .cacheHitRate, .cost, .recent]
+    private static let columnSpacing: CGFloat = 8
+    private static let rowInset: CGFloat = 10
+    private static let disclosureWidth: CGFloat = 12
 
     private var columns: [ModelUsageSort] {
         let stored = model.settings.modelUsageColumns.map { Set($0.compactMap(ModelUsageSort.init(rawValue:))) }
@@ -75,19 +78,22 @@ struct ModelUsageTable: View {
     var body: some View {
         let visible = columns
         let entries = rows
+        let minimumWidth = visible.reduce(Self.rowInset * 2 + Self.disclosureWidth) { width, column in
+            width + Self.columnSpacing + column.minimumWidth
+        }
         return VStack(alignment: .leading, spacing: 8) {
             HStack {
                 Spacer(minLength: 0)
-                Button(l.text("Columns", "列"), systemImage: "rectangle.split.3x1") { configuring.toggle() }
+                Button(l.text("Filter", "筛选")) { configuring.toggle() }
                     .sheet(isPresented: $configuring) { columnPreferences }
             }
             ScrollView(.horizontal) {
                 VStack(alignment: .leading, spacing: 0) {
-                    HStack(spacing: 8) {
+                    HStack(spacing: Self.columnSpacing) {
+                        Color.clear.frame(width: Self.disclosureWidth).accessibilityHidden(true)
                         ForEach(visible) { column in sortButton(column) }
                     }
-                    .padding(.leading, 20)
-                    .padding(10)
+                    .padding(Self.rowInset)
                     if entries.isEmpty {
                         Divider()
                         Text(l.text("No model usage for this period.", "此时段暂无模型用量。"))
@@ -102,16 +108,16 @@ struct ModelUsageTable: View {
                             }
                             .padding(.vertical, 8)
                         } label: {
-                            HStack(spacing: 8) {
+                            HStack(spacing: Self.columnSpacing) {
                                 ForEach(visible) { column in cell(row, column: column) }
                             }
                             .accessibilityElement(children: .ignore)
                             .accessibilityLabel(name(row) + " · " + visible.filter { $0 != .name }.map { value(row, column: $0) }.joined(separator: " · "))
                         }
-                        .padding(10)
+                        .disclosureGroupStyle(RowDisclosureStyle(language: l))
                     }
                 }
-                .fixedSize(horizontal: true, vertical: false)
+                .containerRelativeFrame(.horizontal) { width, _ in max(width, minimumWidth) }
             }
         }
         .dashboardPanel(inset: 10)
@@ -157,7 +163,7 @@ struct ModelUsageTable: View {
                     Image(systemName: selection.ascending ? "arrow.up" : "arrow.down").font(.caption2.weight(.medium))
                 }
             }
-            .frame(width: column.width, alignment: column == .name ? .leading : .trailing)
+            .frame(minWidth: column.minimumWidth, maxWidth: .infinity, alignment: column.cellAlignment)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -179,7 +185,7 @@ struct ModelUsageTable: View {
             }
         }
         .lineLimit(1)
-        .frame(width: column.width, alignment: column == .name ? .leading : .trailing)
+        .frame(minWidth: column.minimumWidth, maxWidth: .infinity, alignment: column.cellAlignment)
     }
 
     private func name(_ row: Row) -> String { row.id.name ?? l.text("Unknown model", "未知模型") }
@@ -194,6 +200,34 @@ struct ModelUsageTable: View {
         case .events: summary.eventCount.formatted(.number.locale(l.locale))
         case .recent: row.latest?.formatted(.dateTime.month(.abbreviated).day().hour().minute().locale(l.locale)) ?? "—"
         default: "—"
+        }
+    }
+
+    // A shared disclosure gutter keeps the column edges aligned in the header and each row.
+    private struct RowDisclosureStyle: DisclosureGroupStyle {
+        let language: AppLanguage
+
+        func makeBody(configuration: Configuration) -> some View {
+            VStack(alignment: .leading, spacing: 0) {
+                Button {
+                    configuration.isExpanded.toggle()
+                } label: {
+                    HStack(spacing: ModelUsageTable.columnSpacing) {
+                        Image(systemName: configuration.isExpanded ? "chevron.down" : "chevron.right")
+                            .font(.caption.weight(.semibold))
+                            .frame(width: ModelUsageTable.disclosureWidth)
+                            .accessibilityHidden(true)
+                        configuration.label
+                    }
+                    .padding(ModelUsageTable.rowInset)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityValue(configuration.isExpanded ? language.text("Expanded", "已展开") : language.text("Collapsed", "已折叠"))
+                if configuration.isExpanded {
+                    configuration.content.padding(.horizontal, ModelUsageTable.rowInset)
+                }
+            }
         }
     }
 }
@@ -235,7 +269,9 @@ func modelCacheRateHelp(_ language: AppLanguage) -> String {
 }
 
 private extension ModelUsageSort {
-    var width: CGFloat {
+    var cellAlignment: Alignment { self == .name ? .leading : .trailing }
+
+    var minimumWidth: CGFloat {
         switch self {
         case .name: 156
         case .recent: 105

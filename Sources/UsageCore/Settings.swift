@@ -205,6 +205,18 @@ public struct AppSettings: Codable, Equatable, Sendable {
         var seen: Set<Provider> = []
         return ((providerOrder ?? []) + Provider.allCases).filter { seen.insert($0).inserted }
     }
+
+    public mutating func applyVisibleProviderOrder(_ visibleOrder: [Provider]) {
+        let visible = Set(visibleOrder)
+        guard visible.count == visibleOrder.count else { return }
+        let order = orderedProviders
+        guard order.filter(visible.contains) != visibleOrder else { return }
+        var reordered = visibleOrder.makeIterator()
+        providerOrder = order.map { provider in
+            visible.contains(provider) ? reordered.next() ?? provider : provider
+        }
+    }
+
     public var orderedMenuBarProviders: [Provider] {
         var seen: Set<Provider> = []
         return ((menuBar.customOrder ?? []) + Provider.allCases).filter { seen.insert($0).inserted }

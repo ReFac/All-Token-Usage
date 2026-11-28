@@ -31,7 +31,7 @@ public struct MenuTokenAnalytics: Sendable {
         today = day
         let week = calendar.date(byAdding: .day, value: -6, to: day) ?? day
         let month = calendar.date(byAdding: .day, value: -29, to: day) ?? day
-        let calendarStart = calendar.date(byAdding: .day, value: -181, to: day) ?? day
+        let calendarStart = UsageTimeGrouping.activityYearStart(through: now, calendar: calendar)
         let nextDay = calendar.date(byAdding: .day, value: 1, to: day) ?? now
         let timeGrouping = UsageTimeGrouping(timestamps: [], end: now, calendar: calendar)
 
