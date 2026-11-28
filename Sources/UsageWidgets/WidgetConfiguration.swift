@@ -1,0 +1,163 @@
+import AppIntents
+import Foundation
+import WidgetKit
+
+enum WidgetPeriod: String, AppEnum {
+    case today, week, month, halfYear
+
+    static let typeDisplayRepresentation: TypeDisplayRepresentation = "Period"
+    static let caseDisplayRepresentations: [Self: DisplayRepresentation] = [
+        .today: "Today", .week: "7 days", .month: "30 days", .halfYear: "6 months",
+    ]
+
+    func range(ending date: Date, calendar: Calendar = .current) -> ClosedRange<Date> {
+        let end = calendar.startOfDay(for: date)
+        let start: Date? = switch self {
+        case .today: end
+        case .week: calendar.date(byAdding: .day, value: -6, to: end)
+        case .month: calendar.date(byAdding: .day, value: -29, to: end)
+        case .halfYear: calendar.date(byAdding: .month, value: -6, to: end)
+        }
+        return (start ?? end)...end
+    }
+
+    func title(_ language: WidgetLanguage) -> String {
+        switch self {
+        case .today: language.text("Today", "今天")
+        case .week: language.text("Last 7 days", "最近 7 天")
+        case .month: language.text("Last 30 days", "最近 30 天")
+        case .halfYear: language.text("Last 6 months", "最近 6 个月")
+        }
+    }
+}
+
+enum WidgetAccent: String, AppEnum {
+    case blue, mint, orange, purple, pink
+
+    static let typeDisplayRepresentation: TypeDisplayRepresentation = "Accent"
+    static let caseDisplayRepresentations: [Self: DisplayRepresentation] = [
+        .blue: "Blue", .mint: "Mint", .orange: "Orange", .purple: "Purple", .pink: "Pink",
+    ]
+}
+
+enum WidgetAppearance: String, AppEnum {
+    case system, light, dark
+
+    static let typeDisplayRepresentation: TypeDisplayRepresentation = "Appearance"
+    static let caseDisplayRepresentations: [Self: DisplayRepresentation] = [
+        .system: "System", .light: "Light", .dark: "Dark",
+    ]
+}
+
+struct WidgetProviderEntity: AppEntity {
+    var id: String
+
+    static let all = Self(id: "*")
+    static let typeDisplayRepresentation: TypeDisplayRepresentation = "CLI"
+    static let defaultQuery = WidgetProviders()
+
+    var providerID: String? { id == Self.all.id ? nil : id }
+
+    var displayRepresentation: DisplayRepresentation {
+        if self.id == Self.all.id { return .init(title: "All CLIs") }
+        return .init(title: "\(widgetProviderName(id))")
+    }
+}
+
+struct WidgetProviders: EntityQuery {
+    func entities(for identifiers: [String]) async throws -> [WidgetProviderEntity] {
+        identifiers.map(WidgetProviderEntity.init(id:))
+    }
+
+    func suggestedEntities() async throws -> [WidgetProviderEntity] {
+        var names = Set(["codex", "claude", "antigravity", "grok", "cursor", "opencode", "zcode", "kimi", "devin", "minimax"])
+        if let data = WidgetSnapshotReader.read() {
+            names.formUnion(data.days.map(\.provider))
+            names.formUnion(data.accounts.map(\.provider))
+        }
+        return [.all] + names.sorted { widgetProviderName($0).localizedStandardCompare(widgetProviderName($1)) == .orderedAscending }
+            .map(WidgetProviderEntity.init(id:))
+    }
+
+    func defaultResult() async -> WidgetProviderEntity? { .all }
+}
+
+enum WidgetMaterial: String, AppEnum {
+    case app, standard, glass
+    static let typeDisplayRepresentation: TypeDisplayRepresentation = "Material"
+    static let caseDisplayRepresentations: [Self: DisplayRepresentation] = [
+        .app: "Use app setting", .standard: "Standard", .glass: "Liquid Glass",
+    ]
+}
+
+protocol WidgetOptions: WidgetConfigurationIntent {
+    var period: WidgetPeriod { get }
+    var provider: WidgetProviderEntity? { get }
+    var accent: WidgetAccent { get }
+    var appearance: WidgetAppearance { get }
+    var material: WidgetMaterial { get }
+}
+
+struct UsageConfiguration: WidgetOptions {
+    static let title: LocalizedStringResource = "Token usage"
+    static let description: IntentDescription = "Choose the date range, CLI, and appearance."
+
+    @Parameter(title: "Period", default: .week) var period: WidgetPeriod
+    @Parameter(title: "CLI") var provider: WidgetProviderEntity?
+    @Parameter(title: "Accent", default: .blue) var accent: WidgetAccent
+    @Parameter(title: "Appearance", default: .system) var appearance: WidgetAppearance
+    @Parameter(title: "Material", default: .app) var material: WidgetMaterial
+}
+
+struct ActivityConfiguration: WidgetOptions {
+    static let title: LocalizedStringResource = "Activity calendar"
+    static let description: IntentDescription = "Choose the calendar range, CLI, and appearance."
+
+    @Parameter(title: "Period", default: .halfYear) var period: WidgetPeriod
+    @Parameter(title: "CLI") var provider: WidgetProviderEntity?
+    @Parameter(title: "Accent", default: .blue) var accent: WidgetAccent
+    @Parameter(title: "Appearance", default: .system) var appearance: WidgetAppearance
+    @Parameter(title: "Material", default: .app) var material: WidgetMaterial
+}
+
+struct QuotaConfiguration: WidgetOptions {
+    static let title: LocalizedStringResource = "Plan quota"
+    static let description: IntentDescription = "Choose the CLI and appearance for reported account quotas."
+
+    var period: WidgetPeriod { .week }
+    @Parameter(title: "CLI") var provider: WidgetProviderEntity?
+    @Parameter(title: "Accent", default: .blue) var accent: WidgetAccent
+    @Parameter(title: "Appearance", default: .system) var appearance: WidgetAppearance
+    @Parameter(title: "Material", default: .app) var material: WidgetMaterial
+}
+
+struct WidgetLanguage {
+    let chinese: Bool
+
+    init(locale: Locale = .current) {
+        let identifier = locale.identifier.replacingOccurrences(of: "_", with: "-").lowercased()
+        chinese = identifier == "zh" || identifier.hasPrefix("zh-hans") ||
+            identifier.hasPrefix("zh-cn") || identifier.hasPrefix("zh-sg")
+    }
+
+    var locale: Locale { Locale(identifier: chinese ? "zh-Hans" : "en") }
+    func text(_ english: String, _ simplifiedChinese: String) -> String {
+        chinese ? simplifiedChinese : english
+    }
+}
+
+func widgetProviderName(_ id: String) -> String {
+    switch id {
+    case "codex": "Codex"
+    case "claude": "Claude Code"
+    case "antigravity": "Antigravity"
+    case "grok": "Grok"
+    case "cursor": "Cursor"
+    case "opencode": "OpenCode"
+    case "zcode": "ZCode"
+    case "kimi": "KIMI"
+    case "devin": "Devin"
+    case "minimax": "MiniMax"
+    default: id
+    }
+}

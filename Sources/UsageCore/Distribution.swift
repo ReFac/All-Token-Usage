@@ -51,7 +51,8 @@ public enum TerminalInstaller {
         let manager = FileManager.default
         guard manager.fileExists(atPath: source.path) else { return }
         let destination = paths.dataDirectory.appending(path: "RemoteAgent", directoryHint: .isDirectory)
-        let files = ["token_usage.py", "token_usage_agent.py", "portable_accounts.py", "portable_profiles.py"]
+        let files = ["token_usage.py", "token_usage_agent.py", "portable_accounts.py", "portable_profiles.py", "extended_scan.py", "extended_logs.py", "extended_sqlite.py", "extended_hooks.py", "lmstudio_reader.py", "token-usage-scan"]
+            .filter { manager.fileExists(atPath: source.appending(path: $0).path) }
         if files.allSatisfy({
             manager.contentsEqual(atPath: source.appending(path: $0).path, andPath: destination.appending(path: $0).path)
         }) { return }
@@ -85,7 +86,7 @@ public struct AppUpdate: Codable, Sendable {
 }
 
 public enum UpdateFeed {
-    public static let version = "1.4.0"
+    public static let version = "1.5.0"
 
     public static func check(_ url: URL) async throws -> AppUpdate? {
         guard url.isHTTPS else { throw UsageError.operation("The update feed must use HTTPS.") }

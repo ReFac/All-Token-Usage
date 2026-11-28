@@ -19,7 +19,7 @@ if ($LASTEXITCODE -ne 0) {
 
 $InstallDirectory = [IO.Path]::GetFullPath($InstallDirectory)
 New-Item -ItemType Directory -Path $InstallDirectory -Force | Out-Null
-foreach ($name in @("token_usage.py", "token_usage_agent.py", "portable_accounts.py", "portable_profiles.py")) {
+foreach ($name in @("token_usage.py", "token_usage_agent.py", "portable_accounts.py", "portable_profiles.py", "extended_scan.py", "extended_logs.py", "extended_sqlite.py", "extended_hooks.py", "lmstudio_reader.py")) {
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot $name) -Destination $InstallDirectory -Force
 }
 

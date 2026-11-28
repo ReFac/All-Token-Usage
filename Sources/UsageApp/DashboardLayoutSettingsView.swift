@@ -174,6 +174,7 @@ extension DashboardSectionID {
         case .dailyUsage: l.text("Daily usage", "每日用量")
         case .byModel: l.text("Usage by model", "按模型统计")
         case .byProject: l.text("Usage by project", "按项目统计")
+        case .subscriptionQuota: l.text("Remaining plan allowance", "套餐剩余额度")
         case .cursorAccount: l.text("Cursor account usage", "Cursor 账户用量")
         case .modelCosts: l.text("Estimated cost by model", "各模型预估成本")
         case .recentConversations: l.text("Recent conversations", "最近对话")
@@ -190,6 +191,7 @@ extension DashboardSectionID {
         case .dailyUsage: "chart.line.uptrend.xyaxis"
         case .byModel: "cpu"
         case .byProject: "folder"
+        case .subscriptionQuota: "gauge.with.dots.needle.50percent"
         case .cursorAccount: "person.crop.circle"
         case .modelCosts: "dollarsign.circle"
         case .recentConversations: "bubble.left.and.bubble.right"

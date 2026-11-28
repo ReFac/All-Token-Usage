@@ -108,6 +108,35 @@ def check_conversation_labels(agent, root):
     assert titles == {"legacy": "Stored old summary", "custom": "Saved name", "generated": "AI-generated name", "unknown": None}
 
 
+def check_native_source_paths(agent, root):
+    home = root / "provider-path-fixture"
+    custom = home / "combined-kimi"
+    current = custom / ".kimi-code" / "sessions" / "workspace" / "modern" / "agents" / "main" / "wire.jsonl"
+    legacy = custom / ".kimi" / "sessions" / "workspace" / "legacy" / "wire.jsonl"
+    for path in (current, legacy):
+        path.parent.mkdir(parents=True)
+    current.write_text('{"type":"usage.record","usage":{"inputOther":5,"output":2}}\n', encoding="utf-8")
+    legacy.write_text('{"message":{"type":"StatusUpdate","payload":{"token_usage":{"input_other":6,"output":3}}}}\n', encoding="utf-8")
+    environment = {"HOME": str(home), "USERPROFILE": str(home)}
+    with mock.patch.dict(os.environ, {"TOKEN_USAGE_SKIP_MANAGED": "1"}):
+        status = {}
+        rows = agent.scan("kimi", status=status, environment=environment, override=str(custom))
+        assert status["kimi"]["files"] == 2 and status["kimi"]["failures"] == 0
+        assert {row["conversationID"]: row["tokens"]["total"] for row in rows} == {"modern": 7, "legacy": 9}
+        one = agent.scan("kimi", environment=environment, override=str(current))
+        assert one == [row for row in rows if row["conversationID"] == "modern"]
+
+        locations = [home / ".gemini" / "antigravity-insiders",
+                     home / ".t3" / "userdata" / "providers" / "antigravity" / "profile" / "antigravity-acp"]
+        for loc, conversation in zip(locations, ("insiders", "t3")):
+            logs = loc / "brain" / conversation / ".system_generated" / "logs"
+            logs.mkdir(parents=True)
+            (logs / "transcript.jsonl").write_text('{"type":"PLANNER_RESPONSE","step_index":2,"input_tokens":4,"output_tokens":1}\n', encoding="utf-8")
+        rows = agent.scan("antigravity", status=status, environment=environment)
+        assert status["antigravity"]["files"] == 2 and status["antigravity"]["failures"] == 0
+        assert {row["conversationID"]: row["tokens"]["total"] for row in rows} == {"insiders": 5, "t3": 5}
+
+
 def check_live_polling(root, target):
     runtime = target if os.name == "nt" else target / ".token-usage-runtime"
     sys.path.insert(0, str(runtime))
@@ -118,6 +147,7 @@ def check_live_polling(root, target):
 
     check_session_lineage(cli.agent, root)
     check_conversation_labels(cli.agent, root)
+    check_native_source_paths(cli.agent, root)
 
     plan = cli.accounts.parse_kimi({"usages": {"limit_5h": {"used_ratio": 0.12},
                                              "limit_month_total": {"used_ratio": 0.5},
@@ -125,6 +155,36 @@ def check_live_polling(root, target):
     assert [row["name"] for row in plan[0]] == ["Five-hour limit", "Monthly membership credits"]
     assert [row["usedPercent"] for row in plan[0]] == [12, 50]
     assert plan[1:] == ("Kimi Membership", None)
+    units, _, _ = cli.accounts.parse_kimi({"limits": [{"window": {"duration": 5, "timeUnit": "HOUR"},
+        "detail": {"limit": 400, "remaining": 250, "unit": "requests"}}]})
+    assert units[0]["remainingAmount"] == 250 and units[0]["limitAmount"] == 400 and units[0]["unit"] == "requests"
+    ratio_only, _, _ = cli.accounts.parse_kimi({"limits": [{"window": {"duration": 5, "timeUnit": "HOUR"},
+        "detail": {"limit": 100, "remaining": 80}}]})
+    assert ratio_only[0]["usedPercent"] == 20 and "remainingAmount" not in ratio_only[0]
+    with mock.patch.object(cli.accounts, "get_json", return_value={"data": {"limits": [{
+        "type": "TOKENS_LIMIT", "unit": 3, "number": 5, "usage": 1000, "remaining": 750, "usageUnit": "credits"}]}}):
+        usage, _ = cli.accounts.zcode({"ZAI_CODING_PLAN_API_KEY": "fixture"})
+        assert usage[0]["usedPercent"] == 25 and usage[0]["remainingAmount"] == 750 and usage[0]["unit"] == "credits"
+    with mock.patch.object(cli.accounts, "get_json", return_value={"model_remains": [{"model_name": "general",
+        "current_interval_usage_count": 200, "current_interval_total_count": 400,
+        "current_weekly_remaining_percent": 42, "current_weekly_usage_count": 0, "current_weekly_total_count": 0}]}):
+        usage, _ = cli.accounts.minimax({"MINIMAX_API_KEY": "fixture"})
+        assert usage[0]["remainingAmount"] == 200 and usage[0]["limitAmount"] == 400 and usage[0]["unit"] == "requests"
+        assert usage[1]["usedPercent"] == 58 and "remainingAmount" not in usage[1]
+    with mock.patch.object(cli.accounts, "get_json", return_value={"individualUsage": {
+        "plan": {"used": 10, "limit": 100, "totalPercentUsed": 50, "unit": "credits"},
+        "onDemand": {"enabled": True, "used": 20, "limit": 100, "unit": "USD"}}}):
+        usage, _ = cli.accounts.cursor({"CURSOR_USAGE_COOKIE": "WorkosCursorSessionToken=fixture"})
+        assert usage[0]["usedPercent"] == 50 and "remainingAmount" not in usage[0]
+        assert usage[1]["remainingAmount"] == 80 and usage[1]["unit"] == "USD"
+    with mock.patch.object(cli.accounts, "get_json", return_value={"five_hour": {"utilization": 18}}) as request:
+        user_home = "USERPROFILE" if os.name == "nt" else "HOME"
+        gateway = {user_home: str(root), "ANTHROPIC_BASE_URL": "https://gateway.invalid", "ANTHROPIC_AUTH_TOKEN": "fixture"}
+        assert cli.accounts.claude(gateway, root)[2] == cli.accounts.CLAUDE_GATEWAY_MESSAGE
+        request.assert_not_called()
+        first_party = cli.accounts.claude({**gateway, "CLAUDE_CODE_OAUTH_TOKEN": "sk-ant-oat-fixture"}, root)
+        assert first_party[0][0]["usedPercent"] == 18
+        assert request.call_args.args[0] == "https://api.anthropic.com/api/oauth/usage"
     kimi_home = root / "kimi-auth-fixture"
     credentials = kimi_home / "credentials"
     credentials.mkdir(parents=True)
@@ -149,9 +209,10 @@ def check_live_polling(root, target):
         status[name] = {"provider": name, "files": 0, "failures": 0, "events": 0}
         return []
 
-    def quota(name, title, store_root, environment):
+    def quota(store, secrets, refresh=False):
+        assert refresh
         observed.append("quota")
-        return {"provider": name, "windows": []}
+        return [{"id": "default", "isSelected": True, "status": {"provider": "codex", "windows": []}}]
 
     def intervals(usage, quota):
         store.mutate("settings.json", {}, lambda config: config.update(polling={
@@ -159,7 +220,7 @@ def check_live_polling(root, target):
         }))
 
     with mock.patch.object(cli.agent, "scan", side_effect=scan), \
-            mock.patch.object(cli.accounts, "probe", side_effect=quota), \
+            mock.patch.object(cli.portable_profiles, "codex_quota_rows", side_effect=quota), \
             mock.patch.object(cli.time, "monotonic", return_value=1_000) as clock:
         collector.tick("codex", mode="all")
         assert observed == ["usage", "quota"]
@@ -175,6 +236,37 @@ def check_live_polling(root, target):
         clock.return_value = 1_090
         collector.tick("codex", mode="all")
         assert observed == ["usage", "quota", "usage", "quota"]
+
+    quota_store = cli.Store(root / "scoped-quota-state")
+    quota_collector = cli.Collector(quota_store)
+    profile = {"id": "profile-1", "provider": "codex", "name": "Separate account", "loginMethod": "native"}
+    quota_store.mutate("accounts.json", {}, lambda state: state.update(profiles=[profile], active={}))
+    polled = []
+    fail_named = False
+
+    def isolated_quota(store, secrets, profile, base, executable):
+        identity = profile["id"] if profile else None
+        polled.append(identity)
+        status = {"provider": "codex", "windows": [{"name": "Weekly limit", "usedPercent": 20 if identity else 80}]}
+        if fail_named and identity:
+            status.update(windows=[], message="The selected account configuration is unavailable.")
+        return {"profileID": identity, "status": status}, None
+
+    with mock.patch.object(cli.portable_profiles, "_codex_read", side_effect=isolated_quota), \
+            mock.patch.object(cli.time, "monotonic", return_value=1_000) as clock:
+        default = quota_collector.tick("codex", mode="quota")
+        assert cli.account_rows(default, "codex", quota_store)[0]["windows"][0]["usedPercent"] == 80
+        cli.portable_profiles.select(quota_store, "codex", profile["id"])
+        assert cli.account_rows(default, "codex", quota_store)[0]["windows"] == []
+        clock.return_value += 1
+        named = quota_collector.tick("codex", mode="quota")
+        assert cli.account_rows(named, "codex", quota_store)[0]["windows"][0]["usedPercent"] == 20
+        assert named["accountSelection"] == {"codex": profile["id"]}
+        assert polled.count(None) == 2 and polled.count(profile["id"]) == 2
+        fail_named = True
+        failed = quota_collector.tick("codex", mode="quota", force=True)
+        assert cli.account_rows(failed, "codex", quota_store)[0]["message"] == "The selected account configuration is unavailable."
+        assert polled.count(None) == 3 and polled.count(profile["id"]) == 3
 
     store = cli.Store(root / "remote-inventory-state")
     store.mutate("settings.json", {}, lambda settings: settings.update(remoteHosts=[
@@ -255,14 +347,17 @@ def run():
         terminal("settings", "polling", "ALL", "USAGE", '3"15')
         settings = json.loads(terminal("settings", "--json"))
         assert settings["polling"]["codex"] == {"usageSeconds": 195, "quotaSeconds": 720}
-        assert settings["polling"]["devin"]["usageSeconds"] == 420
+        assert settings["polling"]["devin"]["usageSeconds"] == 195
         terminal("settings", "polling", "ALL", "BOTH", "DEFAULT")
         settings = json.loads(terminal("settings", "--json"))
         assert settings["polling"]["codex"] == {"usageSeconds": 900, "quotaSeconds": 900}
-        assert settings["polling"]["devin"] == {"usageSeconds": 420, "quotaSeconds": 900}
+        assert settings["polling"]["devin"] == {"usageSeconds": 900, "quotaSeconds": 900}
         terminal("settings", "polling", "codex", "quota", "4.5")
         terminal("settings", "provider-order", "cursor,codex")
         terminal("settings", "menu-providers", "codex,cursor")
+        terminal("settings", "menu-quota", "off")
+        assert json.loads(terminal("settings", "--json"))["menuBarOptions"]["showPlanQuota"] is False
+        terminal("settings", "menu-quota", "on")
         settings = json.loads(terminal("settings", "--json"))
         assert settings["polling"]["codex"]["quotaSeconds"] == 270
         assert settings["providerOrder"] == ["cursor", "codex"]
@@ -290,6 +385,53 @@ def run():
         assert result[0]["usage"]["total"]["sum"] == 315 and result[0]["name"] == "Main session"
         result = json.loads(terminal("sessions", "--cached", "--session", "worker", "--json"))["summary"]
         assert result["total"]["sum"] == 105
+        extra = [dict(exported[0], conversationID="empty", eventID="zero", tokens={"input": 0}),
+                 dict(exported[0], conversationID="empty-worker", parentConversationID="active-root",
+                      eventID="zero-child", tokens={"output": 0}),
+                 dict(exported[0], conversationID="measured-worker", parentConversationID="active-root",
+                      model="z-measured", eventID="positive", tokens={"output": 3})]
+        fixture.write_text(json.dumps(extra), encoding="utf-8")
+        terminal("import", str(fixture))
+        families = json.loads(terminal("sessions", "--cached", "--json"))["rows"]
+        assert {row["conversationID"] for row in families} == {"conversation", "active-root"}
+        assert next(row for row in families if row["conversationID"] == "active-root")["members"] == ["measured-worker"]
+        for direction in ["--ascending", "--descending"]:
+            ranked = json.loads(terminal("models", "--cached", "--json", "--sort", "cacheHitRate", direction))["rows"]
+            assert [row["name"] for row in ranked] == ["gpt-6.2-sol", "z-measured"]
+
+        model_text = terminal("models", "--cached")
+        model_json = json.loads(terminal("models", "--cached", "--json"))
+        terminal("settings", "model-columns", "output,events,recent")
+        customized = terminal("models", "--cached")
+        assert all(field in customized for field in ("Output", "Requests", "Last used"))
+        assert all(field not in customized for field in ("Input", "Cache hit", "gpt-6.2-sol", "z-measured"))
+        assert json.loads(terminal("models", "--cached", "--json")) == model_json
+        terminal("settings", "model-columns", "default")
+        assert terminal("models", "--cached") == model_text
+
+        overview = json.loads(terminal("overview", "--cached", "--json"))
+        saved_export = json.loads(terminal("export", "-", "--cached"))
+        observations = settings_file.with_name("observations.json")
+        original_observations = observations.read_bytes() if observations.exists() else None
+        reading = {"provider": "codex", "files": 1, "events": 1, "failures": 0}
+        observations.write_text(json.dumps({"sources": {"codex": reading}, "accounts": {"codex": {
+            "provider": "codex", "windows": [{"name": "Weekly limit", "usedPercent": 31}], "checkedAt": 100,
+        }}}), encoding="utf-8")
+        terminal("sources", "remove", "codex")
+        hidden = json.loads(terminal("overview", "--cached", "--json"))
+        assert hidden["rows"] == hidden["planQuota"] == [] and hidden["summary"]["total"]["sum"] == 0
+        checked = json.loads(terminal("refresh", "--provider", "codex", "--json"))
+        assert checked["sources"] == checked["accounts"] == checked["rows"] == []
+        assert json.loads(terminal("export", "-", "--cached")) == saved_export
+        assert json.loads(terminal("models", "--cached", "--json")) == model_json
+        assert not json.loads(terminal("sources", "--cached", "--json"))["sources"]
+        assert any(row["provider"] == "codex" for row in json.loads(terminal("sources", "--all", "--cached", "--json"))["sources"])
+        terminal("sources", "restore", "codex")
+        if original_observations is None:
+            observations.unlink()
+        else:
+            observations.write_bytes(original_observations)
+        assert json.loads(terminal("overview", "--cached", "--json")) == overview
 
         desktop = root / "Fixture Cursor"
         env["CURSOR_USER_DATA_DIR"] = str(desktop)
@@ -338,7 +480,8 @@ def run():
         }]}), encoding="utf-8")
         terminal("settings", "polling", "cursor", "both", "off")
         refreshed = json.loads(terminal("refresh", "--provider", "Cursor", "--json"))
-        assert set(refreshed) == {"summary", "rows", "sources", "accounts", "remote"}
+        assert set(refreshed) == {"summary", "rows", "planQuota", "sources", "accounts", "remote"}
+        assert refreshed["planQuota"] == []
         assert refreshed["summary"]["total"]["sum"] == 19
         assert len(refreshed["sources"]) == 1 and refreshed["sources"][0]["provider"] == "cursor"
         assert len(refreshed["accounts"]) == 1 and refreshed["accounts"][0]["provider"] == "cursor"
@@ -346,8 +489,7 @@ def run():
         assert refreshed["remote"] == {} and not (root / "state" / "prices.json").exists()
         conversations = json.loads(terminal("sessions", "--provider", "cursor", "--json"))
         by_id = {row["conversationID"]: row for row in conversations["rows"]}
-        assert set(by_id) == {"metadata-only", "measured-ide"}
-        assert by_id["metadata-only"]["project"] == "/fixture/workspace" and by_id["metadata-only"]["usage"] is None
+        assert set(by_id) == {"measured-ide"}
         assert by_id["measured-ide"]["source"] == "ide" and by_id["measured-ide"]["usage"]["total"]["sum"] == 19
         assert conversations["summary"]["total"]["sum"] == 19
         assert json.loads(terminal("sessions", "--provider", "cursor", "--cached", "--json")) == conversations
@@ -408,6 +550,16 @@ def run():
         terminal("plan", "configure", "glm", "--region", "cn", "--auth", "api-key")
         plan = json.loads(terminal("plan", "status", "glm", "--json"))
         assert plan == {"options": {"region": "cn", "authentication": "apiKey"}, "hasAPIKey": False, "hasCookie": False}
+
+        child = dict(exported[0], provider="cursor", conversationID="metadata-child", eventID="child-counters",
+                     source="ide", model="child-model", tokens={"input": 2, "output": 1})
+        fixture.write_text(json.dumps([child]), encoding="utf-8")
+        terminal("import", str(fixture))
+        scoped = json.loads(terminal("sessions", "--session", "metadata-only", "--model", "child-model", "--cached", "--json"))["rows"]
+        assert [(row["name"], row["conversationID"], row["members"]) for row in scoped] == [
+            (indexed["metadata-only"]["title"], "metadata-only", ["metadata-child"])]
+        selected = json.loads(terminal("export", "-", "--session", "metadata-only", "--cached"))
+        assert [row["conversationID"] for row in selected] == ["metadata-child"]
 
     print(f"Portable Terminal checks passed on {platform.system()} {architecture}.")
 

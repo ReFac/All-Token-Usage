@@ -1,0 +1,383 @@
+import SwiftUI
+import UsageCore
+
+struct MenuTokensDashboard: View {
+    let model: UsageAppModel
+    let now: Date
+
+    @Environment(\.appPalette) private var palette
+    @State private var analytics: MenuTokenAnalytics?
+    @State private var lastBuild: BuildKey?
+
+    private var l: AppLanguage { model.language }
+    private var settings: MenuBarPreferences { model.settings.menuBar }
+
+    private struct BuildKey: Equatable {
+        let revision: Int
+        let day: Date
+        let excluded: [Provider]
+        let enabled: Bool
+    }
+
+    var body: some View {
+        let shown = settings.tokenSections
+        let excluded = Provider.allCases.filter { model.settings.sourcePreference(for: $0).mode == .removed }
+        let calendar = Calendar.current
+        let enabled = shown.cards || shown.heatmap || shown.trend || shown.models
+        let key = BuildKey(revision: model.tokenMenuRevision, day: calendar.startOfDay(for: now), excluded: excluded, enabled: enabled)
+        Group {
+            if !enabled {
+                Text(l.text("Choose token sections in Menu bar settings.", "请在菜单栏设置中选择要显示的用量模块。"))
+                    .font(.caption).foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(13)
+            } else if let analytics {
+                let count = min(4, analytics.models[settings.tokenTrendRange]?.count ?? 0)
+                let height = 18 + (shown.cards ? 65 : 0) + (shown.heatmap ? 132 : 0)
+                    + (shown.trend ? 127 : 0) + (shown.models ? 40 + 25 * count : 0)
+                if height > 436 {
+                    ScrollView { sections(shown, data: analytics) }.frame(height: 436)
+                } else {
+                    sections(shown, data: analytics)
+                }
+            } else {
+                ProgressView().controlSize(.small)
+                    .accessibilityLabel(l.text("Preparing token usage", "正在整理 Token 用量"))
+                    .frame(maxWidth: .infinity).padding(18)
+            }
+        }
+        .task(id: key) {
+            guard lastBuild != key, enabled else { return }
+            let snapshot = activeSnapshot()
+            let work = Task.detached(priority: .utility) { MenuTokenAnalytics(snapshot: snapshot, now: now, calendar: calendar) }
+            let result = await withTaskCancellationHandler {
+                await work.value
+            } onCancel: {
+                work.cancel()
+            }
+            guard !Task.isCancelled else { return }
+            analytics = result
+            lastBuild = key
+        }
+    }
+
+    private func activeSnapshot() -> UsageSnapshot {
+        var snapshot = model.snapshot
+        snapshot.settings = model.settings
+        return snapshot
+    }
+
+    private func sections(_ shown: MenuTokenSections, data: MenuTokenAnalytics) -> some View {
+        VStack(alignment: .leading, spacing: 9) {
+            if shown.cards { cards(data) }
+            if shown.heatmap {
+                section(l.text("Activity calendar", "活动日历")) {
+                    MenuTokenHeatmap(days: data.activity, calendar: data.calendar, language: l)
+                }
+            }
+            if shown.trend { trend(data) }
+            if shown.models { modelRows(data) }
+        }
+        .padding(.horizontal, 11)
+        .padding(.vertical, 9)
+    }
+
+    private func cards(_ data: MenuTokenAnalytics) -> some View {
+        HStack(spacing: 6) {
+            ForEach([MenuTokenTrendRange.day, .week, .month]) { range in
+                let summary = data.cards[range]
+                let total = summary.map { tokenLabel($0.total) } ?? "—"
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(range.cardTitle(l)).font(.system(size: 10, weight: .medium)).foregroundStyle(.secondary)
+                    Text(total).font(.system(size: 16, weight: .semibold, design: .rounded)).monospacedDigit()
+                        .lineLimit(1).minimumScaleFactor(0.7)
+                        .accessibilityLabel(summary.map { tokenLabel($0.total, compact: false) } ?? total)
+                    if let cost = summary?.cost, cost.pricedEvents > 0 {
+                        let dollars = cost.estimatedUSD.formatted(.currency(code: "USD").precision(.fractionLength(2...4)).locale(l.locale))
+                        Text("≈" + dollars + (cost.unpricedEvents > 0 ? "+" : ""))
+                            .font(.system(size: 9)).foregroundStyle(.secondary)
+                            .lineLimit(1).minimumScaleFactor(0.7)
+                            .accessibilityLabel(l.text("Estimated cost", "估算成本") + " " + dollars)
+                    }
+                }
+                .frame(maxWidth: .infinity, minHeight: 43, alignment: .topLeading)
+                .padding(7)
+                .background(palette.panel, in: RoundedRectangle(cornerRadius: 7))
+                .accessibilityElement(children: .combine)
+            }
+        }
+    }
+
+    private func trend(_ data: MenuTokenAnalytics) -> some View {
+        let range = settings.tokenTrendRange
+        let points = data.trends[range] ?? []
+        return VStack(alignment: .leading, spacing: 4) {
+            Text(l.text("Token trend", "Token 趋势")).font(.caption.weight(.semibold))
+                .accessibilityAddTraits(.isHeader)
+            Picker(l.text("Trend period", "趋势时间范围"), selection: Binding(
+                get: { settings.tokenTrendRange },
+                set: { value in model.modifySettings { $0.menuBar.tokenTrendRange = value } }
+            )) {
+                ForEach(MenuTokenTrendRange.allCases) { value in Text(value.title(l)).tag(value) }
+            }
+            .pickerStyle(.segmented).controlSize(.small).labelsHidden()
+
+            if points.contains(where: { $0.tokens != nil }) {
+                MenuTokenTrend(points: points, cutoff: now)
+                    .frame(height: 61)
+                    .accessibilityLabel(l.text("Token trend over \(range.title(l))", "\(range.title(l)) Token 趋势"))
+                if let first = points.first?.date, let last = points.last?.date {
+                    HStack {
+                        Text(axisLabel(first, range: range))
+                        Spacer()
+                        Text(axisLabel(last, range: range))
+                    }
+                    .font(.system(size: 9)).foregroundStyle(.secondary).accessibilityHidden(true)
+                }
+            } else {
+                Text(l.text("No measured usage for this period", "此时间范围暂无已计量用量"))
+                    .font(.caption2).foregroundStyle(.secondary).padding(.vertical, 8)
+            }
+        }
+        .padding(8)
+        .background(palette.panel, in: RoundedRectangle(cornerRadius: 7))
+    }
+
+    private func axisLabel(_ time: Date, range: MenuTokenTrendRange) -> String {
+        let style: Date.FormatStyle = range == .day ? .dateTime.hour() : .dateTime.month(.abbreviated).day()
+        return time.formatted(style.locale(l.locale))
+    }
+
+    private func modelRows(_ data: MenuTokenAnalytics) -> some View {
+        let models = Array((data.models[settings.tokenTrendRange] ?? []).prefix(4))
+        return section(l.text("Top models", "用量最多的模型")) {
+            if models.isEmpty {
+                Text(l.text("No measured model usage for this period", "此时间范围暂无已计量模型用量"))
+                    .font(.caption2).foregroundStyle(.secondary)
+            }
+            ForEach(models) { model in
+                let total = model.tokens.formatted(.number.notation(.compactName).locale(l.locale)) + (model.partial ? "+" : "")
+                HStack(spacing: 6) {
+                    Text(model.name ?? l.text("Unknown model", "未知模型"))
+                        .lineLimit(1).layoutPriority(1)
+                    Spacer(minLength: 4)
+                    Text(total).monospacedDigit()
+                        .accessibilityLabel(model.tokens.formatted(.number.locale(l.locale)))
+                    if let share = model.share {
+                        Text(share.formatted(.percent.precision(.fractionLength(0...1)).locale(l.locale)))
+                            .font(.caption2).monospacedDigit().foregroundStyle(.secondary)
+                            .frame(width: 39, alignment: .trailing)
+                    }
+                }
+                .font(.caption)
+                .accessibilityElement(children: .combine)
+            }
+        }
+    }
+
+    private func section<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
+        VStack(alignment: .leading, spacing: 5) {
+            Text(title).font(.caption.weight(.semibold)).accessibilityAddTraits(.isHeader)
+            content()
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(8)
+        .background(palette.panel, in: RoundedRectangle(cornerRadius: 7))
+    }
+
+    private func tokenLabel(_ count: MeasuredCount, compact: Bool = true) -> String {
+        guard count.knownEvents > 0, !count.overflowed else { return "—" }
+        let style = IntegerFormatStyle<Int64>.number.locale(l.locale)
+        return count.sum.formatted(compact ? style.notation(.compactName) : style) + (count.missingEvents > 0 ? "+" : "")
+    }
+}
+
+extension MenuTokenTrendRange {
+    func title(_ l: AppLanguage) -> String {
+        switch self {
+        case .day: l.text("Day", "日")
+        case .week: l.text("Week", "周")
+        case .month: l.text("Month", "月")
+        case .total: l.text("Total", "全部")
+        }
+    }
+
+    func cardTitle(_ l: AppLanguage) -> String {
+        switch self {
+        case .day: l.text("Today", "今天")
+        case .week: l.text("Last 7 days", "最近 7 天")
+        case .month: l.text("Last 30 days", "最近 30 天")
+        case .total: title(l)
+        }
+    }
+}
+
+private struct MenuTokenHeatmap: View {
+    let days: [MenuTokenAnalytics.Point]
+    let calendar: Calendar
+    let language: AppLanguage
+
+    @Environment(\.appPalette) private var palette
+    @State private var hovered: Int?
+    @State private var selected: Int?
+
+    var body: some View {
+        let index = hovered ?? selected ?? max(0, days.count - 1)
+        let day = days.indices.contains(index) ? days[index] : nil
+        VStack(alignment: .leading, spacing: 3) {
+            GeometryReader { proxy in
+                let grid = DayGrid(size: proxy.size, days: days, calendar: calendar)
+                Canvas { context, _ in
+                    let maximum = Double(max(1, days.compactMap(\.tokens).max() ?? 1))
+                    var lastMonth: Int?
+                    var nextLabel = 0.0
+                    for (offset, point) in days.enumerated() {
+                        let rect = grid.rect(for: offset)
+                        let month = calendar.component(.month, from: point.date)
+                        if lastMonth != month && rect.minX >= nextLabel {
+                            let name = point.date.formatted(.dateTime.month(.abbreviated).locale(language.locale))
+                            context.draw(Text(name).font(.system(size: 8)).foregroundStyle(.secondary),
+                                         at: CGPoint(x: rect.minX, y: 0), anchor: .topLeading)
+                            lastMonth = month
+                            nextLabel = rect.minX + 27
+                        }
+                        let fill = point.hasEvents
+                            ? palette.accent.opacity(0.23 + 0.77 * pow(Double(point.tokens ?? 0) / maximum, 0.46))
+                            : palette.border.opacity(0.6)
+                        let tile = Path(roundedRect: rect, cornerRadius: 1.7)
+                        context.fill(tile, with: .color(fill))
+                        if offset == index { context.stroke(tile, with: .color(palette.accent), lineWidth: 1) }
+                    }
+                }
+                .contentShape(Rectangle())
+                .onContinuousHover { phase in
+                    switch phase {
+                    case .active(let location):
+                        let next = grid.index(at: location)
+                        if hovered != next { hovered = next }
+                    case .ended: hovered = nil
+                    }
+                }
+                .onTapGesture(coordinateSpace: .local) { location in selected = grid.index(at: location) }
+            }
+            .frame(height: 83)
+            if let day {
+                HStack {
+                    Text(dateLabel(day.date))
+                    Spacer()
+                    Text(amountLabel(day)).monospacedDigit()
+                }
+                .font(.system(size: 10)).foregroundStyle(.secondary)
+            }
+        }
+        .focusable()
+        .onKeyPress(.leftArrow) { move(by: -1); return .handled }
+        .onKeyPress(.rightArrow) { move(by: 1); return .handled }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(language.text("Activity calendar", "活动日历")
+                            + (day.map { ", " + dateLabel($0.date) + ", " + amountLabel($0) } ?? ""))
+        .accessibilityAdjustableAction { direction in
+            switch direction {
+            case .increment: move(by: 1)
+            case .decrement: move(by: -1)
+            @unknown default: break
+            }
+        }
+    }
+
+    private func dateLabel(_ date: Date) -> String {
+        date.formatted(.dateTime.year().month(.abbreviated).day().weekday(.abbreviated).locale(language.locale))
+    }
+
+    private func amountLabel(_ day: MenuTokenAnalytics.Point) -> String {
+        if let tokens = day.tokens {
+            let count = tokens.formatted(.number.locale(language.locale)) + (day.partial ? "+" : "")
+            return language.text("\(count) tokens", "\(count) Token")
+        }
+        return day.hasEvents ? language.text("No measured token count", "暂无已计量 Token")
+            : language.text("0 tokens recorded", "记录到 0 Token")
+    }
+
+    private func move(by offset: Int) {
+        guard !days.isEmpty else { return }
+        hovered = nil
+        selected = min(days.count - 1, max(0, (selected ?? days.count - 1) + offset))
+    }
+
+    private struct DayGrid {
+        let cell: CGFloat
+        let weekdayOffset: Int
+        let count: Int
+        private let gap: CGFloat = 2
+        private let top: CGFloat = 12
+
+        init(size: CGSize, days: [MenuTokenAnalytics.Point], calendar: Calendar) {
+            let weekday = days.first.map { calendar.component(.weekday, from: $0.date) } ?? calendar.firstWeekday
+            weekdayOffset = (weekday - calendar.firstWeekday + 7) % 7
+            count = days.count
+            let columns = CGFloat(max(1, (days.count + weekdayOffset + 6) / 7))
+            cell = max(1, min((size.width - (columns - 1) * gap) / columns, (size.height - top - 6 * gap) / 7))
+        }
+
+        func rect(for index: Int) -> CGRect {
+            let offset = index + weekdayOffset
+            let x = CGFloat(offset / 7) * (cell + gap)
+            let y = top + CGFloat(offset % 7) * (cell + gap)
+            return CGRect(x: x, y: y, width: cell, height: cell)
+        }
+
+        func index(at point: CGPoint) -> Int? {
+            guard point.x >= 0, point.y >= top else { return nil }
+            let row = Int((point.y - top) / (cell + gap))
+            guard row < 7 else { return nil }
+            let column = Int(point.x / (cell + gap))
+            let index = column * 7 + row - weekdayOffset
+            guard (0..<count).contains(index), rect(for: index).contains(point) else { return nil }
+            return index
+        }
+    }
+}
+
+private struct MenuTokenTrend: View {
+    let points: [MenuTokenAnalytics.Point]
+    let cutoff: Date
+
+    @Environment(\.appPalette) private var palette
+
+    var body: some View {
+        Canvas { context, size in
+            guard size.width > 8, size.height > 8,
+                  let first = points.first, let last = points.last else { return }
+            let horizontal = max(1, last.date.timeIntervalSince(first.date))
+            let maximum = Double(max(1, points.compactMap(\.tokens).max() ?? 1))
+            let bottom = size.height - 3
+            let visible = points.compactMap { point -> CGPoint? in
+                guard point.date <= cutoff, point.tokens != nil || !point.hasEvents else { return nil }
+                let time = point.date.timeIntervalSince(first.date) / horizontal
+                let height = Double(point.tokens ?? 0) / maximum
+                return CGPoint(x: 3 + time * (size.width - 6), y: bottom - height * (bottom - 3))
+            }
+            guard let start = visible.first, let end = visible.last else { return }
+            var curve = Path()
+            curve.move(to: start)
+            for (from, to) in zip(visible, visible.dropFirst()) {
+                let middle = (from.x + to.x) / 2
+                curve.addCurve(to: to, control1: CGPoint(x: middle, y: from.y),
+                               control2: CGPoint(x: middle, y: to.y))
+            }
+            if visible.count > 1 {
+                var area = curve
+                area.addLine(to: CGPoint(x: end.x, y: bottom))
+                area.addLine(to: CGPoint(x: start.x, y: bottom))
+                area.closeSubpath()
+                context.fill(area, with: .linearGradient(
+                    Gradient(colors: [palette.accent.opacity(0.30), palette.accent.opacity(0.02)]),
+                    startPoint: .zero, endPoint: CGPoint(x: 0, y: bottom)
+                ))
+                context.stroke(curve, with: .color(palette.accent), style: StrokeStyle(lineWidth: 1.5, lineCap: .round))
+            }
+            context.fill(Path(ellipseIn: CGRect(x: end.x - 2, y: end.y - 2, width: 4, height: 4)),
+                         with: .color(palette.accent))
+        }
+    }
+}

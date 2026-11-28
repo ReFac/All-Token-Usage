@@ -30,23 +30,38 @@ struct DashboardView: View {
     @Bindable var model: UsageAppModel
     @Environment(\.appPalette) private var palette
     @State private var window: UsageWindow = .all
+    @State private var customRange: DateInterval?
+    @State private var editingRange = false
+    @State private var widgetQuotaOpen: UUID?
     @State private var provider: Provider?
     @State private var origin: UsageOrigin = .all
     @State private var search = ""
     @State private var selectedConversation: ConversationKey?
     @State private var historyProject: HistoryProjectKey?
+    @State private var focusedProjectCollapsed = false
     @State private var collapsedProjects: Set<HistoryProjectKey> = []
     @State private var expandedModelCosts: Set<Provider?> = []
 
     private var l: AppLanguage { model.language }
+    private var from: Date? { window == .custom ? customRange?.start : window.since }
+    private var until: Date? { window == .custom ? customRange?.end : nil }
+    private var chartEnd: Date { until.map { $0.addingTimeInterval(-0.001) } ?? Date() }
+    private var customSingleDay: Bool {
+        guard window == .custom, let customRange else { return false }
+        return Calendar.current.isDate(customRange.start, inSameDayAs: chartEnd)
+    }
 
     private var records: [UsageRecord] {
-        let since = window.since
-        if provider == nil, origin == .all, since == nil { return model.snapshot.records }
+        let since = from
+        let end = until
+        let hasRemoved = model.settings.sourceOptions?.values.contains { $0.mode == .removed } == true
+        if !hasRemoved, provider == nil, origin == .all, since == nil, end == nil { return model.snapshot.records }
         return model.snapshot.records.filter { record in
-            guard (provider == nil || record.provider == provider), origin.includes(record) else { return false }
-            guard let since else { return true }
-            return (record.timestamp ?? .distantPast) >= since
+            guard (provider == nil || record.provider == provider), origin.includes(record),
+                  model.settings.sourcePreference(for: record.provider).mode != .removed else { return false }
+            if let since, !(record.timestamp.map { $0 >= since } ?? false) { return false }
+            if let end, !(record.timestamp.map { $0 < end } ?? false) { return false }
+            return true
         }
     }
 
@@ -55,11 +70,24 @@ struct DashboardView: View {
     }
 
     private var conversationInventory: [ConversationInventoryEntry] {
-        model.snapshot.filteredInventory(provider: provider, since: window.since).filter { origin.includes($0.origin) }
+        model.snapshot.filteredInventory(provider: provider).filter {
+            origin.includes($0.origin) && model.settings.sourcePreference(for: $0.provider).mode != .removed
+        }
     }
 
     private var usageProviders: [Provider] {
-        model.settings.orderedProviders.filter(Provider.usageProviders.contains)
+        let active = model.settings.activeSources(in: model.snapshot, matchingOrigin: origin.includes)
+        let measured = Set(model.snapshot.records.lazy.map(\.provider))
+        return active.filter {
+            Provider.usageProviders.contains($0) || !SourceCatalog.quotaProviders.contains($0) || measured.contains($0)
+        }
+    }
+
+    private var providerChoices: [Provider] {
+        if model.page == .overview {
+            return model.settings.activeSources(in: model.snapshot, matchingOrigin: origin.includes)
+        }
+        return usageProviders
     }
 
     private var layoutScope: DashboardLayoutScope { provider == nil ? .overall : .provider }
@@ -86,16 +114,25 @@ struct DashboardView: View {
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background(palette.canvas)
+            .background { DashboardBackdrop() }
             .navigationTitle(model.page.title(l))
             .toolbar {
                 ToolbarItemGroup(placement: .automatic) {
+                    UsageSyncStatus(model: model)
                     if model.page == .overview || model.page == .conversations || model.page == .models {
-                        Picker(l.text("Period", "时段"), selection: $window) {
-                            ForEach(UsageWindow.allCases) { item in Text(item.title(l)).tag(item) }
+                        Picker(l.text("Period", "时段"), selection: Binding(get: { window }, set: { item in
+                            if item == .custom { editingRange = true }
+                            else { window = item }
+                        })) {
+                            ForEach(UsageWindow.allCases.filter { $0 != .custom || window == .custom }) { item in
+                                Text(item.title(l)).tag(item)
+                            }
                         }
                         .pickerStyle(.menu)
                         .labelsHidden()
+                        Button(l.text("Custom date range", "自定义日期范围"), systemImage: "calendar") { editingRange = true }
+                            .labelStyle(.iconOnly)
+                            .help(l.text("Choose a custom start and end time", "选择自定义起止时间"))
                         if !remoteOrigins.isEmpty {
                             Picker(l.text("Host", "主机"), selection: $origin) {
                                 Text(l.text("All hosts", "所有主机")).tag(UsageOrigin.all)
@@ -105,12 +142,16 @@ struct DashboardView: View {
                             .pickerStyle(.menu)
                             .labelsHidden()
                         }
-                        Picker(l.text("CLI", "CLI"), selection: $provider) {
-                            Text(l.text("All CLIs", "所有 CLI")).tag(Provider?.none)
-                            ForEach(usageProviders) { item in Text(item.name).tag(Optional(item)) }
+                        if model.page == .overview {
+                            ProviderOrderPicker(model: model, providers: providerChoices, selection: $provider)
+                        } else {
+                            Picker(l.text("CLI", "CLI"), selection: $provider) {
+                                Text(l.text("All CLIs", "所有 CLI")).tag(Provider?.none)
+                                ForEach(providerChoices) { item in Text(item.name).tag(Optional(item)) }
+                            }
+                            .pickerStyle(.menu)
+                            .labelsHidden()
                         }
-                        .pickerStyle(.menu)
-                        .labelsHidden()
                     }
                     if model.page == .overview {
                         Button(action: openLayoutSettings) {
@@ -133,6 +174,28 @@ struct DashboardView: View {
         .environment(\.providerLogoStyle, model.settings.providerLogoStyle)
         .tint(palette.accent)
         .frame(minWidth: 850, minHeight: 600)
+        .sheet(isPresented: $editingRange) {
+            DashboardDateRangeSheet(range: customRange, language: l) { selected in
+                customRange = selected
+                window = .custom
+            }
+        }
+        .onChange(of: providerChoices) { _, choices in
+            if (model.page == .overview || model.page == .conversations || model.page == .models),
+               let provider, !choices.contains(provider) {
+                self.provider = nil
+            }
+        }
+        .onChange(of: model.widgetDestination?.id, initial: true) { _, _ in
+            guard let destination = model.widgetDestination else { return }
+            provider = destination.provider
+            origin = .local
+            window = .all
+            search = ""
+            selectProject(nil)
+            selectedConversation = nil
+            widgetQuotaOpen = destination.quota ? destination.id : nil
+        }
     }
 
     private var sidebar: some View {
@@ -198,20 +261,42 @@ struct DashboardView: View {
         let compact = display.enabled && layout.density == .compact
         let heading = provider.map { l.text("\($0.name) overview", "\($0.name) 概览") }
             ?? l.text("Usage overview", "用量概览")
-        return ScrollView {
-            LazyVStack(alignment: .leading, spacing: compact ? 10 : 18) {
-                Text(heading).font(.system(size: 29, weight: .semibold))
-                if display.enabled {
-                    customDashboard(layout, records: visibleRecords, summary: summary, compact: compact)
-                } else {
-                    defaultDashboard(visibleRecords, summary: summary)
+        return ScrollViewReader { proxy in
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: compact ? 10 : 18) {
+                    Text(heading).font(.system(size: 29, weight: .semibold))
+                    if window == .custom, let customRange { dateRangeSummary(customRange) }
+                    if display.enabled {
+                        if widgetQuotaOpen != nil, !layout.visibleSections(in: layoutScope).contains(.subscriptionQuota) {
+                            subscriptionQuota
+                        }
+                        customDashboard(layout, records: visibleRecords, summary: summary, compact: compact)
+                    } else {
+                        defaultDashboard(visibleRecords, summary: summary)
+                    }
                 }
+                .padding(compact ? 18 : 28)
+                .frame(maxWidth: 1280)
+                .frame(maxWidth: .infinity)
             }
-            .padding(compact ? 18 : 28)
-            .frame(maxWidth: 1280)
-            .frame(maxWidth: .infinity)
+            .task(id: widgetQuotaOpen) {
+                guard widgetQuotaOpen != nil else { return }
+                await Task.yield()
+                proxy.scrollTo(DashboardSectionID.subscriptionQuota, anchor: .top)
+            }
         }
         .id(provider)
+    }
+
+    private func dateRangeSummary(_ range: DateInterval) -> some View {
+        let format = Date.FormatStyle.dateTime.year().month(.abbreviated).day().hour().minute().locale(l.locale)
+        return Text(range.start.formatted(format) + " – " + range.end.formatted(format))
+            .font(.subheadline).foregroundStyle(.secondary)
+    }
+
+    private func dailyUsage(_ events: [UsageRecord]) -> some View {
+        ProviderDailyChart(records: events, language: l, start: from, end: chartEnd, hourly: customSingleDay)
+            .id(window == .custom ? customRange : nil)
     }
 
     private func openLayoutSettings() {
@@ -224,7 +309,7 @@ struct DashboardView: View {
     private func defaultDashboard(_ visibleRecords: [UsageRecord], summary: UsageSummary) -> some View {
         if let provider {
             providerOverview(provider, records: visibleRecords, summary: summary)
-            if showsCursorAccount { CursorAccountUsageView(model: model, since: window.sinceUTC) }
+            if showsCursorAccount { cursorAccountUsage }
         } else {
             overallOverview(visibleRecords, summary: summary)
         }
@@ -236,7 +321,9 @@ struct DashboardView: View {
     private func customDashboard(
         _ layout: DashboardLayoutPreferences, records events: [UsageRecord], summary: UsageSummary, compact: Bool
     ) -> some View {
-        let sections = layout.visibleSections(in: layoutScope).filter { $0 != .cursorAccount || showsCursorAccount }
+        let sections = layout.visibleSections(in: layoutScope).filter { section in
+            (section != .cursorAccount || showsCursorAccount) && (section != .subscriptionQuota || origin.includes(nil))
+        }
         if sections.isEmpty {
             ContentUnavailableView {
                 Label(l.text("No dashboard sections are visible", "暂无可见的仪表盘模块"), systemImage: "rectangle.3.group")
@@ -275,23 +362,25 @@ struct DashboardView: View {
             }
             .dashboardPanel()
         case .dailyActivity:
-            DailyHeatmap(records: events, language: l, since: window.since)
+            DailyHeatmap(records: events, language: l, since: from, through: chartEnd)
         case .tokenDistribution:
             TokenDistribution(records: events, language: l)
         case .providers:
             providerCards(events)
         case .dailyUsage:
-            ProviderDailyChart(records: events, language: l, start: window.since)
+            dailyUsage(events)
         case .byModel:
             UsageBreakdownPanel(title: l.text("By model", "按模型"), rows: modelBreakdown(events), language: l)
         case .byProject:
-            UsageBreakdownPanel(title: l.text("By project", "按项目"), rows: projectBreakdown(events), language: l)
+            UsageBreakdownPanel(title: l.text("By project", "按项目"), rows: projectBreakdown(events), language: l, openProject: openProject)
         case .cursorAccount:
-            CursorAccountUsageView(model: model, since: window.sinceUTC)
+            cursorAccountUsage
         case .modelCosts:
             ModelCostPanel(model: model, records: events, expanded: modelCostExpansion)
         case .recentConversations:
             recentPanel
+        case .subscriptionQuota:
+            subscriptionQuota
         }
     }
 
@@ -318,13 +407,16 @@ struct DashboardView: View {
                 overallMetrics(events, summary: summary)
 
                 HStack(alignment: .top, spacing: 12) {
-                    DailyHeatmap(records: events, language: l, since: window.since)
+                    DailyHeatmap(records: events, language: l, since: from, through: chartEnd)
                     TokenDistribution(records: events, language: l)
                 }
             }
             .dashboardPanel()
 
+            subscriptionQuota
+            dailyUsage(events)
             providerCards(events)
+            UsageBreakdownPanel(title: l.text("By project", "按项目"), rows: projectBreakdown(events), language: l, openProject: openProject)
         }
     }
 
@@ -340,13 +432,11 @@ struct DashboardView: View {
 
     private func overallMetrics(_ events: [UsageRecord], summary: UsageSummary) -> some View {
         let days = Set(events.compactMap(\.timestamp).map { Calendar.current.startOfDay(for: $0) }).count
-        let ratio = summary.cacheHitRate?.formatted(.percent.precision(.fractionLength(0...1)).locale(l.locale)) ?? "—"
         return LazyVGrid(columns: metricColumns(2), spacing: 10) {
             metric(l.text("Total tokens", "Token 总量"), summary.total.displayText(l.locale), "number", .indigo)
             metric(l.text("Est. API cost", "预估 API 成本"), model.costText(summary.cost), "dollarsign", .teal)
             metric(l.text("Active days", "活跃天数"), number(days), "calendar", .blue)
-            metric(l.text("Cache hit rate", "缓存命中率"), ratio, "archivebox", .purple)
-                .help(l.text("Cache reads as a share of measured input.", "缓存读取量占已记录输入量的比重。"))
+            metric(l.text("Cache hit rate", "缓存命中率"), cacheRate(summary), "archivebox", .purple).help(cacheRateHelp)
         }
     }
 
@@ -355,15 +445,29 @@ struct DashboardView: View {
             VStack(alignment: .leading, spacing: 14) {
                 analyticsHeader(l.text("Usage summary", "用量概要"), provider: cli)
                 providerMetrics(records, summary: summary)
-                ProviderDailyChart(records: records, language: l, start: window.since)
+                dailyUsage(records)
             }
             .dashboardPanel()
 
+            subscriptionQuota
             HStack(alignment: .top, spacing: 12) {
                 UsageBreakdownPanel(title: l.text("By model", "按模型"), rows: modelBreakdown(records), language: l)
-                UsageBreakdownPanel(title: l.text("By project", "按项目"), rows: projectBreakdown(records), language: l)
+                UsageBreakdownPanel(title: l.text("By project", "按项目"), rows: projectBreakdown(records), language: l, openProject: openProject)
             }
         }
+    }
+
+    @ViewBuilder
+    private var subscriptionQuota: some View {
+        if origin.includes(nil) {
+            let accounts = model.settings.trackedQuotaAccounts(in: model.snapshot.accounts)
+            DashboardQuotaPanel(accounts: accounts.filter { provider == nil || $0.provider == provider }, language: l)
+                .id(DashboardSectionID.subscriptionQuota)
+        }
+    }
+
+    private var cursorAccountUsage: some View {
+        CursorAccountUsageView(model: model, since: window == .custom ? from : window.sinceUTC, until: until)
     }
 
     private func providerMetrics(_ records: [UsageRecord], summary: UsageSummary) -> some View {
@@ -372,11 +476,7 @@ struct DashboardView: View {
             metric(l.text("Input tokens", "输入 Token"), summary.input.displayText(l.locale), "arrow.down.left", .blue)
             metric(l.text("Output tokens", "输出 Token"), summary.output.displayText(l.locale), "arrow.up.right", .teal)
             metric(l.text("Cache tokens", "缓存 Token"), summary.cacheTokens.displayText(l.locale), "archivebox", .orange)
-            metric(l.text("Cache hit rate", "缓存命中率"),
-                   summary.cacheHitRate?.formatted(.percent.precision(.fractionLength(0...1)).locale(l.locale)) ?? "—",
-                   "scope", .green)
-                .help(l.text("Cached input divided by input for requests that report both counts.",
-                             "仅对同时报告输入与缓存命中的请求计算命中率。"))
+            metric(l.text("Cache hit rate", "缓存命中率"), cacheRate(summary), "scope", .green).help(cacheRateHelp)
             metric(l.text("Reasoning tokens", "推理 Token"), summary.reasoning.displayText(l.locale), "sparkle", .purple)
             metric(l.text("Conversations / events", "对话 / 事件"), number(conversations) + " / " + number(records.count), "bubble.left.and.bubble.right", .indigo)
             metric(l.text("Est. API cost", "预估 API 成本"), model.costText(summary.cost), "dollarsign", .teal)
@@ -430,6 +530,8 @@ struct DashboardView: View {
                     }
                     .buttonStyle(.plain)
                     .accessibilityHint(l.text("Opens the CLI overview", "打开该 CLI 的概览"))
+                    .contextMenu { ProviderMoveActions(provider: source.provider, peers: usageProviders, model: model) }
+                    .providerOrderTarget(source.provider, peers: usageProviders, model: model)
                 }
             }
         }
@@ -445,6 +547,7 @@ struct DashboardView: View {
                 ProviderMark(provider: cli)
                 Text(cli.name).font(.headline)
                 Spacer(minLength: 4)
+                providerOrderGrip(cli, language: l)
                 Image(systemName: "chevron.right").font(.caption2.weight(.semibold)).foregroundStyle(.tertiary)
             }
             HStack(spacing: 7) {
@@ -480,10 +583,18 @@ struct DashboardView: View {
     }
 
     private func projectBreakdown(_ records: [UsageRecord]) -> [UsageBreakdown] {
-        Dictionary(grouping: records, by: \.project).map { path, events in
-            let name = path?.split { $0 == "/" || $0 == "\\" }.last.map(String.init) ?? l.text("Unknown project", "未知项目")
-            return UsageBreakdown(id: path.map { "project:\($0)" } ?? "unknown", title: name, detail: path, events: events)
+        Dictionary(grouping: records) { HistoryProjectKey(path: $0.project, origin: $0.origin) }.map { project, events in
+            UsageBreakdown(id: project.stableID, title: project.title(l), detail: project.filterTitle(l), project: project, events: events)
         }
+    }
+
+    private func cacheRate(_ summary: UsageSummary) -> String {
+        summary.cacheHitRate?.formatted(.percent.precision(.fractionLength(0...1)).locale(l.locale)) ?? "—"
+    }
+
+    private var cacheRateHelp: String {
+        l.text("Cached input divided by input for requests that report both counts.",
+               "仅对同时报告输入与缓存命中的请求计算命中率。")
     }
 
     private func number(_ value: Int) -> String { value.formatted(.number.locale(l.locale)) }
@@ -500,7 +611,7 @@ struct DashboardView: View {
                 Spacer(minLength: 4)
                 Button(l.text("View all", "查看全部")) {
                     search = ""
-                    historyProject = nil
+                    selectProject(nil)
                     model.page = .conversations
                 }
                     .buttonStyle(.link)
@@ -508,12 +619,9 @@ struct DashboardView: View {
             if items.isEmpty {
                 Text(l.text("No recent conversations.", "暂无最近对话。")).foregroundStyle(.secondary)
             } else {
-                RecentConversationRows(items: items, pricing: model.snapshot.pricing, language: l) { item in
+                RecentConversationRows(items: items, pricing: model.snapshot.pricing, language: l, openProject: openProject) { item in
+                    openProject(HistoryProjectKey(item))
                     selectedConversation = item.id
-                    search = ""
-                    historyProject = nil
-                    collapsedProjects.remove(HistoryProjectKey(item))
-                    model.page = .conversations
                 }
             }
         }
@@ -536,6 +644,7 @@ struct DashboardView: View {
                                          "按项目浏览，查看对话及子会话的 Token 用量。"))
                 .padding(.horizontal, 28)
                 .padding(.top, 28)
+            if window == .custom, let customRange { dateRangeSummary(customRange).padding(.horizontal, 28) }
             HStack(spacing: 0) {
                 historyList(projects: projects, visible: groups, filter: project)
                     .frame(minWidth: 240, idealWidth: 295, maxWidth: 320)
@@ -547,14 +656,11 @@ struct DashboardView: View {
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
             }
-            .background(palette.panel, in: RoundedRectangle(cornerRadius: 12))
+            .usageSurface(palette.panel)
             .clipShape(RoundedRectangle(cornerRadius: 12))
             .overlay { RoundedRectangle(cornerRadius: 12).strokeBorder(palette.border, lineWidth: 1) }
             .padding(.horizontal, 28)
             .padding(.bottom, 24)
-        }
-        .onChange(of: query) { _, next in
-            if !next.isEmpty { collapsedProjects.subtract(groups.map(\.id)) }
         }
     }
 
@@ -574,8 +680,8 @@ struct DashboardView: View {
                 .padding(9)
                 .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 7))
 
-                if projects.count > 1 {
-                    Picker(l.text("Project", "项目"), selection: Binding(get: { filter }, set: { historyProject = $0 })) {
+                if projects.count > 1 || filter != nil {
+                    Picker(l.text("Project", "项目"), selection: Binding(get: { filter }, set: selectProject)) {
                         Text(l.text("All projects", "所有项目")).tag(HistoryProjectKey?.none)
                         ForEach(projects) { entry in
                             Text(entry.id.filterTitle(l)).tag(Optional(entry.id))
@@ -592,21 +698,12 @@ struct DashboardView: View {
             } else {
                 List(selection: $selectedConversation) {
                     ForEach(visible) { project in
-                        DisclosureGroup(isExpanded: projectExpansion(project.id)) {
+                        projectHeader(project)
+                            .listRowSeparator(.hidden)
+                        if projectExpansion(project.id).wrappedValue {
                             ForEach(project.conversations) { item in
-                                historyRow(item).tag(item.id)
+                                historyRow(item).padding(.leading, 20).tag(item.id)
                             }
-                        } label: {
-                            HStack(spacing: 6) {
-                                Image(systemName: "folder").foregroundStyle(.secondary).accessibilityHidden(true)
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(project.id.title(l)).font(.caption.weight(.semibold)).lineLimit(1)
-                                    if let origin = project.id.origin {
-                                        Text(origin).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
-                                    }
-                                }
-                            }
-                            .help(project.id.filterTitle(l))
                         }
                     }
                 }
@@ -616,8 +713,66 @@ struct DashboardView: View {
         }
     }
 
+    private func projectHeader(_ project: HistoryProjectGroup) -> some View {
+        let expansion = projectExpansion(project.id)
+        let count = number(project.conversations.count)
+        let conversationCount = l.text(project.conversations.count == 1 ? "1 conversation" : "\(count) conversations", "\(count) 个对话")
+        let label = [project.id.title(l), project.id.origin, conversationCount].compactMap { $0 }.joined(separator: " · ")
+        return HStack(spacing: 7) {
+            Button {
+                expansion.wrappedValue.toggle()
+            } label: {
+                Image(systemName: expansion.wrappedValue ? "chevron.down" : "chevron.right")
+                    .font(.caption2.weight(.semibold)).foregroundStyle(.secondary)
+                    .frame(width: 14, height: 22)
+            }
+            .buttonStyle(.borderless)
+            .accessibilityLabel(expansion.wrappedValue ? l.text("Collapse project", "折叠项目") : l.text("Expand project", "展开项目"))
+            Button {
+                openProject(project.id)
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "folder").foregroundStyle(.secondary).accessibilityHidden(true)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(project.id.title(l)).font(.caption.weight(.semibold)).lineLimit(1)
+                        if let origin = project.id.origin {
+                            Text(origin).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+                        }
+                    }
+                    Spacer(minLength: 3)
+                    Text(count).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.borderless)
+            .help(project.id.filterTitle(l))
+            .accessibilityLabel(label)
+            .accessibilityHint(l.text("Opens all conversations for this project", "查看此项目的全部对话"))
+        }
+    }
+
+    private func openProject(_ key: HistoryProjectKey) {
+        search = ""
+        selectedConversation = nil
+        window = .all
+        provider = nil
+        selectProject(key)
+        focusedProjectCollapsed = false
+        model.page = .conversations
+    }
+
+    private func selectProject(_ key: HistoryProjectKey?) {
+        if historyProject != key {
+            focusedProjectCollapsed = false
+            historyProject = key
+        }
+    }
+
     private func projectExpansion(_ key: HistoryProjectKey) -> Binding<Bool> {
-        Binding(get: { !collapsedProjects.contains(key) }, set: { expanded in
+        if historyProject == key {
+            return Binding(get: { !focusedProjectCollapsed }, set: { focusedProjectCollapsed = !$0 })
+        }
+        return Binding(get: { !collapsedProjects.contains(key) }, set: { expanded in
             if expanded { collapsedProjects.remove(key) }
             else { collapsedProjects.insert(key) }
         })
@@ -656,6 +811,7 @@ struct DashboardView: View {
 
     private func conversationDetail(_ item: ConversationUsage) -> some View {
         let summary = UsageSummary(item.records, pricing: model.snapshot.pricing)
+        let hasChildren = item.members.contains { $0 != item.id }
         return ScrollView {
             VStack(alignment: .leading, spacing: 17) {
                 HStack {
@@ -682,14 +838,14 @@ struct DashboardView: View {
                         .font(.subheadline.weight(.medium))
                         .foregroundStyle(.secondary)
                 } else {
-                    if item.members.count > 1 {
+                    if hasChildren {
                         Text(l.text("Group token usage", "本组 Token 用量")).font(.headline)
                     }
                     countBreakdown(summary)
                     Text(l.text("Model breakdown", "按模型统计")).font(.headline)
-                    modelRows(item.records)
+                    ModelUsageTable(model: model, events: item.records)
                 }
-                if item.members.count > 1 || item.isUnlinkedReviewGroup {
+                if hasChildren || item.isUnlinkedReviewGroup {
                     historyMembers(item)
                 }
             }
@@ -727,7 +883,7 @@ struct DashboardView: View {
             } else {
                 VStack(alignment: .leading, spacing: 9) {
                     countBreakdown(summary)
-                    modelRows(events)
+                    ModelUsageTable(model: model, events: events)
                 }
                 .padding(.top, 8)
             }
@@ -753,8 +909,9 @@ struct DashboardView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 20) {
                 pageHeading(l.text("Model usage", "模型用量"),
-                            subtitle: l.text("Compare tokens and estimated API cost by model.", "按模型比较 Token 用量和预估 API 成本。"))
-                modelRows(records)
+                            subtitle: l.text("Compare tokens, cache hit rate, and estimated API cost by model.", "按模型比较 Token 用量、缓存命中率和预估 API 成本。"))
+                if window == .custom, let customRange { dateRangeSummary(customRange) }
+                ModelUsageTable(model: model, events: records)
             }
             .padding(28)
             .frame(maxWidth: 1280)
@@ -762,70 +919,8 @@ struct DashboardView: View {
         }
     }
 
-    private func modelRows(_ events: [UsageRecord]) -> some View {
-        let groups = Dictionary(grouping: events, by: ModelRow.Key.init)
-        let rows = groups.map { key, records in
-            ModelRow(id: key, summary: UsageSummary(records, pricing: model.snapshot.pricing))
-        }.sorted(by: ModelRow.isHigherUsage)
-        return VStack(alignment: .leading, spacing: 0) {
-            HStack {
-                Text(l.text("Model", "模型")).frame(maxWidth: .infinity, alignment: .leading)
-                Text(l.text("Tokens", "Token 数")).frame(width: 92, alignment: .trailing)
-                Text(l.text("Est. cost", "预估成本")).frame(width: 92, alignment: .trailing)
-            }
-            .font(.caption.weight(.medium))
-            .foregroundStyle(.secondary)
-            .padding(12)
-            if rows.isEmpty {
-                Divider()
-                Text(l.text("No model usage for this period.", "此时段暂无模型用量。"))
-                    .foregroundStyle(.secondary).padding(12)
-            }
-            ForEach(rows) { item in
-                Divider()
-                DisclosureGroup {
-                    countBreakdown(item.summary).padding(.vertical, 8)
-                } label: {
-                    HStack {
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text(item.id.name ?? l.text("Unknown model", "未知模型")).fontWeight(.medium)
-                            Text([item.id.provider.name, item.id.vendor].compactMap { $0 }.joined(separator: " · "))
-                                .font(.caption).foregroundStyle(.secondary)
-                        }
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        Text(item.summary.total.displayText(l.locale)).frame(width: 92, alignment: .trailing)
-                        Text(model.costText(item.summary.cost)).frame(width: 92, alignment: .trailing)
-                    }
-                    .monospacedDigit()
-                }
-                .padding(12)
-            }
-        }
-        .background(palette.panel, in: RoundedRectangle(cornerRadius: 10))
-        .overlay { RoundedRectangle(cornerRadius: 10).strokeBorder(palette.border, lineWidth: 1) }
-    }
-
     private func countBreakdown(_ summary: UsageSummary) -> some View {
-        LazyVGrid(columns: [GridItem(.adaptive(minimum: 118), alignment: .leading)], alignment: .leading, spacing: 10) {
-            amount(l.text("Total", "总量"), summary.total.displayText(l.locale))
-            amount(l.text("Input", "输入"), summary.input.displayText(l.locale))
-            amount(l.text("Output", "输出"), summary.output.displayText(l.locale))
-            amount(l.text("Cache hit", "缓存命中"), summary.cacheHit.displayText(l.locale))
-            amount(l.text("Cache miss", "缓存未命中"), summary.cacheMiss.displayText(l.locale))
-            amount(l.text("Cache write", "缓存写入"), summary.cacheWrite.displayText(l.locale))
-            amount(l.text("Cache tokens", "缓存 Token"), summary.cacheTokens.displayText(l.locale))
-            amount(l.text("Reasoning", "推理"), summary.reasoning.displayText(l.locale))
-            amount(l.text("Est. cost", "预估成本"), model.costText(summary.cost))
-        }
-        .padding(12)
-        .background(.quaternary.opacity(0.36), in: RoundedRectangle(cornerRadius: 8))
-    }
-
-    private func amount(_ label: String, _ value: String) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Text(label).font(.caption).foregroundStyle(.secondary)
-            Text(value).font(.system(.body, design: .monospaced).weight(.medium)).textSelection(.enabled)
-        }
+        ModelUsageMetrics(summary: summary, cost: model.costText(summary.cost), language: l)
     }
 
     private func metric(_ label: String, _ value: String, _ icon: String, _ tint: Color) -> some View {
@@ -865,7 +960,7 @@ private enum UsageOrigin: Hashable {
 }
 
 private enum UsageWindow: String, CaseIterable, Identifiable {
-    case all, today, week, month
+    case all, today, week, month, custom
 
     var id: Self { self }
 
@@ -882,7 +977,7 @@ private enum UsageWindow: String, CaseIterable, Identifiable {
     private func since(in calendar: Calendar) -> Date? {
         let today = calendar.startOfDay(for: Date())
         switch self {
-        case .all: return nil
+        case .all, .custom: return nil
         case .today: return today
         case .week: return calendar.date(byAdding: .day, value: -6, to: today)
         case .month: return calendar.date(byAdding: .day, value: -29, to: today)
@@ -895,31 +990,8 @@ private enum UsageWindow: String, CaseIterable, Identifiable {
         case .today: language.text("Today", "今天")
         case .week: language.text("Last 7 days", "最近 7 天")
         case .month: language.text("Last 30 days", "最近 30 天")
+        case .custom: language.text("Custom date range…", "自定义日期范围…")
         }
-    }
-}
-
-private struct ModelRow: Identifiable {
-    struct Key: Hashable {
-        let provider: Provider
-        let name: String?
-        let vendor: String?
-
-        init(_ record: UsageRecord) {
-            provider = record.provider
-            name = record.model
-            vendor = record.modelVendor
-        }
-    }
-
-    let id: Key
-    let summary: UsageSummary
-
-    static func isHigherUsage(_ first: Self, _ second: Self) -> Bool {
-        if first.summary.total.sum != second.summary.total.sum { return first.summary.total.sum > second.summary.total.sum }
-        return [first.id.name ?? "", first.id.provider.name, first.id.vendor ?? ""].lexicographicallyPrecedes(
-            [second.id.name ?? "", second.id.provider.name, second.id.vendor ?? ""]
-        )
     }
 }
 
@@ -1092,11 +1164,19 @@ private enum TokenSeries: String, CaseIterable, Identifiable {
 private struct ProviderDailyChart: View {
     let records: [UsageRecord]
     let language: AppLanguage
-    var start: Date? = nil
-    var end = Date()
-    @State private var hourly = true
+    let start: Date?
+    let end: Date
+    @State private var hourly: Bool
     @State private var visible: Set<TokenSeries> = Set(TokenSeries.allCases)
     @Environment(\.compactDashboardSections) private var compact
+
+    init(records: [UsageRecord], language: AppLanguage, start: Date? = nil, end: Date = Date(), hourly: Bool = false) {
+        self.records = records
+        self.language = language
+        self.start = start
+        self.end = end
+        _hourly = State(initialValue: hourly)
+    }
 
     private struct Segment: Identifiable {
         let interval: DateInterval
@@ -1132,6 +1212,7 @@ private struct ProviderDailyChart: View {
     var body: some View {
         let grouping = UsageTimeGrouping(timestamps: records.compactMap(\.timestamp), start: start, end: end)
         let values = segments(in: grouping)
+        let singleDay = grouping.domain.end == Calendar.current.dateInterval(of: .day, for: grouping.domain.start)?.end
         let hourTicks = hourly ? grouping.hoursOfSingleDay.enumerated().compactMap { index, interval in
             index.isMultiple(of: 4) ? interval.start : nil
         } : []
@@ -1140,8 +1221,8 @@ private struct ProviderDailyChart: View {
                 Text(hourly ? language.text("Hourly token usage", "每小时 Token 用量") : language.text("Daily token usage", "每日 Token 用量")).font(.headline)
                 Spacer()
                 Picker(language.text("Group by", "汇总粒度"), selection: $hourly) {
-                    Text(language.text("Hour", "小时")).tag(true)
                     Text(language.text("Day", "天")).tag(false)
+                    Text(language.text("Hour", "小时")).tag(true)
                 }.pickerStyle(.segmented).labelsHidden().fixedSize()
             }
             if values.isEmpty {
@@ -1163,14 +1244,26 @@ private struct ProviderDailyChart: View {
                 .chartForegroundStyleScale(domain: TokenSeries.allCases.map(\.rawValue), range: TokenSeries.allCases.map(\.color))
                 .chartXScale(domain: grouping.domain.start...grouping.domain.end)
                 .chartXAxis {
-                    if hourTicks.isEmpty {
-                        AxisMarks(values: .automatic(desiredCount: 6))
-                    } else {
+                    if !hourTicks.isEmpty {
                         AxisMarks(values: hourTicks) {
                             AxisGridLine()
                             AxisTick()
                             AxisValueLabel(format: .dateTime.hour().locale(language.locale))
                         }
+                    } else if !hourly && singleDay {
+                        AxisMarks(values: [grouping.domain.start]) {
+                            AxisGridLine()
+                            AxisTick()
+                            AxisValueLabel(format: .dateTime.month(.abbreviated).day().locale(language.locale))
+                        }
+                    } else if !hourly {
+                        AxisMarks(values: .automatic(desiredCount: 6)) {
+                            AxisGridLine()
+                            AxisTick()
+                            AxisValueLabel(format: .dateTime.month(.abbreviated).day().locale(language.locale))
+                        }
+                    } else {
+                        AxisMarks(values: .automatic(desiredCount: 6))
                     }
                 }
                 .chartLegend(.hidden)
@@ -1224,6 +1317,7 @@ private struct DailyHeatmap: View {
     let records: [UsageRecord]
     let language: AppLanguage
     var since: Date?
+    var through: Date = Date()
     @State private var selected: ActivityDay?
 
     private struct ActivityDay: Identifiable {
@@ -1239,7 +1333,7 @@ private struct DailyHeatmap: View {
 
     var body: some View {
         let calendar = Calendar.current
-        let today = calendar.startOfDay(for: Date())
+        let today = calendar.startOfDay(for: through)
         let yearStart = calendar.date(byAdding: .day, value: -364, to: today) ?? today
         let earliest = min(today, max(yearStart, since.map { calendar.startOfDay(for: $0) } ?? yearStart))
         let first = calendar.dateInterval(of: .weekOfYear, for: earliest)?.start ?? earliest
@@ -1298,7 +1392,7 @@ private struct DailyHeatmap: View {
                 if rows.isEmpty {
                     ContentUnavailableView(language.text("No recorded activity", "当天没有记录"), systemImage: "calendar")
                 } else {
-                    ProviderDailyChart(records: rows, language: language, start: day.date, end: day.date)
+                    ProviderDailyChart(records: rows, language: language, start: day.date, end: day.date, hourly: true)
                     ForEach(Provider.allCases) { provider in
                         let group = rows.filter { $0.provider == provider }
                         if !group.isEmpty {
@@ -1521,15 +1615,18 @@ private struct UsageBreakdown: Identifiable {
     let id: String
     let title: String
     var detail: String?
+    var project: HistoryProjectKey?
     let tokens: Int64?
+    let cacheHitRate: Double?
     let partialTokens: Bool
     let conversations: Int
     let eventCount: Int
 
-    init(id: String, title: String, detail: String? = nil, events: [UsageRecord]) {
+    init(id: String, title: String, detail: String? = nil, project: HistoryProjectKey? = nil, events: [UsageRecord]) {
         self.id = id
         self.title = title
         self.detail = detail
+        self.project = project
         let measured = events.compactMap(\.tokens.resolvedTotal)
         partialTokens = measured.count < events.count
         tokens = measured.isEmpty ? nil : measured.reduce(Int64?(0)) { total, count in
@@ -1539,6 +1636,7 @@ private struct UsageBreakdown: Identifiable {
         }
         conversations = ConversationUsage.count(events)
         eventCount = events.count
+        cacheHitRate = project == nil ? UsageSummary(events, pricing: PricingCatalog()).cacheHitRate : nil
     }
 }
 
@@ -1546,6 +1644,7 @@ private struct UsageBreakdownPanel: View {
     let title: String
     let rows: [UsageBreakdown]
     let language: AppLanguage
+    var openProject: ((HistoryProjectKey) -> Void)? = nil
     @State private var expanded = false
 
     var body: some View {
@@ -1561,15 +1660,12 @@ private struct UsageBreakdownPanel: View {
             }
             ForEach(sorted.prefix(expanded ? sorted.count : 5)) { row in
                 Divider()
-                HStack(alignment: .top, spacing: 6) {
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text(row.title).fontWeight(.medium).lineLimit(1).help(row.detail ?? row.title)
-                        Text(eventDescription(row)).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
-                    }
-                    Spacer(minLength: 3)
-                    Text(tokenText(row, compact: true))
-                        .monospacedDigit().foregroundStyle(.secondary)
-                        .help(tokenText(row, compact: false))
+                if let project = row.project, let openProject {
+                    Button { openProject(project) } label: { summaryRow(row) }
+                        .buttonStyle(.plain)
+                        .accessibilityHint(language.text("Opens all conversations for this project", "查看此项目的全部对话"))
+                } else {
+                    summaryRow(row)
                 }
             }
             if sorted.count > 5 {
@@ -1580,6 +1676,31 @@ private struct UsageBreakdownPanel: View {
             }
         }
         .dashboardPanel()
+    }
+
+    private func summaryRow(_ row: UsageBreakdown) -> some View {
+        HStack(alignment: .top, spacing: 6) {
+            VStack(alignment: .leading, spacing: 3) {
+                Text(row.title).fontWeight(.medium).lineLimit(1).help(row.detail ?? row.title)
+                    .foregroundStyle(row.project == nil ? Color.primary : Color.accentColor)
+                Text(eventDescription(row)).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+            }
+            Spacer(minLength: 3)
+            VStack(alignment: .trailing, spacing: 3) {
+                Text(tokenText(row, compact: true)).help(tokenText(row, compact: false))
+                if row.project == nil {
+                    let rate = row.cacheHitRate?.formatted(.percent.precision(.fractionLength(0...1)).locale(language.locale)) ?? "—"
+                    Text(rate).font(.caption2)
+                        .accessibilityLabel(language.text("Cache hit rate", "缓存命中率") + " " + rate)
+                        .help(language.text("Cache hit rate", "缓存命中率"))
+                }
+            }
+            .monospacedDigit().foregroundStyle(.secondary)
+            if row.project != nil {
+                Image(systemName: "chevron.right").font(.caption2).foregroundStyle(.secondary).accessibilityHidden(true)
+            }
+        }
+        .contentShape(Rectangle())
     }
 
     private func tokenText(_ row: UsageBreakdown, compact: Bool) -> String {
@@ -1609,6 +1730,7 @@ func providerColor(_ provider: Provider) -> Color {
     case .kimi: .cyan
     case .devin: .mint
     case .minimax: .red
+    default: .secondary
     }
 }
 
@@ -1697,7 +1819,7 @@ private struct DashboardPanel: ViewModifier {
         content
             .padding(compact ? inset * 0.65 : inset)
             .frame(maxWidth: .infinity, alignment: .topLeading)
-            .background(palette.panel, in: RoundedRectangle(cornerRadius: 12))
+            .usageSurface(palette.panel)
             .overlay { RoundedRectangle(cornerRadius: 12).strokeBorder(palette.border, lineWidth: 1) }
     }
 }

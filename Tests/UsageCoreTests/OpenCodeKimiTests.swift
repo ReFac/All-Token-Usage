@@ -86,6 +86,27 @@ import Testing
     }
 }
 
+@Test func kimiCustomHomeAndWirePathReadBothFormatsOnce() throws {
+    try withFixtureDirectory { root in
+        let custom = root.appending(path: "custom")
+        let current = custom.appending(path: ".kimi-code/sessions/work/modern/agents/main/wire.jsonl")
+        let legacy = custom.appending(path: ".kimi/sessions/work/legacy/wire.jsonl")
+        try writeFixture(#"{"type":"usage.record","model":"test","usage":{"inputOther":4,"output":3}}"#, at: current)
+        try writeFixture(#"{"message":{"type":"StatusUpdate","payload":{"token_usage":{"input_other":9,"output":5}}}}"#, at: legacy)
+        try FileManager.default.createSymbolicLink(at: custom.appending(path: "sessions"),
+                                                    withDestinationURL: custom.appending(path: ".kimi-code/sessions"))
+        let both = KimiAdapter.scan(ScanContext(home: root, environment: ["TOKEN_USAGE_KIMI_SOURCE_PATH": custom.path]))
+        #expect(both.files == 2)
+        #expect(both.failures == 0)
+        #expect(Set(both.records.map(\.conversationID)) == ["modern", "legacy"])
+        #expect(Set(both.records.compactMap { $0.tokens.resolvedTotal }) == [7, 14])
+
+        let exact = KimiAdapter.scan(ScanContext(home: root, environment: ["TOKEN_USAGE_KIMI_SOURCE_PATH": current.path]))
+        #expect(exact.records.count == 1)
+        #expect(exact.records.first?.id == both.records.first { $0.conversationID == "modern" }?.id)
+    }
+}
+
 @Test func openCodeV1LineageUsesOnlyExplicitSessionParents() throws {
     try withFixtureDirectory { root in
         let base = root.appending(path: ".local/share/opencode")

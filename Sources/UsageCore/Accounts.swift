@@ -8,14 +8,22 @@ public struct QuotaWindow: Codable, Equatable, Identifiable, Sendable {
     public let usedPercent: Double
     public let resetsAt: Date?
     public let durationMinutes: Int64?
+    public let remainingAmount: Double?
+    public let limitAmount: Double?
+    public let unit: String?
 
     public var id: String { name }
+    public var remainingPercent: Double { 100 - min(100, max(0, usedPercent)) }
 
-    public init(name: String, usedPercent: Double, resetsAt: Date?, durationMinutes: Int64? = nil) {
+    public init(name: String, usedPercent: Double, resetsAt: Date?, durationMinutes: Int64? = nil,
+                remainingAmount: Double? = nil, limitAmount: Double? = nil, unit: String? = nil) {
         self.name = name
         self.usedPercent = usedPercent
         self.resetsAt = resetsAt
         self.durationMinutes = durationMinutes
+        self.remainingAmount = remainingAmount
+        self.limitAmount = limitAmount
+        self.unit = unit
     }
 }
 
@@ -62,6 +70,8 @@ enum AccountProbe {
                 reading = Reading(windows: [], message: "Account subscription quota is unavailable for this API or cloud credential.")
             case (.codex, _):
                 reading = try await codexQuota(executable: executable, environment: environment)
+            case (.claude, _):
+                reading = try await claudeQuota(home: home, environment: environment)
             case (.cursor, _):
                 reading = try await cursorQuota(home: home, environment: environment, allowPrompt: allowCursorKeychainPrompt)
             case (.opencode, _), (.kimi, _), (.zcode, _), (.minimax, _):
@@ -92,6 +102,7 @@ enum AccountProbe {
         case .kimi: ["kimi", "kimi-code"]
         case .devin: ["devin"]
         case .minimax: ["mmx", "minimax-code", "minimax"]
+        default: []
         }
         let path = (environment["PATH"] ?? "").split(separator: ":").map(String.init)
         let local = [".local/bin", "bin", ".grok/bin", ".cursor/bin", ".opencode/bin", ".bun/bin", ".npm-global/bin"]
@@ -133,27 +144,13 @@ enum AccountProbe {
         _ provider: Provider, executable: URL?, home: URL, environment: [String: String]
     ) async throws -> [QuotaWindow] {
         switch provider {
-        case .codex, .cursor, .opencode, .kimi, .zcode, .minimax, .devin:
+        case .codex, .claude, .cursor, .opencode, .kimi, .zcode, .minimax, .devin:
             return []
         case .antigravity:
             guard let executable else { return [] }
             let english = environment.merging(["LC_ALL": "C", "LANG": "C"]) { _, override in override }
             let data = try await run(executable, arguments: ["-p", "/usage"], environment: english)
             return parseAntigravity(String(decoding: data, as: UTF8.self))
-        case .claude:
-            let fallback = claudeStatusLine(home: home)
-            guard let token = claudeAccountToken(home: home, environment: environment) else { return fallback }
-            do {
-                let result = try await getJSON(
-                    "https://api.anthropic.com/api/oauth/usage", authorization: "Bearer \(token)",
-                    headers: ["anthropic-beta": "oauth-2025-04-20"]
-                )
-                let windows = parseClaude(result)
-                return windows.isEmpty ? fallback : windows
-            } catch {
-                if !fallback.isEmpty { return fallback }
-                throw error
-            }
         case .grok:
             guard let executable else { return [] }
             let grokEnvironment = environment.merging(["GROK_DISABLE_AUTOUPDATER": "1"]) { _, override in override }
@@ -178,40 +175,133 @@ enum AccountProbe {
             )
             guard let result = try JSONFields.object(data)["result"] as? JSONObject else { throw ProbeFailure.response }
             return parseGrok(result)
+        default:
+            return []
         }
     }
 
-    private static func codexQuota(executable: URL?, environment: [String: String]) async throws -> Reading {
-        guard let executable else { return Reading(windows: []) }
-        let handshake = """
+    private static let codexHandshake = """
         {"id":1,"method":"initialize","params":{"clientInfo":{"name":"cli-token-usage","version":"1.0.0"}}}
 
         """
-        let request = """
+    private static let codexAccountRequest = """
         {"method":"initialized"}
         {"id":2,"method":"account/rateLimits/read"}
         {"id":3,"method":"account/read","params":{"refreshToken":false}}
 
         """
+
+    private static func codexQuota(executable: URL?, environment: [String: String]) async throws -> Reading {
+        guard let executable else { return Reading(windows: []) }
+        let account = try await readCodexAccount(executable: executable, environment: environment)
+        return Reading(windows: account.windows, planName: account.plan)
+    }
+
+    private static func readCodexAccount(executable: URL, environment: [String: String]) async throws -> CodexAccountReading {
         let data = try await run(
             executable, arguments: ["app-server", "--listen", "stdio://"], environment: environment,
-            input: handshake, requestAfterInitialize: request, responseIDs: [2, 3]
+            input: codexHandshake, requestAfterInitialize: codexAccountRequest, responseIDs: [2, 3]
         )
+        return codexAccountReading(data)
+    }
+
+    static func codexAccountReading(_ data: Data) -> CodexAccountReading {
         var limits: JSONObject?
         var account: JSONObject?
         for line in data.split(separator: 10) {
             guard let response = try? JSONFields.object(Data(line)), let result = response["result"] as? JSONObject else { continue }
             switch JSONFields.integer(response["id"]) {
             case 2: limits = result
-            case 3: account = result["account"] as? JSONObject
+            case 3: account = result
             default: break
             }
         }
+        return parseCodexAccount(limits: limits, identity: account)
+    }
+
+    struct CodexAccountReading {
+        let windows: [QuotaWindow]
+        let plan: String?
+        let credits: Int64?
+        let resetCredits: [CodexResetCreditDetail]?
+        let ordinaryUsageAllowed: Bool?
+        let maskedLogin: String?
+        let fingerprint: String?
+    }
+
+    static func parseCodexAccount(limits: JSONObject?, identity: JSONObject?) -> CodexAccountReading {
+        let account = identity?["account"] as? JSONObject
         let keyed = limits?["rateLimitsByLimitId"] as? [String: JSONObject]
         let plan = planLabel(account?["planType"])
             ?? planLabel((limits?["rateLimits"] as? JSONObject)?["planType"])
             ?? planLabel(keyed?["codex"]?["planType"])
-        return Reading(windows: limits.map(parseCodex) ?? [], planName: plan)
+        let summary = limits?["rateLimitResetCredits"] as? JSONObject
+        let credits = JSONFields.integer(summary?["availableCount"]).flatMap { $0 >= 0 ? $0 : nil }
+        let details = (summary?["credits"] as? [JSONObject])?.compactMap { row -> CodexResetCreditDetail? in
+            guard row["status"] as? String == "available" else { return nil }
+            let expiry = JSONFields.date(row["expiresAt"])
+            return CodexResetCreditDetail(title: (row["title"] as? String)?.nilIfEmpty,
+                                          grantedAt: JSONFields.date(row["grantedAt"]), expiresAt: expiry,
+                                          expiryReported: expiry != nil || row["expiresAt"] is NSNull)
+        }
+        let accountID = credential(account?["chatgptAccountId"] as? String)
+        let meteredID = credential(limits?["accountId"] as? String)
+        let email = credential(account?["email"] as? String)
+        let login = email?.first.flatMap { $0.isLetter || $0.isNumber ? String($0) + "•••@•••" : nil }
+        let fingerprint: String?
+        if account?["type"] as? String == "chatgpt", let workspace = meteredID ?? accountID,
+           accountID == nil || meteredID == nil || accountID == meteredID,
+           let user = credential(identity?["userId"] as? String) ?? email?.lowercased() {
+            let scope = [workspace, user].map { "\($0.utf8.count):\($0)" }.joined()
+            fingerprint = SHA256.hash(data: Data(scope.utf8)).map { String(format: "%02x", $0) }.joined()
+        } else { fingerprint = nil }
+        return CodexAccountReading(windows: limits.map(parseCodex) ?? [], plan: plan, credits: credits, resetCredits: details,
+                                   ordinaryUsageAllowed: limits?["ordinaryUsageAllowed"] as? Bool,
+                                   maskedLogin: login, fingerprint: fingerprint)
+    }
+
+    static func checkCodexAccount(executable: URL?, profileID: String?, environment: [String: String], checkedAt: Date) async -> CodexAccountQuota {
+        let message: String
+        if let executable, environment[AccountProfiles.authenticationEnvironment] != AccountLoginMethod.apiKey.rawValue {
+            do {
+                let account = try await readCodexAccount(executable: executable, environment: environment)
+                let status = AccountStatus(provider: .codex, executablePath: executable.path, windows: account.windows,
+                                           checkedAt: checkedAt, message: account.windows.isEmpty ? missingMessage(.codex, installed: true) : nil,
+                                           planName: account.plan)
+                return CodexAccountQuota(profileID: profileID, label: account.maskedLogin ?? "System default", status: status,
+                                         availableCredits: account.credits, resetCredits: account.resetCredits,
+                                         ordinaryUsageAllowed: account.ordinaryUsageAllowed,
+                                         isSelected: false, maskedLogin: account.maskedLogin, accountFingerprint: account.fingerprint)
+            } catch {
+                message = "The provider did not return account quota. Check your sign-in or API key."
+            }
+        } else {
+            message = executable == nil ? "CLI executable not found." : "Account subscription quota is unavailable for this API or cloud credential."
+        }
+        let status = AccountStatus(provider: .codex, executablePath: executable?.path, windows: [], checkedAt: checkedAt, message: message)
+        return CodexAccountQuota(profileID: profileID, label: "System default", status: status, isSelected: false)
+    }
+
+    static func redeemCodexReset(executable: URL, environment: [String: String], fingerprint: String, key: UUID) async throws -> CodexResetOutcome {
+        let data = try await run(executable, arguments: ["app-server", "--listen", "stdio://"], environment: environment,
+                                 input: codexHandshake, requestAfterInitialize: codexAccountRequest, responseIDs: [2, 3]) { replies in
+            let account = codexAccountReading(replies)
+            guard account.fingerprint == fingerprint else {
+                throw UsageError.operation("The active Codex account changed. Review the reset again.")
+            }
+            guard (account.credits ?? 0) > 0 else {
+                throw UsageError.operation("Codex no longer reports an available reset credit.")
+            }
+            let request: JSONObject = ["id": 4, "method": "account/rateLimitResetCredit/consume",
+                                       "params": ["idempotencyKey": key.uuidString.lowercased()]]
+            return (4, String(decoding: try JSONSerialization.data(withJSONObject: request), as: UTF8.self) + "\n")
+        }
+        for line in data.split(separator: 10) {
+            let reply = try JSONFields.object(Data(line))
+            if let body = reply["result"] as? JSONObject, let value = body["outcome"] as? String,
+               let outcome = CodexResetOutcome(rawValue: value) { return outcome }
+        }
+        throw UsageError.operation("Codex did not confirm the reset outcome. Refresh the account before trying again.")
     }
 
     private static func cursorQuota(
@@ -321,19 +411,34 @@ enum AccountProbe {
         let overall = usage["overall"] as? JSONObject
         let bucket = plan?["enabled"] as? Bool == false && overall?["enabled"] as? Bool == true ? overall : plan ?? overall
         func fromLimit(_ pool: JSONObject) -> Double? {
-            guard let used = number(pool["used"]), let total = number(pool["limit"]), total > 0 else { return nil }
-            return used / total * 100
+            guard let total = number(pool["limit"]), total > 0 else { return nil }
+            let used = number(pool["used"] ?? pool["includedSpend"]) ?? number(pool["remaining"]).map { total - $0 }
+            return used.map { $0 / total * 100 }
+        }
+        func meteredWindow(_ name: String, _ pool: JSONObject, preferReported: Bool) -> QuotaWindow? {
+            let measured = fromLimit(pool)
+            let reported = number(pool["totalPercentUsed"])
+            let percent = preferReported ? reported ?? measured : measured ?? reported
+            let limit = number(pool["limit"])
+            let remaining = number(pool["remaining"]) ?? limit.flatMap { total in
+                number(pool["used"] ?? pool["includedSpend"]).map { max(0, total - $0) }
+            }
+            let matching = (percent ?? 0) - (measured ?? percent ?? 0)
+            // A currency code alone doesn't declare whether the counters are in major or minor units.
+            let unit = quotaUnit(pool["unit"])
+            return window(name, percent, reset, durationMinutes: duration,
+                          remainingAmount: unit != nil && abs(matching) <= 1 ? remaining : nil, limitAmount: limit, unit: unit)
         }
         var windows: [QuotaWindow] = []
         if let bucket, bucket["enabled"] as? Bool != false {
             windows = [
                 window("Cursor Models", bucket["autoPercentUsed"], reset, durationMinutes: duration),
                 window("Other Models", bucket["apiPercentUsed"], reset, durationMinutes: duration),
-                window("Plan", number(bucket["totalPercentUsed"]) ?? fromLimit(bucket), reset, durationMinutes: duration),
+                meteredWindow("Plan", bucket, preferReported: true),
             ].compactMap { $0 }
         }
         if let onDemand = usage["onDemand"] as? JSONObject, onDemand["enabled"] as? Bool == true,
-           let window = window("On-demand limit", fromLimit(onDemand) ?? number(onDemand["totalPercentUsed"]), reset, durationMinutes: duration) {
+           let window = meteredWindow("On-demand limit", onDemand, preferReported: false) {
             windows.append(window)
         }
         return windows
@@ -365,7 +470,8 @@ enum AccountProbe {
             return (key, used, limit)
         }
         guard let main = quotas.first(where: { $0.name == "gpt-4" }) ?? quotas.max(by: { $0.limit < $1.limit }) else { return [] }
-        return [QuotaWindow(name: "Plan", usedPercent: min(100, main.used / main.limit * 100), resetsAt: reset)]
+        return [QuotaWindow(name: "Plan", usedPercent: min(100, main.used / main.limit * 100), resetsAt: reset,
+                            remainingAmount: max(0, main.limit - main.used), limitAmount: main.limit, unit: "requests")]
     }
 
     private static func claudeStatusLine(home: URL) -> [QuotaWindow] {
@@ -373,6 +479,41 @@ enum AccountProbe {
         guard let data = try? Data(contentsOf: url), let object = try? JSONFields.object(data),
               let limits = object["rate_limits"] as? JSONObject else { return [] }
         return parseClaude(limits).filter { ($0.resetsAt ?? .distantPast) > Date() }
+    }
+
+    static let claudeGatewayMessage = "Claude Code uses an API key or gateway. Subscription quota requires an Anthropic account sign-in."
+
+    private static func claudeQuota(home: URL, environment: [String: String]) async throws -> Reading {
+        let defaultDirectory = home.appending(path: ".claude", directoryHint: .isDirectory)
+        let directory = ScanContext(home: home, environment: environment).directory(".claude", environment: "CLAUDE_CONFIG_DIR")
+        let fallback = directory.resolvingSymlinksInPath() == defaultDirectory.resolvingSymlinksInPath()
+            ? claudeStatusLine(home: home) : []
+        let hasGateway = claudeUsesAPIRoute(directory: directory, environment: environment)
+        guard let token = claudeAccountToken(home: home, environment: environment) else {
+            return Reading(windows: fallback, message: fallback.isEmpty && hasGateway ? claudeGatewayMessage : nil)
+        }
+        do {
+            let result = try await getJSON(
+                "https://api.anthropic.com/api/oauth/usage", authorization: "Bearer \(token)",
+                headers: ["anthropic-beta": "oauth-2025-04-20"]
+            )
+            let windows = parseClaude(result)
+            if !windows.isEmpty { return Reading(windows: windows) }
+            return Reading(windows: fallback, message: fallback.isEmpty && hasGateway ? claudeGatewayMessage : nil)
+        } catch {
+            if !fallback.isEmpty { return Reading(windows: fallback) }
+            throw error
+        }
+    }
+
+    static func claudeUsesAPIRoute(directory: URL, environment: [String: String]) -> Bool {
+        let data = try? Data(contentsOf: directory.appending(path: "settings.json"))
+        let settings = data.flatMap { try? JSONFields.object($0) }
+        let configured = settings?["env"] as? JSONObject ?? [:]
+        func value(_ key: String) -> String? { environment[key] ?? configured[key] as? String }
+        if credential(value("ANTHROPIC_API_KEY")) != nil || credential(value("ANTHROPIC_AUTH_TOKEN")) != nil { return true }
+        guard let base = credential(value("ANTHROPIC_BASE_URL")), let url = URLComponents(string: base) else { return false }
+        return url.scheme != "https" || url.host?.lowercased() != "api.anthropic.com" || !(url.port == nil || url.port == 443)
     }
 
     static func parseClaude(_ result: JSONObject) -> [QuotaWindow] {
@@ -399,6 +540,9 @@ enum AccountProbe {
     private static func claudeAccountToken(home: URL, environment: [String: String]) -> String? {
         let context = ScanContext(home: home, environment: environment)
         let directory = context.directory(".claude", environment: "CLAUDE_CONFIG_DIR")
+        if let token = credential(environment["CLAUDE_CODE_OAUTH_TOKEN"]), token.hasPrefix("sk-ant-oat") {
+            return token
+        }
         func token(_ data: Data) -> String? {
             guard let config = try? JSONFields.object(data),
                   let oauth = config["claudeAiOauth"] as? JSONObject else { return nil }
@@ -436,11 +580,28 @@ enum AccountProbe {
     }
 
     static func window(
-        _ label: String, _ percent: Any?, _ resetsAt: Any?, durationMinutes: Int64? = nil
+        _ label: String, _ percent: Any?, _ resetsAt: Any?, durationMinutes: Int64? = nil,
+        remainingAmount: Any? = nil, limitAmount: Any? = nil, unit: String? = nil
     ) -> QuotaWindow? {
         guard let used = number(percent), used >= 0 else { return nil }
         let reset = JSONFields.date(resetsAt) ?? (resetsAt as? String).flatMap { number($0) }.flatMap { JSONFields.date($0) }
+        if let remaining = number(remainingAmount), let limit = number(limitAmount), limit > 0, (0...limit).contains(remaining) {
+            return QuotaWindow(name: label, usedPercent: min(100, used), resetsAt: reset, durationMinutes: durationMinutes,
+                               remainingAmount: remaining, limitAmount: limit, unit: unit)
+        }
         return QuotaWindow(name: label, usedPercent: min(100, used), resetsAt: reset, durationMinutes: durationMinutes)
+    }
+
+    static func quotaUnit(_ value: Any?) -> String? {
+        switch (value as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "token", "tokens", "unit_token", "unit_tokens": "tokens"
+        case "request", "requests", "unit_request", "unit_requests": "requests"
+        case "credit", "credits", "unit_credit", "unit_credits": "credits"
+        case "prompt", "prompts", "unit_prompt", "unit_prompts": "prompts"
+        case "usd": "USD"
+        case "cny": "CNY"
+        default: nil
+        }
     }
 
     static func number(_ value: Any?) -> Double? {
@@ -510,6 +671,7 @@ enum AccountProbe {
         case .minimax: "MiniMax quota requires a Token Plan key or a console session cookie."
         case .devin: "Devin account quota is unavailable."
         case .codex, .antigravity: installed ? "The provider returned no quota windows." : "CLI executable not found."
+        default: "The provider returned no quota windows."
         }
     }
 
@@ -517,7 +679,8 @@ enum AccountProbe {
 
     private static func run(
         _ executable: URL, arguments: [String], environment: [String: String],
-        input: String? = nil, requestAfterInitialize: String? = nil, responseIDs: Set<Int64> = [2]
+        input: String? = nil, requestAfterInitialize: String? = nil, responseIDs: Set<Int64> = [2],
+        requestAfterReplies: (@Sendable (Data) throws -> (Int64, String))? = nil
     ) async throws -> Data {
         try await withCheckedThrowingContinuation { continuation in
             DispatchQueue.global(qos: .utility).async {
@@ -555,6 +718,7 @@ enum AccountProbe {
                     var collected = Data()
                     var replies = Data()
                     var remainingIDs = responseIDs
+                    var followUp = requestAfterReplies
                     while true {
                         let now = DispatchTime.now().uptimeNanoseconds
                         guard deadline.uptimeNanoseconds > now else { break }
@@ -581,6 +745,14 @@ enum AccountProbe {
                                     replies.append(line)
                                     replies.append(10)
                                     if remainingIDs.isEmpty {
+                                        if let next = followUp {
+                                            followUp = nil
+                                            let (id, request) = try next(replies)
+                                            replies.removeAll(keepingCapacity: true)
+                                            remainingIDs = [id]
+                                            try stdin?.fileHandleForWriting.write(contentsOf: Data(request.utf8))
+                                            continue
+                                        }
                                         continuation.resume(returning: replies)
                                         return
                                     }

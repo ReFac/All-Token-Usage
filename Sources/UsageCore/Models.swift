@@ -2,9 +2,27 @@ import Foundation
 
 public enum Provider: String, Codable, CaseIterable, Identifiable, Sendable {
     case codex, claude, antigravity, grok, cursor, opencode, zcode, kimi, devin, minimax
+    case acode, kiro, gemini, opensquilla, openclaw
+    case everyCode = "every-code"
+    case hermes, copilot
+    case copilotChat = "copilot-chat"
+    case omp, codebuddy, workbuddy
+    case workbuddyAI = "workbuddy-ai"
+    case kiloCLI = "kilo-cli"
+    case kilocode, omo, pi, dots
+    case primeAgent = "prime-agent"
+    case craft, reasonix, muse, roocode, zed, goose, droid, mimo, dumate, qoder
+    case qoderCN = "qoder-cn"
+    case lmstudio, unsloth, anythingllm, cline
+    case minimaxCode = "minimax-code"
+    case commandCode = "command-code"
+    case deepai
+    case claudeScience = "claude-science"
+    case dsh, trae
+    case traeCN = "trae-cn"
 
     public var id: String { rawValue }
-    public static let usageProviders: [Provider] = [.codex, .claude, .antigravity, .grok, .cursor, .opencode, .zcode, .kimi]
+    public static let usageProviders: [Provider] = Provider.allCases.filter { $0 != .minimax }
 
     public var name: String {
         switch self {
@@ -15,9 +33,10 @@ public enum Provider: String, Codable, CaseIterable, Identifiable, Sendable {
         case .antigravity: "Antigravity"
         case .opencode: "OpenCode"
         case .zcode: "ZCode"
-        case .kimi: "Kimi CLI"
+        case .kimi: "KIMI"
         case .devin: "Devin"
         case .minimax: "MiniMax"
+        default: SourceCatalog.additionalNames[self] ?? rawValue
         }
     }
 
@@ -33,6 +52,7 @@ public enum Provider: String, Codable, CaseIterable, Identifiable, Sendable {
         case .kimi: "KM"
         case .devin: "DV"
         case .minimax: "MM"
+        default: String(name.prefix(2)).uppercased()
         }
     }
 }
@@ -64,6 +84,11 @@ public struct TokenCounts: Codable, Equatable, Sendable {
 
     public var resolvedTotal: Int64? {
         total ?? adding(input, output)
+    }
+
+    public var hasPositiveUsage: Bool {
+        (input ?? 0) > 0 || (output ?? 0) > 0 || (total ?? 0) > 0
+            || (cachedInput ?? 0) > 0 || (cacheWrite ?? 0) > 0 || (reasoning ?? 0) > 0
     }
 
     var hasUsage: Bool {
@@ -128,6 +153,7 @@ public struct UsageRecord: Codable, Equatable, Identifiable, Sendable {
     public let title: String?
     public let project: String?
     public let modelVendor: String?
+    public let reportedCostUSD: Decimal?
     public let cacheWriteLong: Int64?
     public let origin: String?
     public let source: String?
@@ -145,7 +171,7 @@ public struct UsageRecord: Codable, Equatable, Identifiable, Sendable {
         provider: Provider, conversationID: String, eventID: String, model: String?,
         timestamp: Date?, tokens: TokenCounts, title: String? = nil, project: String? = nil,
         modelVendor: String? = nil, cacheWriteLong: Int64? = nil, origin: String? = nil, source: String? = nil,
-        parentConversationID: String? = nil, parentTitle: String? = nil, agentID: String? = nil, isAutomaticReview: Bool? = nil
+        parentConversationID: String? = nil, parentTitle: String? = nil, agentID: String? = nil, isAutomaticReview: Bool? = nil, reportedCostUSD: Decimal? = nil
     ) {
         self.provider = provider
         self.conversationID = conversationID
@@ -156,6 +182,7 @@ public struct UsageRecord: Codable, Equatable, Identifiable, Sendable {
         self.title = title
         self.project = project
         self.modelVendor = modelVendor
+        self.reportedCostUSD = reportedCostUSD
         self.cacheWriteLong = cacheWriteLong
         self.origin = origin
         self.parentConversationID = parentConversationID
@@ -181,13 +208,13 @@ public struct UsageRecord: Codable, Equatable, Identifiable, Sendable {
             model: model, timestamp: timestamp, tokens: tokens, title: title ?? self.title,
             project: project, modelVendor: modelVendor, cacheWriteLong: cacheWriteLong,
             origin: origin ?? self.origin, source: source, parentConversationID: parentID ?? parentConversationID,
-            parentTitle: parentTitle ?? self.parentTitle, agentID: agentID ?? self.agentID, isAutomaticReview: automaticReview ?? isAutomaticReview
+            parentTitle: parentTitle ?? self.parentTitle, agentID: agentID ?? self.agentID, isAutomaticReview: automaticReview ?? isAutomaticReview, reportedCostUSD: reportedCostUSD
         )
     }
 
     var isValid: Bool {
         !conversationID.isEmpty && !eventID.isEmpty && tokens.hasUsage && tokens.isValid
-            && (cacheWriteLong ?? 0) >= 0 && (cacheWriteLong ?? 0) <= (tokens.cacheWrite ?? 0)
+            && (reportedCostUSD ?? 0) >= 0 && (cacheWriteLong ?? 0) >= 0 && (cacheWriteLong ?? 0) <= (tokens.cacheWrite ?? 0)
     }
 }
 
@@ -197,6 +224,16 @@ public struct SourceStatus: Codable, Equatable, Identifiable, Sendable {
     public let failures: Int
     public let events: Int
     public let note: String?
+    public var detected: Bool? = nil
+
+    public init(provider: Provider, files: Int, failures: Int, events: Int, note: String?, detected: Bool? = nil) {
+        self.provider = provider
+        self.files = files
+        self.failures = failures
+        self.events = events
+        self.note = note
+        self.detected = detected
+    }
 
     public var id: Provider { provider }
     public var label: String {
@@ -204,11 +241,15 @@ public struct SourceStatus: Codable, Equatable, Identifiable, Sendable {
         if failures > 0 { return "Read error" }
         if events > 0 { return "Usage available" }
         if files > 0 { return "No usage in source" }
+        if detected == true { return "Installed without usage" }
         return "No source found"
     }
 }
 
 public struct UsageSnapshot: Sendable {
+    /// Process-local cache key for views derived from the same saved readings and local day.
+    public var presentationRevision: Int?
+
     public var records: [UsageRecord] = []
     public var conversationInventory: [ConversationInventoryEntry] = []
     public var cursorAccountUsage: CursorAccountUsage?
@@ -219,9 +260,18 @@ public struct UsageSnapshot: Sendable {
     public var pricing = PricingCatalog()
     public var settings = AppSettings()
     public var accounts: [AccountStatus] = []
+    public var codexAccounts: [CodexAccountQuota] = []
     public var remoteStatus: [String: String] = [:]
 
     public init() {}
+
+    public var lastSyncedAt: Date? {
+        var dates = accounts.compactMap(\.checkedAt)
+        dates += codexAccounts.compactMap(\.status.checkedAt)
+        dates += pricing.sources.compactMap(\.fetchedAt)
+        if let scannedAt { dates.append(scannedAt) }
+        return dates.max()
+    }
 
     public func filteredInventory(
         provider: Provider? = nil, search: String = "", since: Date? = nil, until: Date? = nil
@@ -317,7 +367,9 @@ public struct UsageSummary: Codable, Sendable {
             cacheWrite.append(record.tokens.cacheWrite)
             cacheTokens.append(adding(record.tokens.cachedInput, record.tokens.cacheWrite))
             reasoning.append(record.tokens.reasoning)
-            if let model = record.model, let input = record.tokens.input {
+            if let reported = record.reportedCostUSD {
+                cost.append(reported)
+            } else if let model = record.model, let input = record.tokens.input {
                 let key = PricingCatalog.ModelKey(model: model, vendor: record.modelVendor, provider: record.provider)
                 let tiers: [OfficialRate]
                 if let cached = ratesByModel[key] {
@@ -405,8 +457,7 @@ public struct ConversationUsage: Identifiable, Sendable {
     public static func count(_ records: [UsageRecord], inventory: [ConversationInventoryEntry] = []) -> Int {
         var hierarchy = ConversationHierarchy(records, inventory: inventory)
         var keys = Set<ConversationKey>()
-        for row in records { keys.insert(hierarchy.root(for: row)) }
-        for entry in inventory { keys.insert(hierarchy.root(entry.id)) }
+        for row in records where row.tokens.hasPositiveUsage { keys.insert(hierarchy.root(for: row)) }
         return keys.count
     }
 
@@ -414,23 +465,25 @@ public struct ConversationUsage: Identifiable, Sendable {
         var hierarchy = ConversationHierarchy(records, inventory: inventory)
         let groups = Dictionary(grouping: records) { hierarchy.root(for: $0) }
         let listed = Dictionary(grouping: inventory) { hierarchy.root($0.id) }
-        return Set(groups.keys).union(listed.keys).map { key in
-            let ordered = (groups[key] ?? []).sorted(by: UsageRecord.isNewer)
+        return groups.compactMap { key, events -> Self? in
+            let measured = Set(events.lazy.filter { $0.tokens.hasPositiveUsage }.map(\.memberKey))
+            guard !measured.isEmpty else { return nil }
+            let ordered = events.filter { measured.contains($0.memberKey) }.sorted(by: UsageRecord.isNewer)
             let entries = listed[key] ?? []
             let entry = entries.first { $0.id == key }
-            let main = ordered.first { $0.conversation == key && $0.agentID == nil }
+            // An unmeasured coordinator can supply the family's title and project.
+            let main = events.first { $0.conversation == key && $0.agentID == nil && $0.title?.nilIfEmpty != nil }
+                ?? events.first { $0.conversation == key && $0.agentID == nil }
             let reviewGroup = main == nil && !ordered.isEmpty && ordered.allSatisfy { $0.isAutomaticReview == true }
             let parentName = ordered.lazy.compactMap(\.parentTitle).first { !$0.isEmpty }
             let title = entry?.title?.nilIfEmpty ?? main?.title?.nilIfEmpty ?? parentName
                 ?? (reviewGroup ? "Automatic reviews" : ordered.first(where: { $0.conversation == key && $0.title?.nilIfEmpty != nil })?.title)
                 ?? key.conversationID
-            var children = Set(ordered.map(\.memberKey))
-            children.formUnion(entries.map(\.id))
-            children.remove(key)
-            var members = children.sorted { $0.conversationID < $1.conversationID }
-            if !key.conversationID.hasPrefix("unlinked-reviews:") { members.insert(key, at: 0) }
+            var members = measured.filter { $0 != key }.sorted { $0.conversationID < $1.conversationID }
+            if measured.contains(key) { members.insert(key, at: 0) }
+            let memberActivity = entries.lazy.filter { measured.contains($0.id) }.compactMap(\.timestamp).max()
             return Self(id: key, title: title, project: entry?.project?.nilIfEmpty ?? main?.project ?? ordered.lazy.compactMap(\.project).first,
-                        latest: [ordered.first?.timestamp, entries.lazy.compactMap(\.timestamp).max()].compactMap { $0 }.max(),
+                        latest: [ordered.first?.timestamp, memberActivity].compactMap { $0 }.max(),
                         records: ordered, source: entry?.source ?? ordered.lazy.compactMap(\.source).first ?? entries.first?.source,
                         members: members, isUnlinkedReviewGroup: reviewGroup)
         }.sorted { lhs, rhs in

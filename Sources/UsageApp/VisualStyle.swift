@@ -66,26 +66,26 @@ struct ProviderMark: View {
         case .kimi: "moon"
         case .devin: "point.3.connected.trianglepath.dotted"
         case .minimax: "waveform.path"
+        default: "terminal"
         }
     }
 }
 
 @MainActor
 private enum ProviderLogoAssets {
+    private static let cache = NSCache<NSString, NSImage>()
     static func image(for provider: Provider, dark: Bool) -> NSImage? {
-        let name = provider.rawValue
-        return images[name + (dark ? "-dark" : "-light")] ?? images[name]
+        let key = provider.rawValue + (dark ? "-dark" : "-light")
+        if let cached = cache.object(forKey: key as NSString) { return cached }
+        for name in [key, provider.rawValue] {
+            if let url = Bundle.module.url(forResource: name, withExtension: "png", subdirectory: "ProviderLogos"),
+               let image = NSImage(contentsOf: url) {
+                cache.setObject(image, forKey: key as NSString)
+                return image
+            }
+        }
+        return nil
     }
-
-    private static let images: [String: NSImage] = {
-        let variants = ["", "-light", "-dark"]
-        let names = Provider.allCases.flatMap { provider in variants.map { provider.rawValue + $0 } }
-        return Dictionary(uniqueKeysWithValues: names.compactMap { name in
-            guard let url = Bundle.module.url(forResource: name, withExtension: "png", subdirectory: "ProviderLogos"),
-                  let image = NSImage(contentsOf: url) else { return nil }
-            return (name, image)
-        })
-    }()
 }
 
 extension MenuBarMeasure {

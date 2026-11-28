@@ -37,6 +37,10 @@ jobs:
       - run: python Tests/portable_smoke.py
         env:
           TOKEN_USAGE_CHECK_ARCH: ${{ matrix.arch }}
+      - run: python Tests/extended_sqlite_smoke.py
+      - run: python Tests/extended_logs_smoke.py
+      - run: python Tests/extended_hooks_smoke.py
+      - run: python Tests/portable_codex_accounts_smoke.py
 
   swift:
     name: Swift / macOS 26 ARM64
@@ -45,3 +49,10 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - run: swift test
+      - name: Compile the WidgetKit extension and configuration intents
+        run: |
+          fixture="$(mktemp -d)"
+          mkdir -p "$fixture/Host.app/Contents" "$fixture/build"
+          cp Packaging/Info.plist "$fixture/Host.app/Contents/"
+          Scripts/build-widgets.sh "$fixture/Host.app" "$fixture/build"
+          test -x "$fixture/Host.app/Contents/PlugIns/UsageWidgets.appex/Contents/MacOS/UsageWidgets"

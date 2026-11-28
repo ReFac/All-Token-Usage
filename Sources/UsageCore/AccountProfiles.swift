@@ -23,7 +23,7 @@ public enum AccountProfiles {
         case .cursor: [.apiKey]
         case .antigravity: [.native, .geminiKey, .gcloud]
         case .devin: [.native]
-        case .zcode, .minimax: []
+        default: []
         }
     }
 

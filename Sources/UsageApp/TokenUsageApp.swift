@@ -2,6 +2,8 @@ import AppKit
 import SwiftUI
 import UniformTypeIdentifiers
 import UsageCore
+import WidgetData
+import WidgetKit
 
 @main
 struct TokenUsageApp: App {
@@ -11,8 +13,12 @@ struct TokenUsageApp: App {
     var body: some Scene {
         Window(model.language.text("Token Usage", "Token 用量"), id: "dashboard") {
             DashboardHost(model: model, lifecycle: lifecycle)
+                .environment(\.usageSurfaceStyle, model.settings.appearance(for: .app))
                 .preferredColorScheme(model.colorScheme)
                 .task { model.start() }
+                .onOpenURL { url in
+                    if model.openWidgetURL(url) { lifecycle.showDashboard?() }
+                }
                 .fileImporter(
                     isPresented: $model.showImporter, allowedContentTypes: [.json, .commaSeparatedText, .plainText, .data]
                 ) { result in
@@ -41,6 +47,7 @@ struct TokenUsageApp: App {
             set: { enabled in model.modifySettings { $0.showMenuBar = enabled } }
         )) {
             QuotaMenu(model: model).preferredColorScheme(model.colorScheme)
+                .environment(\.usageSurfaceStyle, model.settings.appearance(for: .menu))
         } label: {
             MenuBarStatusLabel(model: model)
                 .task { model.start() }
@@ -79,10 +86,49 @@ private struct DashboardHost: View {
     }
 }
 
+struct WidgetNavigation: Identifiable {
+    let id = UUID()
+    let provider: Provider?
+    let quota: Bool
+}
+
+private actor WidgetPublisher {
+    private var previous: UsageWidgetSnapshot?
+    private var publishedRevision = 0
+
+    func update(_ snapshot: UsageSnapshot, revision: Int) {
+        guard revision > publishedRevision else { return }
+        publishedRevision = revision
+        let next = snapshot.widgetSnapshot()
+        guard next.days != previous?.days || next.models != previous?.models || next.accounts != previous?.accounts || next.glass != previous?.glass || next.language != previous?.language else { return }
+        do {
+            let group = Bundle.main.object(forInfoDictionaryKey: "UsageWidgetAppGroup") as? String
+            let directory = UsageWidgetSnapshot.storageDirectory(home: group?.isEmpty == false ? nil : AppPaths().home)
+            try next.write(to: directory)
+            previous = next
+            WidgetCenter.shared.reloadAllTimelines()
+        } catch {
+            // A later refresh retries publication when the widget directory becomes available.
+        }
+    }
+}
+
 @MainActor
 @Observable
 final class UsageAppModel {
     private let engine = UsageEngine()
+    @ObservationIgnored private let widgetPublisher = WidgetPublisher()
+    @ObservationIgnored private var widgetRevision = 0
+    var widgetDestination: WidgetNavigation?
+
+    func openWidgetURL(_ url: URL) -> Bool {
+        guard url.scheme == "clis-token-usage", let host = url.host, ["dashboard", "quota"].contains(host) else { return false }
+        let provider = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?
+            .first { $0.name == "provider" }?.value.flatMap(SourceCatalog.match)
+        widgetDestination = WidgetNavigation(provider: provider, quota: host == "quota")
+        page = .overview
+        return true
+    }
     @ObservationIgnored private var pollTask: Task<Void, Never>?
     @ObservationIgnored private var automaticScan: Task<Void, Never>?
     @ObservationIgnored private var settingsWrite: Task<Void, Never>?
@@ -93,7 +139,12 @@ final class UsageAppModel {
     var settingsPage: SettingsPage = .general
     var dashboardLayoutScope: DashboardLayoutScope = .overall
     var snapshot = UsageSnapshot()
+    private(set) var tokenMenuRevision = 0
     var settings = AppSettings()
+    private var automaticSyncRunning = false
+    var lastSyncedAt: Date? { snapshot.lastSyncedAt }
+    var syncFailed = false
+    var isSyncing: Bool { isRefreshing || automaticSyncRunning || isRefreshingPrices }
     var isRefreshing = false
     var checkRefreshMessage: String?
     var isRefreshingPrices = false
@@ -157,10 +208,38 @@ final class UsageAppModel {
         runManualCheck(provider: provider, fetch: .quota)
     }
 
+    func updateSourceHook(_ provider: Provider, action: String) async throws -> String {
+        try await engine.sourceHook(provider, action: action)
+    }
+
     func refreshChecks(for provider: Provider? = nil, usage: Bool = true, quota: Bool = true) {
         guard usage || quota else { return }
         let fetch: UsageEngine.CheckKind = usage && quota ? .all : usage ? .usage : .quota
         runManualCheck(provider: provider, fetch: fetch, reportInSettings: true)
+    }
+
+    func prepareCodexReset(profileID: String?) async throws -> CodexResetReview {
+        await settingsWrite?.value
+        return try await engine.prepareCodexReset(profileID: profileID)
+    }
+
+    func confirmCodexReset(reviewID: UUID) async throws {
+        try await engine.confirmCodexReset(reviewID: reviewID)
+    }
+
+    func cancelCodexReset(reviewID: UUID) async {
+        await engine.cancelCodexReset(reviewID: reviewID)
+    }
+
+    func redeemCodexReset(reviewID: UUID) async throws -> CodexResetOutcome {
+        let result = try await engine.redeemCodexReset(reviewID: reviewID)
+        if let latest = try? await engine.load() { accept(latest) }
+        return result
+    }
+
+    func activateCodexQuotaAccount(profileID: String?) throws {
+        try AccountProfiles.select(profileID, provider: .codex)
+        refreshChecks(for: .codex, usage: false, quota: true)
     }
 
     private func runManualCheck(
@@ -168,6 +247,7 @@ final class UsageAppModel {
     ) {
         guard !isRefreshing else { return }
         isRefreshing = true
+        syncFailed = false
         if reportInSettings { checkRefreshMessage = nil }
         Task {
             defer { isRefreshing = false }
@@ -187,6 +267,7 @@ final class UsageAppModel {
                     checkRefreshMessage = title + result
                 }
             } catch {
+                syncFailed = true
                 let message = switch fetch {
                 case .all: language.text("Could not refresh usage and quota.", "无法刷新用量和配额。")
                 case .usage: language.text("Could not refresh token usage.", "无法刷新 Token 用量。")
@@ -264,7 +345,15 @@ final class UsageAppModel {
     }
 
     private func performRefresh() async {
-        if let latest = try? await engine.pollForChanges() { accept(latest) }
+        defer { automaticSyncRunning = false }
+        do {
+            if let latest = try await engine.pollForChanges(onStart: { @MainActor [weak self] in
+                self?.automaticSyncRunning = true
+                self?.syncFailed = false
+            }) {
+                accept(latest)
+            }
+        } catch { syncFailed = true }
     }
 
     func modifySettings(_ change: (inout AppSettings) -> Void) {
@@ -304,7 +393,15 @@ final class UsageAppModel {
     }
 
     private func accept(_ latest: UsageSnapshot) {
+        let changed = latest.presentationRevision == nil || latest.presentationRevision != snapshot.presentationRevision
+        if let syncedAt = latest.lastSyncedAt, syncedAt > (lastSyncedAt ?? .distantPast) { syncFailed = false }
         snapshot = latest
+        if changed {
+            tokenMenuRevision += 1
+            widgetRevision += 1
+            let revision = widgetRevision
+            Task { await widgetPublisher.update(latest, revision: revision) }
+        }
         if settingsRevision == savedSettingsRevision, settings != latest.settings {
             settings = latest.settings
             updateDock()
@@ -380,10 +477,14 @@ final class UsageAppModel {
     func refreshPricing() {
         guard !isRefreshingPrices else { return }
         isRefreshingPrices = true
+        syncFailed = false
         Task {
             defer { isRefreshingPrices = false }
             do { accept(try await engine.refreshPricing()) }
-            catch { actionMessage = language.text("Could not refresh official pricing.", "无法刷新官方价格。") }
+            catch {
+                syncFailed = true
+                actionMessage = language.text("Could not refresh official pricing.", "无法刷新官方价格。")
+            }
         }
     }
 
@@ -428,6 +529,23 @@ final class UsageAppModel {
         }
     }
 
+    @ObservationIgnored private var cachedStatusCosts: [Bool: (revision: Int, day: Date, cost: CostSummary)] = [:]
+
+    func statusCost(allTime: Bool) -> CostSummary {
+        let calendar = Calendar.current
+        let day = calendar.startOfDay(for: Date())
+        if let cached = cachedStatusCosts[allTime], cached.revision == tokenMenuRevision, cached.day == day {
+            return cached.cost
+        }
+        let removed = Set(Provider.allCases.filter { settings.sourcePreference(for: $0).mode == .removed })
+        let rows = snapshot.records.filter {
+            !removed.contains($0.provider) && (allTime || $0.timestamp.map(calendar.isDateInToday) == true)
+        }
+        let cost = UsageSummary(rows, pricing: snapshot.pricing).cost
+        cachedStatusCosts[allTime] = (tokenMenuRevision, day, cost)
+        return cost
+    }
+
     func costText(_ cost: CostSummary) -> String {
         guard cost.pricedEvents > 0 else { return "—" }
         return cost.estimatedUSD.formatted(.currency(code: "USD").precision(.fractionLength(2...6)).locale(language.locale))
@@ -456,6 +574,17 @@ private struct SettingsDelta: Sendable {
     let next: AppSettings
 
     func apply(to current: inout AppSettings) {
+        for surface in UsageSurface.allCases where previous.appearance(for: surface) != next.appearance(for: surface) {
+            current.setAppearance(next.appearance(for: surface), for: surface)
+        }
+        if previous.menuBar.showsMultipleAccountLabels != next.menuBar.showsMultipleAccountLabels { current.menuBar.showsMultipleAccountLabels = next.menuBar.showsMultipleAccountLabels }
+        if previous.menuBar.preferredTab != next.menuBar.preferredTab { current.menuBar.preferredTab = next.menuBar.preferredTab }
+        if previous.menuBar.tokenTrendRange != next.menuBar.tokenTrendRange { current.menuBar.tokenTrendRange = next.menuBar.tokenTrendRange }
+        if previous.menuBar.tokenSections != next.menuBar.tokenSections { current.menuBar.tokenSections = next.menuBar.tokenSections }
+        if previous.modelUsageColumns != next.modelUsageColumns { current.modelUsageColumns = next.modelUsageColumns }
+        current.mergeSourceChanges(from: previous, to: next)
+        current.mergeCodexAliasChanges(from: previous, to: next)
+        if previous.menuBar.customOrder != next.menuBar.customOrder { current.menuBar.customOrder = next.menuBar.customOrder }
         if previous.language != next.language { current.language = next.language }
         if previous.theme != next.theme { current.theme = next.theme }
         if previous.providerLogoStyle != next.providerLogoStyle { current.providerLogoStyle = next.providerLogoStyle }
@@ -465,6 +594,7 @@ private struct SettingsDelta: Sendable {
             current.claudeSwitchPreference = next.claudeSwitchPreference
         }
         if previous.providerOrder != next.providerOrder { current.providerOrder = next.providerOrder }
+        if previous.menuBar.showsPlanQuota != next.menuBar.showsPlanQuota { current.menuBar.showsPlanQuota = next.menuBar.showsPlanQuota }
         if previous.menuBar.label != next.menuBar.label { current.menuBar.label = next.menuBar.label }
         if previous.menuBar.density != next.menuBar.density { current.menuBar.density = next.menuBar.density }
         if previous.menuBar.measure != next.menuBar.measure { current.menuBar.measure = next.menuBar.measure }
@@ -515,10 +645,6 @@ private struct SettingsDelta: Sendable {
             }
         }
     }
-}
-
-extension AppLanguage {
-    var locale: Locale { Locale(identifier: isChinese ? "zh_CN" : "en_US") }
 }
 
 extension MeasuredCount {

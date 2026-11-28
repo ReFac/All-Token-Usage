@@ -163,8 +163,14 @@ enum CodingPlanQuotaProbe {
         let ratios = quota["usages"] as? JSONObject ?? data["usages"] as? JSONObject ?? [:]
         func fromTotals(_ name: String, _ row: JSONObject?, minutes: Int64) -> QuotaWindow? {
             guard let row, let limit = AccountProbe.number(row["limit"]), limit > 0 else { return nil }
-            let used = AccountProbe.number(row["used"]) ?? AccountProbe.number(row["remaining"]).map { limit - $0 }
-            return AccountProbe.window(name, used.map { $0 / limit * 100 }, row["resetTime"] ?? row["resetAt"], durationMinutes: minutes)
+            let reportedRemaining = AccountProbe.number(row["remaining"])
+            let used = AccountProbe.number(row["used"]) ?? reportedRemaining.map { limit - $0 }
+            let unit = AccountProbe.quotaUnit(row["limitUnit"] ?? row["usageUnit"] ?? row["unit"])
+            // The API also returns normalized 0–100 readings under the older detail shape.
+            let counts = unit != nil || limit > 100
+            return AccountProbe.window(name, used.map { $0 / limit * 100 }, row["resetTime"] ?? row["resetAt"], durationMinutes: minutes,
+                                       remainingAmount: counts ? reportedRemaining ?? used.map { max(0, limit - $0) } : nil,
+                                       limitAmount: counts ? limit : nil, unit: unit)
         }
         func fromRatio(_ name: String, _ key: String, _ alternate: String, minutes: Int64) -> QuotaWindow? {
             guard let row = (ratios[key] ?? ratios[alternate]) as? JSONObject else { return nil }
@@ -261,7 +267,10 @@ enum CodingPlanQuotaProbe {
             else { duration = nil }
             let period = AccountProbe.periodName(duration)
             let name = type == "TIME_LIMIT" ? "MCP · \(period ?? "Usage limit")" : period ?? "Token limit"
-            return AccountProbe.window(name, percent, row["nextResetTime"], durationMinutes: duration)
+            let amount = remaining ?? current.flatMap { used in total.map { max(0, $0 - used) } }
+            let amountUnit = AccountProbe.quotaUnit(row["usageUnit"] ?? row["metricUnit"] ?? row["unitName"])
+            return AccountProbe.window(name, percent, row["nextResetTime"], durationMinutes: duration,
+                                       remainingAmount: amount, limitAmount: total, unit: amountUnit)
         }
         return Reading(windows: windows, planName: AccountProbe.planLabel(data["planName"]))
     }
@@ -309,20 +318,24 @@ enum CodingPlanQuotaProbe {
         guard let row = selected else {
             return Reading(message: "MiniMax did not return quota for the selected model.")
         }
-        func used(_ window: String) -> Double? {
+        func quota(_ window: String, name: String, reset: Any?, minutes: Int64) -> QuotaWindow? {
             if JSONFields.integer(row["current_\(window)_status"]) == 3 { return nil }
-            if let remaining = AccountProbe.number(row["current_\(window)_remaining_percent"]), (0...100).contains(remaining) { return 100 - remaining }
-            if let remaining = AccountProbe.number(row["current_\(window)_usage_count"]),
-               let total = AccountProbe.number(row["current_\(window)_total_count"]), total > 0,
-               (0...total).contains(remaining) { return (1 - remaining / total) * 100 }
-            return nil
+            let reportedRemaining = AccountProbe.number(row["current_\(window)_remaining_count"] ?? row["current_\(window)_usage_count"])
+            let total = AccountProbe.number(row["current_\(window)_total_count"])
+            let fromCount = total.flatMap { limit in
+                reportedRemaining.flatMap { limit > 0 && (0...limit).contains($0) ? 100 * $0 / limit : nil }
+            }
+            let remaining = AccountProbe.number(row["current_\(window)_remaining_percent"])
+                .flatMap { (0...100).contains($0) ? $0 : nil } ?? fromCount
+            return AccountProbe.window(name, remaining.map { 100 - $0 }, reset, durationMinutes: minutes,
+                                       remainingAmount: reportedRemaining, limitAmount: total, unit: "requests")
         }
         let weeklyReset: Any? = row["weekly_end_time"] ?? AccountProbe.number(row["weekly_remains_time"]).flatMap {
             $0 >= 0 ? now.addingTimeInterval($0 / 1000).timeIntervalSince1970 : nil
         }
         return Reading(windows: [
-            AccountProbe.window("Five-hour limit", used("interval"), row["end_time"], durationMinutes: 300),
-            AccountProbe.window("Weekly limit", used("weekly"), weeklyReset, durationMinutes: 10_080),
+            quota("interval", name: "Five-hour limit", reset: row["end_time"], minutes: 300),
+            quota("weekly", name: "Weekly limit", reset: weeklyReset, minutes: 10_080),
         ].compactMap { $0 }, planName: AccountProbe.planLabel(data["plan_name"] ?? row["plan_name"]))
     }
 

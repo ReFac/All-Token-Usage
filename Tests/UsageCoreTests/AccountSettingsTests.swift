@@ -2,6 +2,28 @@ import Foundation
 import Testing
 @testable import UsageCore
 
+@Test func unavailableNamedQuotaEnvironmentDoesNotLaunchSystemCLI() async throws {
+    let manager = FileManager.default
+    let home = manager.temporaryDirectory.appending(path: UUID().uuidString)
+    let paths = AppPaths(home: home, dataDirectory: home)
+    defer { try? manager.removeItem(at: home) }
+    try manager.createDirectory(at: home, withIntermediateDirectories: false)
+    let executable = home.appending(path: "codex")
+    try Data("#!/bin/sh\nprintf called > \"$0.marker\"\n".utf8).write(to: executable)
+    try manager.setAttributes([.posixPermissions: 0o755], ofItemAtPath: executable.path)
+    try Data("""
+        {"profiles":[{"provider":"codex","id":"invalid-profile-id","name":"Isolated","loginMethod":"native"}],
+         "active":{"codex":"invalid-profile-id"}}
+        """.utf8).write(to: home.appending(path: "accounts.json"))
+
+    let engine = UsageEngine(paths: paths, environment: ["PATH": home.path])
+    let snapshot = try await engine.tick(force: true, provider: .codex, fetch: .quota)
+    let account = try #require(snapshot.accounts.first { $0.provider == .codex })
+    #expect(account.windows.isEmpty)
+    #expect(account.message == "The selected account configuration is unavailable.")
+    #expect(!manager.fileExists(atPath: executable.path + ".marker"))
+}
+
 @Test func profileSelectionIsIsolatedAndDefaultCanBeRestored() throws {
     let root = FileManager.default.temporaryDirectory.appending(path: "profile-tests-" + UUID().uuidString)
     defer { try? FileManager.default.removeItem(at: root) }
@@ -115,15 +137,13 @@ import Testing
     #expect(summary.cacheHitRate == 0.45)
 }
 
-@Test func conversationInventoryKeepsUnknownUsageVisible() throws {
+@Test func conversationInventoryKeepsMetadataWithoutDisplayingUnmeasuredUsage() throws {
     let entry = ConversationInventoryEntry(
         provider: .cursor, conversationID: "ide-session", title: "IDE conversation",
         project: nil, timestamp: Date(timeIntervalSince1970: 100), source: "ide"
     )
-    let conversations = ConversationUsage.group([], inventory: [entry])
-    let conversation = try #require(conversations.first)
-    #expect(conversation.title == "IDE conversation")
-    #expect(conversation.source == "ide")
-    #expect(conversation.records.isEmpty)
-    #expect(UsageSummary(conversation.records, pricing: PricingCatalog()).total.knownEvents == 0)
+    var snapshot = UsageSnapshot()
+    snapshot.conversationInventory = [entry]
+    #expect(snapshot.filteredInventory(provider: .cursor).first?.title == "IDE conversation")
+    #expect(ConversationUsage.group([], inventory: snapshot.conversationInventory).isEmpty)
 }

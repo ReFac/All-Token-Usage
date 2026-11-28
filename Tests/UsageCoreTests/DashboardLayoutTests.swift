@@ -10,11 +10,11 @@ import Testing
     let settings = try JSONDecoder().decode(AppSettings.self, from: oldJSON)
     #expect(!settings.dashboardDisplay.enabled)
     #expect(settings.dashboardDisplay.layout(for: .overall).visibleSections(in: .overall) == [
-        .activitySummary, .usageSummary, .dailyActivity, .tokenDistribution, .providers,
-        .modelCosts, .recentConversations,
+        .activitySummary, .usageSummary, .subscriptionQuota, .dailyActivity, .tokenDistribution, .providers,
+        .dailyUsage, .byProject, .modelCosts, .recentConversations,
     ])
     #expect(settings.dashboardDisplay.layout(for: .provider).visibleSections(in: .provider) == [
-        .usageSummary, .dailyUsage, .byModel, .byProject, .cursorAccount, .modelCosts,
+        .usageSummary, .subscriptionQuota, .dailyUsage, .byModel, .byProject, .cursorAccount, .modelCosts,
         .recentConversations,
     ])
 }
@@ -39,7 +39,7 @@ import Testing
     let visible = restored.dashboardDisplay.layout(for: .overall).visibleSections(in: .overall)
     #expect(Array(visible.prefix(2)) == [.modelCosts, .usageSummary])
     #expect(visible.filter { $0 == .modelCosts }.count == 1)
-    #expect(!visible.contains(.providers) && !visible.contains(.byProject))
+    #expect(!visible.contains(.providers) && visible.contains(.byProject))
     #expect(restored.dashboardDisplay.layout(for: .overall).columns == .double)
     #expect(restored.dashboardDisplay.layout(for: .provider) == provider)
 

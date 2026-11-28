@@ -31,17 +31,31 @@ enum RemoteUsage {
                 RemoteScanResult(host: remote.destination, provider: $0, error: error.localizedDescription)
             }
         }
-        return await withTaskGroup(of: RemoteScanResult.self, returning: [RemoteScanResult].self) { group in
-            for provider in providers {
-                group.addTask {
-                    await reading(host: remote.destination, provider: provider, runner: runner) { command in
-                        try await connect(host: remote, configuration: configuration, command: command, timeout: 45)
-                    }
-                }
+        let transport: Transport = { command in
+            try await connect(host: remote, configuration: configuration, command: command, timeout: 90)
+        }
+        if providers.count == 1, let provider = providers.first {
+            return [await reading(host: remote.destination, provider: provider, runner: runner, transport: transport)]
+        }
+        async let inventory = providers.contains(.cursor) ? fetchInventory(host: remote.destination, runner: runner, transport: transport) : nil
+        do {
+            let result = try await transport(runner.prefix + ["batch"] + providers.map(\.rawValue))
+            guard result.status == 0, let rows = try JSONSerialization.jsonObject(with: result.output) as? [String: [String: Any]] else {
+                throw UsageError.operation("The remote collector could not return the requested sources.")
             }
-            var results: [RemoteScanResult] = []
-            for await result in group { results.append(result) }
-            return results
+            let metadata = await inventory
+            return providers.map { id in
+                var reading = RemoteScanResult(host: remote.destination, provider: id)
+                if let entry = rows[id.rawValue], let array = entry["records"] as? [[String: Any]],
+                   let events = try? Interchange.decode(JSONSerialization.data(withJSONObject: array)) {
+                    reading.records = events.filter { $0.provider == id }.map { $0.withMetadata(origin: remote.destination) }
+                    if (entry["failures"] as? Int ?? 0) > 0 { reading.error = "Some sources could not be read." }
+                } else { reading.error = "Invalid remote source data." }
+                if id == .cursor { reading.inventory = metadata }
+                return reading
+            }
+        } catch {
+            return providers.map { RemoteScanResult(host: remote.destination, provider: $0, error: error.localizedDescription) }
         }
     }
 
@@ -102,7 +116,7 @@ enum ProcessCapture {
         }
     }
 
-    private static func runBlocking(
+    static func runBlocking(
         _ executable: URL, arguments: [String], timeout: TimeInterval, stdin: Data?
     ) throws -> Result {
         let manager = FileManager.default

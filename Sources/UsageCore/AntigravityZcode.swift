@@ -3,15 +3,19 @@ import SQLite3
 
 enum AntigravityAdapter {
     static func scan(_ context: ScanContext) -> SourceScan {
-        let roots = [
+        let standard = [
             context.directory(".gemini/antigravity-cli", environment: "ANTIGRAVITY_CLI_DIR"),
             context.directory(".gemini/antigravity"),
             context.directory(".gemini/antigravity-ide"),
+            context.directory(".gemini/antigravity-insiders"),
         ]
+        var seen: Set<URL> = []
+        let roots = (standard + t3Roots(context)).map { $0.resolvingSymlinksInPath() }
+            .filter { seen.insert($0).inserted }
         let databases = Set(roots.flatMap { root in
             let conversations = root.appendingPathComponent("conversations").resolvingSymlinksInPath()
             return context.files(in: conversations) { file in
-                file.pathExtension == "db"
+                file.pathExtension.lowercased() == "db"
             }
         })
         var result = context.collect(databases.sorted { $0.path < $1.path }, sqlite: true, parse: readConversation)
@@ -45,8 +49,20 @@ enum AntigravityAdapter {
                 parentTitle: summary.parent.flatMap { summaries[$0]?.title }
             )
         }.sorted(by: UsageRecord.isNewer)
-        result.note = "Reads Antigravity app, CLI, and IDE conversation databases and transcripts. Legacy encrypted .pb files without a transcript do not expose token counts."
+        result.note = "Reads Antigravity app, CLI, IDE, Insiders, and T3 Code conversation databases and transcripts. Legacy encrypted .pb files without a transcript do not expose token counts."
         return result
+    }
+
+    private static func t3Roots(_ context: ScanContext) -> [URL] {
+        let parent = context.directory(".t3", environment: "TOKENTRACKER_T3_HOME")
+            .appending(path: "userdata/providers/antigravity", directoryHint: .isDirectory)
+        let profiles = (try? FileManager.default.contentsOfDirectory(
+            at: parent, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles]
+        )) ?? []
+        return profiles.compactMap { profile in
+            let root = profile.appending(path: "antigravity-acp", directoryHint: .isDirectory)
+            return (try? root.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true ? root : nil
+        }.sorted { $0.path < $1.path }
     }
 
     private struct ConversationSummary {

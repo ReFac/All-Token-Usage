@@ -42,7 +42,7 @@ def find_executable(provider, environment=None):
         extra.extend((Path(environment.get("LOCALAPPDATA", Path.home())) / "agy" / "bin",
                       Path(environment.get("APPDATA", Path.home())) / "npm"))
     path = os.pathsep.join([environment.get("PATH", ""), *map(str, extra)])
-    for name in EXECUTABLES[provider]:
+    for name in EXECUTABLES.get(provider, ()):
         executable = shutil.which(name, path=path)
         if executable:
             return executable
@@ -97,11 +97,22 @@ def ratio(used, limit):
 
 
 def measured_reset(value):
-    stamp = timestamp(value)
+    stamp = timestamp(value) or (timestamp(number(value)) if isinstance(value, str) else None)
     return (dt.datetime.fromisoformat(stamp.replace("Z", "+00:00")) - REFERENCE).total_seconds() if stamp else None
 
 
-def window(name, percent, resets=None, duration=None):
+def quota_unit(value):
+    if isinstance(value, str):
+        raw = value.strip().lower().removeprefix("unit_")
+        for unit in ("tokens", "requests", "credits", "prompts"):
+            if raw in (unit, unit[:-1]):
+                return unit
+        if raw in ("usd", "cny"):
+            return raw.upper()
+    return None
+
+
+def window(name, percent, resets=None, duration=None, remaining_amount=None, limit_amount=None, unit=None):
     percent = number(percent)
     if percent is None or percent < 0:
         return None
@@ -111,6 +122,11 @@ def window(name, percent, resets=None, duration=None):
         value["resetsAt"] = reset
     if duration is not None:
         value["durationMinutes"] = duration
+    remaining, limit = number(remaining_amount), number(limit_amount)
+    if remaining is not None and limit is not None and limit > 0 and 0 <= remaining <= limit:
+        value.update(remainingAmount=remaining, limitAmount=limit)
+        if unit:
+            value["unit"] = unit
     return value
 
 
@@ -171,19 +187,21 @@ def codex(executable, environment):
     limits = responses.get(2, {})
     account = obj(responses.get(3, {}).get("account"))
     legacy = obj(limits.get("rateLimits"))
-    catalogs = dict(obj(limits.get("rateLimitsByLimitId")))
+    catalogs = sorted(obj(limits.get("rateLimitsByLimitId")).items())
     if legacy:
-        catalogs.setdefault(legacy.get("limitId", "codex"), legacy)
-    windows = []
-    for key, bucket in sorted(catalogs.items()):
+        catalogs.append((legacy.get("limitId") or "codex", legacy))
+    windows = {}
+    for key, bucket in catalogs:
         for role in ("primary", "secondary"):
-            row = obj(bucket.get(role))
-            duration = row.get("windowDurationMins")
+            row = obj(obj(bucket).get(role))
+            duration = integer(row.get("windowDurationMins"))
             title = PERIODS.get(duration) or (f"{duration}-minute limit" if isinstance(duration, int) else role.title() + " limit")
             if key != "codex":
                 title = f"{bucket.get('limitName') or key} · {title}"
-            windows.append(window(title, row.get("usedPercent"), row.get("resetsAt"), duration))
-    return present(windows), account.get("planType") or legacy.get("planType")
+            reading = window(title, row.get("usedPercent"), row.get("resetsAt"), duration)
+            if reading:
+                windows.setdefault(title, reading)
+    return list(windows.values()), account.get("planType") or legacy.get("planType")
 
 
 def antigravity(executable, environment):
@@ -216,16 +234,31 @@ def cursor(env):
         bucket = obj(usage.get("overall"))
     reset = summary.get("billingCycleEnd")
     values = []
+    def metered(name, pool, prefer_reported):
+        limit = number(pool.get("limit"))
+        used = number(first(pool, "used", "includedSpend"))
+        remaining = number(pool.get("remaining"))
+        if used is None and remaining is not None and limit is not None:
+            used = limit - remaining
+        reported = number(pool.get("totalPercentUsed"))
+        measured = ratio(used, limit)
+        percent = next((value for value in ((reported, measured) if prefer_reported else (measured, reported))
+                        if value is not None), None)
+        if remaining is None and used is not None and limit is not None:
+            remaining = max(0, limit - used)
+        if measured is not None and percent is not None and abs(percent - measured) > 1:
+            remaining = None
+        unit = quota_unit(pool.get("unit"))
+        return window(name, percent, reset, remaining_amount=remaining if unit else None, limit_amount=limit, unit=unit)
+
     if bucket.get("enabled") is not False:
-        total = first(bucket, "totalPercentUsed")
-        if total is None:
-            total = ratio(bucket.get("used"), bucket.get("limit"))
         for name, value in (("Cursor Models", bucket.get("autoPercentUsed")),
-                            ("Other Models", bucket.get("apiPercentUsed")), ("Plan", total)):
+                            ("Other Models", bucket.get("apiPercentUsed"))):
             values.append(window(name, value, reset))
+        values.append(metered("Plan", bucket, True))
     demand = obj(usage.get("onDemand"))
     if demand.get("enabled"):
-        values.append(window("On-demand limit", ratio(demand.get("used"), demand.get("limit")), reset))
+        values.append(metered("On-demand limit", demand, False))
     return present(values), summary.get("membershipType")
 
 
@@ -365,25 +398,51 @@ def cursor_dashboard(env):
                   "Cursor dashboard token usage is temporarily unavailable.")
 
 
+CLAUDE_GATEWAY_MESSAGE = "Claude Code uses an API key or gateway. Subscription quota requires an Anthropic account sign-in."
+
+
 def claude(env, store):
-    fallback = optional_object(store / "Captures" / "Claude" / "statusline.json")
-    result = obj(fallback.get("rate_limits"))
-    token = secret(env.get("CLAUDE_CODE_OAUTH_TOKEN"))
+    home = Path(env.get("USERPROFILE" if os.name == "nt" else "HOME") or Path.home())
+    default = home / ".claude"
+    configured = env.get("CLAUDE_CONFIG_DIR", "")
+    folder = (home / configured[2:] if configured.startswith(("~/", "~\\")) else home / configured) if configured else default
+    fallback = []
+    if folder.resolve() == default.resolve():
+        snapshot = optional_object(store / "Captures" / "Claude" / "statusline.json")
+        now = (dt.datetime.now(dt.timezone.utc) - REFERENCE).total_seconds()
+        fallback = [reading for reading in claude_windows(obj(snapshot.get("rate_limits")))
+                    if reading.get("resetsAt", 0) > now]
+    explicit = secret(env.get("CLAUDE_CODE_OAUTH_TOKEN"))
+    oauth = obj(optional_object(folder / ".credentials.json").get("claudeAiOauth"))
+    expires = measured_reset(oauth.get("expiresAt"))
+    signed = secret(oauth.get("accessToken")) if expires is None or expires > (dt.datetime.now(dt.timezone.utc) - REFERENCE).total_seconds() else None
+    token = explicit if explicit and explicit.startswith("sk-ant-oat") else signed
     if token:
         try:
             result = get_json("https://api.anthropic.com/api/oauth/usage", {
                 **bearer(token), "anthropic-beta": "oauth-2025-04-20",
-            }) or result
+            })
+            values = claude_windows(result)
+            if values:
+                return values, oauth.get("subscriptionType"), None
         except (ValueError, OSError):
-            if not result:
+            if not fallback:
                 raise
+    settings = obj(optional_object(folder / "settings.json").get("env"))
+    route = parse.urlsplit(env.get("ANTHROPIC_BASE_URL", settings.get("ANTHROPIC_BASE_URL", "")))
+    gateway = (any(secret(env.get(k, settings.get(k))) for k in ("ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY"))
+               or bool(route.netloc and (route.scheme != "https" or route.hostname != "api.anthropic.com" or route.port not in (None, 443))))
+    return fallback, None, CLAUDE_GATEWAY_MESSAGE if not fallback and gateway else None
+
+
+def claude_windows(result):
     names = {"five_hour": "Five-hour limit", "seven_day": "Weekly limit", "seven_day_opus": "Opus · Weekly limit",
              "seven_day_sonnet": "Sonnet · Weekly limit", "seven_day_fable": "Fable · Weekly limit"}
     values = []
     for key, label in names.items():
         row = obj(result.get(key))
         values.append(window(label, first(row, "utilization", "used_percentage"), row.get("resets_at")))
-    return present(values), None
+    return present(values)
 
 
 def opencode(env):
@@ -504,6 +563,21 @@ def parse_kimi(result):
     quota = obj(data.get("quota")) or data
     usage = obj(quota.get("usages")) or obj(data.get("usages"))
     readings = []
+
+    def totals(name, detail, minutes):
+        limit, used = number(detail.get("limit")), number(detail.get("used"))
+        remaining = number(detail.get("remaining"))
+        if limit is None or limit <= 0:
+            return None
+        if used is None and remaining is not None:
+            used = limit - remaining
+        if remaining is None and used is not None:
+            remaining = max(0, limit - used)
+        unit = quota_unit(first(detail, "limitUnit", "usageUnit", "unit"))
+        counts = unit is not None or limit > 100
+        return window(name, ratio(used, limit), first(detail, "resetTime", "resetAt"), minutes,
+                      remaining_amount=remaining if counts else None, limit_amount=limit, unit=unit)
+
     for row in quota.get("limits") or data.get("limits") or []:
         duration = obj(row.get("window"))
         unit = str(duration.get("timeUnit", "")).upper().removeprefix("TIME_UNIT_")
@@ -511,12 +585,11 @@ def parse_kimi(result):
         if not 0 < minutes <= 43200:
             continue
         detail = obj(row.get("detail"))
-        used = ratio(detail.get("used"), detail.get("limit"))
-        if used is None:
-            remaining = ratio(detail.get("remaining"), detail.get("limit"))
-            used = 100 - remaining if remaining is not None else None
         name = PERIODS.get(minutes, f"{minutes}-minute limit")
-        readings.extend(present([window(name, used, first(detail, "resetTime", "resetAt"), minutes)]))
+        readings.extend(present([totals(name, detail, minutes)]))
+    if not any(row["name"] == "Weekly limit" for row in readings):
+        aggregate = obj(quota.get("usage")) or obj(data.get("usage"))
+        readings.extend(present([totals("Weekly limit", aggregate, 10080)]))
     for aliases, minutes, name in ((("limit5h", "limit_5h"), 300, "Five-hour limit"),
                                     (("limit7d", "limit_7d"), 10080, "Weekly limit"),
                                     (("monthTotal", "limit_month_total"), 43200, "Monthly membership credits")):
@@ -526,13 +599,6 @@ def parse_kimi(result):
         used = number(first(row, "usedRatio", "used_ratio"))
         if used is not None:
             readings.extend(present([window(name, used * 100, first(row, "resetAt", "reset_time", "resetTime"), minutes)]))
-    if not any(row and row["name"] == "Weekly limit" for row in readings):
-        aggregate = obj(quota.get("usage")) or obj(data.get("usage"))
-        used = ratio(aggregate.get("used"), aggregate.get("limit"))
-        if used is None:
-            remaining = ratio(aggregate.get("remaining"), aggregate.get("limit"))
-            used = 100 - remaining if remaining is not None else None
-        readings.extend(present([window("Weekly limit", used, first(aggregate, "resetTime", "resetAt"), 10080)]))
     if not readings:
         message = "Kimi Code returned no membership quota. Open Kimi Membership to view available credits."
     elif not any(row["name"] == "Monthly membership credits" for row in readings):
@@ -571,17 +637,27 @@ def zcode(env):
     result = obj(get_json(f"https://{host}/api/monitor/usage/quota/limit", {"Authorization": key}).get("data"))
     values = []
     for row in result.get("limits", []):
+        if row.get("type") not in ("TOKENS_LIMIT", "TIME_LIMIT"):
+            continue
         count, unit = row.get("number"), row.get("unit")
         multiplier = {1: 1440, 3: 60, 5: 1, 6: 10080}.get(unit)
         minutes = count * multiplier if type(count) is int and multiplier else None
         name = PERIODS.get(minutes, "Token limit")
         if row.get("type") == "TIME_LIMIT":
+            if unit == 5 and count == 1:
+                minutes = 43200
             name = "MCP · " + (PERIODS.get(minutes, "Usage limit"))
-        used = ratio(row.get("currentValue"), row.get("usage"))
+        limit, current, remaining = map(number, (row.get("usage"), row.get("currentValue"), row.get("remaining")))
+        if current is None and remaining is not None and limit is not None:
+            current = limit - remaining
+        if remaining is None and current is not None and limit is not None:
+            remaining = max(0, limit - current)
+        used = ratio(current, limit)
         if used is None:
             used = row.get("percentage")
-        values.append(window(name, used, row.get("nextResetTime"), minutes))
-    return present(values), result.get("plan")
+        unit_name = quota_unit(first(row, "usageUnit", "metricUnit", "unitName"))
+        values.append(window(name, used, row.get("nextResetTime"), minutes, remaining, limit, unit_name))
+    return present(values), first(result, "planName", "plan")
 
 
 def minimax(env):
@@ -618,10 +694,20 @@ def minimax(env):
         return [], None
     values = []
     for interval, minutes, reset in (("interval", 300, "end_time"), ("weekly", 10080, "weekly_end_time")):
+        if integer(row.get(f"current_{interval}_status")) == 3:
+            continue
+        measured = number(first(row, f"current_{interval}_remaining_count", f"current_{interval}_usage_count"))
+        limit = number(row.get(f"current_{interval}_total_count"))
         remaining = number(row.get(f"current_{interval}_remaining_percent"))
-        if remaining is None:
-            remaining = ratio(row.get(f"current_{interval}_usage_count"), row.get(f"current_{interval}_total_count"))
-        values.append(window(PERIODS[minutes], 100 - remaining if remaining is not None else None, row.get(reset), minutes))
+        if remaining is None or not 0 <= remaining <= 100:
+            remaining = ratio(measured, limit) if measured is not None and limit is not None and 0 <= measured <= limit else None
+        end = row.get(reset)
+        if interval == "weekly" and end is None:
+            ms = number(row.get("weekly_remains_time"))
+            if ms is not None and ms >= 0:
+                end = dt.datetime.now(dt.timezone.utc).timestamp() + ms / 1000
+        values.append(window(PERIODS[minutes], 100 - remaining if remaining is not None else None, end, minutes,
+                             measured, limit, "requests"))
     return present(values), data.get("plan_name") or row.get("plan_name")
 
 
@@ -643,7 +729,7 @@ def probe(provider, title, store, env=None):
     executable = find_executable(provider, env)
     lookup = {
         "codex": lambda: codex(executable, env), "antigravity": lambda: antigravity(executable, env),
-        "claude": lambda: claude(env, store), "cursor": lambda: cursor(env), "opencode": lambda: opencode(env),
+        "cursor": lambda: cursor(env), "opencode": lambda: opencode(env),
         "zcode": lambda: zcode(env), "minimax": lambda: minimax(env),
         "grok": lambda: grok(executable, env), "devin": lambda: ([], None),
     }
@@ -656,6 +742,8 @@ def probe(provider, title, store, env=None):
             message = "Account subscription quota is unavailable for this API or cloud credential."
         elif provider == "kimi":
             windows, plan, message = kimi(env)
+        elif provider == "claude":
+            windows, plan, message = claude(env, store)
         else:
             windows, plan = lookup[provider]()
     except (OSError, ValueError, TypeError, subprocess.SubprocessError):
@@ -819,6 +907,9 @@ def refresh_prices(store, reference):
 
 
 def price(row, catalog):
+    value = row.get("reportedCostUSD")
+    if type(value) in (int, float) and math.isfinite(value) and value >= 0:
+        return Decimal(str(value))
     name = row.get("model")
     counts = row.get("tokens", {})
     if not name or counts.get("input") is None or counts.get("output") is None:

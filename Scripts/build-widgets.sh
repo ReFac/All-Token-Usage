@@ -1,0 +1,39 @@
+#!/bin/bash
+set -euo pipefail
+
+cd "$(dirname "$0")/.."
+app="$1"
+scratch="$2"
+plugin="$app/Contents/PlugIns/UsageWidgets.appex"
+resources="$plugin/Contents/Resources"
+metadata="$scratch/WidgetMetadata"
+mkdir -p "$plugin/Contents/MacOS" "$resources" "$metadata"
+
+host_info="$app/Contents/Info.plist"
+extension_info="$plugin/Contents/Info.plist"
+cp Packaging/Widgets-Info.plist "$extension_info"
+/usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier $(plutil -extract CFBundleIdentifier raw "$host_info").widgets" "$extension_info"
+/usr/libexec/PlistBuddy -c "Add :CFBundleShortVersionString string $(plutil -extract CFBundleShortVersionString raw "$host_info")" "$extension_info"
+/usr/libexec/PlistBuddy -c "Add :CFBundleVersion string $(plutil -extract CFBundleVersion raw "$host_info")" "$extension_info"
+cp -R Sources/UsageWidgets/Resources/. "$resources/"
+
+sources=("$PWD"/Sources/UsageWidgets/*.swift "$PWD"/Sources/WidgetData/*.swift)
+sdk="$(xcrun --sdk macosx --show-sdk-path)"
+toolchain="$(dirname "$(dirname "$(dirname "$(xcrun --find swiftc)")")")"
+xcode_version="$(xcrun xcodebuild -version | sed -n 's/^Build version //p')"
+printf '%s\n' "${sources[@]}" > "$metadata/sources"
+printf '%s\n' "$metadata/UsageWidgets.swiftconstvalues" > "$metadata/constants"
+cat > "$metadata/protocols.json" <<'PROTOCOLS'
+["AppIntent", "WidgetConfigurationIntent", "AppEnum", "AppEntity", "EntityQuery", "EntityStringQuery"]
+PROTOCOLS
+
+xcrun --sdk macosx swiftc -swift-version 6 -module-name UsageWidgets -parse-as-library \
+    -sdk "$sdk" -target arm64-apple-macos26.0 -application-extension -O -whole-module-optimization \
+    -const-gather-protocols-list "$metadata/protocols.json" \
+    -emit-const-values-path "$metadata/UsageWidgets.swiftconstvalues" \
+    -o "$plugin/Contents/MacOS/UsageWidgets" "${sources[@]}"
+xcrun appintentsmetadataprocessor --force --output "$resources" --module-name UsageWidgets \
+    --toolchain-dir "$toolchain" --sdk-root "$sdk" --xcode-version "$xcode_version" \
+    --platform-family macOS --deployment-target 26.0 --target-triple arm64-apple-macos26.0 \
+    --source-file-list "$metadata/sources" --swift-const-vals-list "$metadata/constants"
+test -s "$resources/Metadata.appintents/extract.actionsdata"

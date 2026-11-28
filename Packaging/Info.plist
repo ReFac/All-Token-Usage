@@ -12,6 +12,9 @@
     <string>io.github.clis-token-usage</string>
     <key>CFBundleIconFile</key>
     <string>AppIcon</string>
+    <key>CFBundleURLTypes</key>
+    <array><dict><key>CFBundleURLName</key><string>Usage dashboard</string>
+        <key>CFBundleURLSchemes</key><array><string>clis-token-usage</string></array></dict></array>
     <key>CFBundleLocalizations</key>
     <array>
         <string>en</string>
@@ -22,9 +25,9 @@
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>1.4.0</string>
+    <string>1.5.0</string>
     <key>CFBundleVersion</key>
-    <string>6</string>
+    <string>7</string>
     <key>LSMinimumSystemVersion</key>
     <string>26.0</string>
     <key>NSHighResolutionCapable</key>

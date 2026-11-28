@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import UsageCore
 
@@ -11,6 +12,64 @@ struct AccountCommands {
         let provider = try parseProvider(arguments[1])
         let arguments = Array(arguments.dropFirst(2))
         switch action {
+        case "quotas":
+            guard provider == .codex, Set(arguments).isSubset(of: ["--cached", "--json"]) else { throw invalidUsage("account") }
+            let snapshot = if arguments.contains("--cached") { try await engine.load() }
+            else { try await engine.tick(force: true, provider: .codex, fetch: .quota, checkPricing: false) }
+            if arguments.contains("--json") {
+                struct AccountReading: Encodable {
+                    let id: String
+                    let label: String
+                    let status: AccountStatus
+                    let availableCredits: Int64?
+                    let ordinaryUsageAllowed: Bool?
+                    let isSelected: Bool
+                }
+                try json(snapshot.codexAccounts.map { row in
+                    AccountReading(id: row.id, label: row.label, status: row.status, availableCredits: row.availableCredits,
+                                   ordinaryUsageAllowed: row.ordinaryUsageAllowed, isSelected: row.isSelected)
+                })
+            } else {
+                for account in snapshot.codexAccounts {
+                    let credits = account.availableCredits.map { $0.formatted(.number.locale(language.locale)) } ?? "—"
+                    print([account.label, account.status.planName, language.text("Reset credits", "重置额度") + " " + credits]
+                        .compactMap { $0 }.joined(separator: " · "))
+                    for window in account.status.windows {
+                        let remaining = (window.remainingPercent / 100).formatted(.percent.precision(.fractionLength(0...1)).locale(language.locale))
+                        let reset = window.resetsAt.map { " · " + $0.ISO8601Format() } ?? ""
+                        print("  \(language.quotaTitle(window.name)) · \(remaining) \(language.text("remaining", "剩余"))" + reset)
+                    }
+                    if let note = account.status.message { print("  " + language.accountNote(note)) }
+                }
+            }
+        case "alias":
+            guard provider == .codex, arguments.count == 2 else { throw invalidUsage("account") }
+            let id = arguments[0] == "default" ? nil : try profileID(arguments[0], provider)
+            let alias: String? = arguments[1] == "-" ? nil : arguments[1]
+            _ = try await engine.updateSettings { try $0.setCodexAccountAlias(alias, profileID: id) }
+            print(language.text("Account label saved.", "账户标签已保存。"))
+        case "reset":
+            guard provider == .codex, arguments.count == 1 else { throw invalidUsage("account") }
+            guard isatty(STDIN_FILENO) == 1, isatty(STDERR_FILENO) == 1 else {
+                throw UsageError.operation(language.text("Reset requires two confirmations in an interactive terminal.",
+                                                         "重置需要在交互式终端中确认两次。"))
+            }
+            let id = arguments[0] == "default" ? nil : try profileID(arguments[0], provider)
+            let review = try await engine.prepareCodexReset(profileID: id)
+            let account = review.account.label
+            let available = review.account.availableCredits?.formatted(.number.locale(language.locale)) ?? "—"
+            guard confirm(language.text("Review \(account) with \(available) reset credits. Type yes to continue.",
+                                        "请确认账户 \(account)，可用重置额度 \(available)。输入 yes 继续。")) else {
+                await engine.cancelCodexReset(reviewID: review.id)
+                return nil
+            }
+            try await engine.confirmCodexReset(reviewID: review.id)
+            guard confirm(language.text("Use one reset credit for \(account) now? Type yes to redeem.",
+                                        "现在为 \(account) 使用一份重置额度？输入 yes 确认使用。")) else {
+                await engine.cancelCodexReset(reviewID: review.id)
+                return nil
+            }
+            print(try await engine.redeemCodexReset(reviewID: review.id).text(language))
         case "list":
             guard arguments.isEmpty || arguments == ["--json"] else { throw invalidUsage("account") }
             let entries = try AccountProfiles.list(provider)
@@ -160,6 +219,11 @@ struct AccountCommands {
     }
 
     private func status(_ value: Bool) -> String { value ? language.text("Yes", "是") : language.text("No", "否") }
+
+    private func confirm(_ prompt: String) -> Bool {
+        FileHandle.standardError.write(Data((prompt + " ").utf8))
+        return readLine()?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "yes"
+    }
 
     private func json(_ value: some Encodable) throws {
         let encoder = JSONEncoder()

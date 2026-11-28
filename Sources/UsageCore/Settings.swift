@@ -5,6 +5,8 @@ public enum AppLanguage: String, CaseIterable, Codable, Sendable, Identifiable {
 
     public var id: String { rawValue }
 
+    public var locale: Locale { Locale(identifier: isChinese ? "zh_CN" : "en_US") }
+
     public var isChinese: Bool {
         switch self {
         case .system:
@@ -31,7 +33,7 @@ public enum ProviderLogoStyle: String, CaseIterable, Codable, Identifiable, Send
 }
 
 public enum MenuBarLabelStyle: String, CaseIterable, Codable, Sendable, Identifiable {
-    case iconOnly, tokensToday, quota
+    case iconOnly, tokensToday, spendToday, spendTotal, quota
     public var id: String { rawValue }
 }
 
@@ -50,6 +52,25 @@ public enum MenuBarOrder: String, CaseIterable, Codable, Sendable, Identifiable 
     public var id: String { rawValue }
 }
 
+public enum MenuBarTab: String, CaseIterable, Codable, Sendable, Identifiable {
+    case plans, tokens
+    public var id: String { rawValue }
+}
+
+public enum MenuTokenTrendRange: String, CaseIterable, Codable, Sendable, Identifiable {
+    case day, week, month, total
+    public var id: String { rawValue }
+}
+
+public struct MenuTokenSections: Codable, Equatable, Sendable {
+    public var cards = true
+    public var heatmap = true
+    public var trend = true
+    public var models = true
+
+    public init() {}
+}
+
 public enum ClaudeSwitchPreference: String, CaseIterable, Codable, Sendable, Identifiable {
     case ask, nextLaunch
     public var id: String { rawValue }
@@ -57,10 +78,37 @@ public enum ClaudeSwitchPreference: String, CaseIterable, Codable, Sendable, Ide
 
 public struct MenuBarPreferences: Codable, Equatable, Sendable {
     public var visibleProviders: [Provider]?
+    public var customOrder: [Provider]?
+    private var showPlanQuota: Bool?
+    private var showMultipleAccountLabels: Bool?
+    private var menuTab: MenuBarTab?
+    private var tokenTrend: MenuTokenTrendRange?
+    private var tokenDisplay: MenuTokenSections?
+    public var showsPlanQuota: Bool {
+        get { showPlanQuota ?? true }
+        set { showPlanQuota = newValue }
+    }
+    public var showsMultipleAccountLabels: Bool {
+        get { showMultipleAccountLabels ?? false }
+        set { showMultipleAccountLabels = newValue }
+    }
     public var label: MenuBarLabelStyle = .quota
     public var density: MenuBarDensity = .compact
     public var measure: MenuBarMeasure = .used
     public var order: MenuBarOrder = .configured
+
+    public var preferredTab: MenuBarTab {
+        get { menuTab ?? .plans }
+        set { menuTab = newValue }
+    }
+    public var tokenTrendRange: MenuTokenTrendRange {
+        get { tokenTrend ?? .week }
+        set { tokenTrend = newValue }
+    }
+    public var tokenSections: MenuTokenSections {
+        get { tokenDisplay ?? MenuTokenSections() }
+        set { tokenDisplay = newValue }
+    }
 
     public init() {}
 }
@@ -100,6 +148,7 @@ public struct RemoteHost: Codable, Hashable, Identifiable, Sendable {
 public struct AppSettings: Codable, Equatable, Sendable {
     public var language: AppLanguage = .english
     public var theme: DisplayTheme?
+    public var surfaceAppearance: [String: SurfaceAppearance]?
     private var logoStyle: ProviderLogoStyle?
     public var providerLogoStyle: ProviderLogoStyle {
         get { logoStyle ?? .official }
@@ -115,6 +164,9 @@ public struct AppSettings: Codable, Equatable, Sendable {
     public var dashboardOptions: DashboardDisplayPreferences?
     public var claudeSwitchPreference: ClaudeSwitchPreference?
     public var polling: [String: PollingSettings] = [:]
+    public var sourceOptions: [String: SourcePreference]?
+    public var codexAccountAliases: [String: String]?
+    public var modelUsageColumns: [String]?
     public var remoteHosts: [RemoteHost] = []
 
     public init() {}
@@ -124,6 +176,31 @@ public struct AppSettings: Codable, Equatable, Sendable {
         var seen: Set<Provider> = []
         return ((providerOrder ?? []) + Provider.allCases).filter { seen.insert($0).inserted }
     }
+    public var orderedMenuBarProviders: [Provider] {
+        var seen: Set<Provider> = []
+        return ((menuBar.customOrder ?? []) + Provider.allCases).filter { seen.insert($0).inserted }
+    }
+
+    public mutating func moveMenuBarProvider(_ provider: Provider, toward target: Provider) {
+        guard provider != target else { return }
+        var order = orderedMenuBarProviders
+        guard let current = order.firstIndex(of: provider), let destination = order.firstIndex(of: target) else { return }
+        order.remove(at: current)
+        order.insert(provider, at: destination)
+        menuBar.customOrder = order
+        menuBar.order = .configured
+    }
+    /// Last reported plan windows for providers with quota tracking enabled, in display order.
+    public func trackedQuotaAccounts(in accounts: [AccountStatus]) -> [AccountStatus] {
+        let byProvider = Dictionary(accounts.map { ($0.provider, $0) }, uniquingKeysWith: { first, _ in first })
+        return orderedProviders.compactMap { provider in
+            guard sourcePreference(for: provider).mode != .removed, polling(for: provider).quotaSeconds != nil,
+                  let account = byProvider[provider],
+                  !account.windows.isEmpty else { return nil }
+            return account
+        }
+    }
+
     public var menuBar: MenuBarPreferences {
         get { menuBarOptions ?? MenuBarPreferences() }
         set { menuBarOptions = newValue }
@@ -155,6 +232,9 @@ public struct AppSettings: Codable, Equatable, Sendable {
     }
 
     func validate() throws {
+        for option in (sourceOptions ?? [:]).values {
+            if let path = option.path { _ = try Self.validSourcePath(path) }
+        }
         for settings in polling.values {
             for interval in [settings.usageSeconds, settings.quotaSeconds].compactMap({ $0 }) {
                 guard PollingSettings.allowedSeconds.contains(interval) else {

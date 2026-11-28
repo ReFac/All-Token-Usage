@@ -179,7 +179,7 @@ struct RemotePayload: Sendable {
         ].compactMap { $0 }
         for directory in candidates {
             var files: [String: Data] = [:]
-            for name in ["token_usage_agent.py", "token_usage.py", "portable_accounts.py", "portable_profiles.py"] {
+            for name in ["token_usage_agent.py", "token_usage.py", "portable_accounts.py", "portable_profiles.py", "extended_scan.py", "extended_logs.py", "extended_sqlite.py", "extended_hooks.py", "lmstudio_reader.py"] {
                 let url = directory.appending(path: name)
                 if let data = try? Data(contentsOf: url), !data.isEmpty, data.count < 2_000_000 {
                     files[name] = data
@@ -200,6 +200,10 @@ struct RemotePayload: Sendable {
             import hashlib, pathlib, sys
             if sys.version_info < (3, 9):
                 sys.exit(91)
+            if sys.platform == "darwin":
+                import platform
+                if platform.machine() != "arm64" or int(platform.mac_ver()[0].split(".")[0]) < 26:
+                    sys.exit(91)
             digest = '\(fingerprint)'
             base = pathlib.Path.home() / '.cli-token-usage' / 'ssh'
             target = base / digest
@@ -219,7 +223,7 @@ struct RemotePayload: Sendable {
         wire = sys.stdin.buffer.read(8000000)
         if hashlib.sha256(wire).hexdigest() != digest:
             sys.exit(92)
-        names = {'token_usage_agent.py', 'token_usage.py', 'portable_accounts.py', 'portable_profiles.py'}
+        names = {'token_usage_agent.py', 'token_usage.py', 'portable_accounts.py', 'portable_profiles.py','extended_scan.py','extended_sqlite.py','extended_logs.py','extended_hooks.py','lmstudio_reader.py'}
         files = json.loads(wire)
         if 'token_usage_agent.py' not in files or not files.keys() <= names:
             sys.exit(93)

@@ -17,6 +17,10 @@ public extension AppLanguage {
     func accountNote(_ message: String) -> String {
         guard isChinese else { return message }
         switch message {
+        case "The selected account configuration is unavailable.":
+            return "无法读取所选账户的配置。"
+        case AccountProbe.claudeGatewayMessage:
+            return "Claude Code 正在使用 API 密钥或网关。查询订阅配额需登录 Anthropic 账户。"
         case "Account subscription quota is unavailable for this API or cloud credential.":
             return "此 API 或云端凭证无法读取账户订阅配额。"
         case "Kimi Open Platform is billed separately. Select Kimi Code API key in subscription settings to check membership quota.":

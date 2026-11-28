@@ -38,9 +38,13 @@ mkdir -p "$output" "$staging/AppIcon.iconset"
 app="$staging/CLIs Token Usage.app"
 artwork_bundle="$app/Contents/Resources/CLIsTokenUsage_UsageApp.bundle"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources/RemoteAgent" "$staging/Terminal/RemoteAgent"
-remote_payload=(remote/token_usage.py remote/token_usage_agent.py remote/portable_accounts.py remote/portable_profiles.py)
+remote_payload=(remote/token_usage.py remote/token_usage_agent.py remote/portable_accounts.py remote/portable_profiles.py remote/extended_scan.py remote/extended_logs.py remote/extended_sqlite.py remote/extended_hooks.py remote/lmstudio_reader.py)
 cp "${remote_payload[@]}" "$app/Contents/Resources/RemoteAgent/"
 cp "${remote_payload[@]}" "$staging/Terminal/RemoteAgent/"
+Scripts/build-scanner.sh "$staging/scanner"
+cp -R "$staging/scanner/ScannerLicenses" "$app/Contents/Resources/"
+cp -R "$staging/scanner/ScannerLicenses" "$staging/Terminal/"
+install -m 755 "$staging/scanner/token-usage-scan" "$app/Contents/Resources/RemoteAgent/token-usage-scan"
 cp Packaging/Info.plist "$app/Contents/Info.plist"
 cp -R "$products/CLIsTokenUsage_UsageApp.bundle" "$artwork_bundle"
 install -m 755 "$products/TokenUsage" "$app/Contents/MacOS/TokenUsage"
@@ -49,23 +53,49 @@ swift Scripts/make-icon.swift "$staging/AppIcon.iconset"
 cp Sources/CZstd/LICENSE "$app/Contents/Resources/Zstandard-LICENSE"
 cp Sources/CZstd/LICENSE "$staging/Terminal/Zstandard-LICENSE"
 iconutil --convert icns "$staging/AppIcon.iconset" --output "$app/Contents/Resources/AppIcon.icns"
+Scripts/build-widgets.sh "$app" "$staging"
+widget="$app/Contents/PlugIns/UsageWidgets.appex"
 
 if [[ -n "${SIGNING_IDENTITY:-}" ]]; then
+    codesign --force --timestamp --options runtime --sign "$SIGNING_IDENTITY" "$app/Contents/Resources/RemoteAgent/token-usage-scan"
     codesign --force --timestamp --sign "$SIGNING_IDENTITY" "$artwork_bundle"
     codesign --force --timestamp --options runtime --sign "$SIGNING_IDENTITY" "$app/Contents/Resources/token-usage"
-    codesign --force --timestamp --options runtime --sign "$SIGNING_IDENTITY" "$app"
+    team_id="$(codesign --display --verbose=2 "$app/Contents/Resources/token-usage" 2>&1 | sed -nE 's/^TeamIdentifier=([A-Z0-9]{10})$/\1/p')"
+    if [[ -n "$team_id" ]]; then
+        widget_group="$team_id.io.github.clis-token-usage.widgets"
+        host_entitlements="$staging/widget-host.entitlements"
+        widget_entitlements="$staging/widget-extension.entitlements"
+        for plist in "$app/Contents/Info.plist" "$widget/Contents/Info.plist"; do
+            /usr/libexec/PlistBuddy -c "Add :UsageWidgetAppGroup string $widget_group" "$plist"
+        done
+        printf '<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict/></plist>\n' > "$host_entitlements"
+        /usr/libexec/PlistBuddy -c 'Add :com.apple.security.application-groups array' \
+            -c "Add :com.apple.security.application-groups:0 string $widget_group" "$host_entitlements"
+        cp "$host_entitlements" "$widget_entitlements"
+        /usr/libexec/PlistBuddy -c 'Add :com.apple.security.app-sandbox bool true' "$widget_entitlements"
+        codesign --force --timestamp --options runtime --entitlements "$widget_entitlements" --sign "$SIGNING_IDENTITY" "$widget"
+        codesign --force --timestamp --options runtime --entitlements "$host_entitlements" --sign "$SIGNING_IDENTITY" "$app"
+    else
+        codesign --force --timestamp --options runtime --entitlements Packaging/Widgets-Local.entitlements --sign "$SIGNING_IDENTITY" "$widget"
+        codesign --force --timestamp --options runtime --sign "$SIGNING_IDENTITY" "$app"
+    fi
 else
+    codesign --force --sign - "$app/Contents/Resources/RemoteAgent/token-usage-scan"
     codesign --force --sign - "$artwork_bundle"
     codesign --force --sign - "$app/Contents/Resources/token-usage"
+    codesign --force --entitlements Packaging/Widgets-Local.entitlements --sign - "$widget"
     codesign --force --sign - "$app"
 fi
 codesign --verify --deep --strict "$app"
 ditto -c -k --keepParent "$app" "$staging/Clis-Token-Usage-macOS-arm64.zip"
+cp "$app/Contents/Resources/RemoteAgent/token-usage-scan" "$staging/Terminal/RemoteAgent/"
 cp "$app/Contents/Resources/token-usage" "$staging/Terminal/token-usage"
 ditto -c -k "$staging/Terminal" "$staging/Clis-Token-Usage-terminal-macOS-arm64.zip"
 mkdir "$staging/Clis-Token-Usage-server"
 cp "${remote_payload[@]}" remote/install.sh remote/install.ps1 "$staging/Clis-Token-Usage-server/"
-if [[ -f remote/README.md ]]; then cp remote/README.md "$staging/Clis-Token-Usage-server/"; fi
+cp remote/README.md remote/SOURCE_FORMATS.md "$staging/Clis-Token-Usage-server/"
+cp Sources/UsageApp/ProviderLogos/TokenTracker-LICENSE.txt "$staging/Clis-Token-Usage-server/"
+cp remote/SOURCE_FORMATS.md "$staging/Terminal/"
 ditto -c -k --keepParent "$staging/Clis-Token-Usage-server" "$staging/Clis-Token-Usage-server.zip"
 
 release_version="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' Packaging/Info.plist)"

@@ -4,16 +4,24 @@ public actor UsageEngine {
     private let paths: AppPaths
     private let store: DiskStore
     private let context: ScanContext
+    private var overrideContexts: [Provider: (String, ScanContext)] = [:]
     private var usageAt: [Provider: Date] = [:]
     private var accountAt: [Provider: Date] = [:]
     private var profileContexts: [String: ScanContext] = [:]
+    private var lastInstallationCheck: Date?
     private var history: (revision: DiskStore.FileRevision, records: [UsageRecord])?
+    private var loadedRevisions: [DiskStore.FileRevision?] = []
+    private static let snapshotFiles = ["usage.json", "settings.json", "prices.json", "observations.json", "accounts.json"]
     private var observedRevisions: [DiskStore.FileRevision?] = []
+    private var activeHooks: Set<Provider> = []
     private var nextPoll = Date.distantPast
     private var priceAttemptAt: Date?
+    private var pendingCodexResets: [UUID: PendingCodexReset] = [:]
+    private var resettingCodexAccounts: Set<String> = []
     private struct Observations: Codable, Equatable {
         var sources: [String: SourceStatus] = [:]
         var accounts: [String: AccountStatus] = [:]
+        var codexAccounts: [CodexAccountQuota]?
         var accountSelection: [String: String]?
         var inventory: [ConversationInventoryEntry]?
         var cursorAccountUsage: CursorAccountUsage?
@@ -47,21 +55,22 @@ public actor UsageEngine {
     }
 
     /// The GUI keeps its published snapshot while the shared files and polling deadlines are unchanged.
-    public func pollForChanges() async throws -> UsageSnapshot? {
-        let revisions = ["usage.json", "settings.json", "prices.json", "observations.json", "accounts.json"]
-            .map(store.revision)
+    public func pollForChanges(onStart: (@MainActor @Sendable () -> Void)? = nil) async throws -> UsageSnapshot? {
+        let revisions = Self.snapshotFiles.map(store.revision)
         let now = Date()
-        guard revisions != observedRevisions || now >= nextPoll else { return nil }
-        let snapshot = try await tick()
-        observedRevisions = revisions
+        let notified = activeHooks.contains { hookIsDue($0) }
+        guard notified || revisions != observedRevisions || now >= nextPoll else { return nil }
+        let snapshot = try await tick(onStart: onStart)
+        observedRevisions = loadedRevisions
         // Check for newly installed executables even when all scheduled checks are off.
-        nextPoll = now.addingTimeInterval(60)
-        for provider in Provider.allCases {
+        let tomorrow = Calendar.current.date(byAdding: .day, value: 1, to: Calendar.current.startOfDay(for: now))
+        nextPoll = min(now.addingTimeInterval(900), tomorrow ?? .distantFuture)
+        for provider in Provider.allCases where snapshot.settings.sourcePreference(for: provider).mode != .removed {
             let intervals = snapshot.settings.polling(for: provider)
             if Provider.usageProviders.contains(provider), let interval = intervals.usageSeconds {
                 nextPoll = min(nextPoll, (usageAt[provider] ?? now).addingTimeInterval(Double(interval)))
             }
-            if let interval = intervals.quotaSeconds {
+            if SourceCatalog.quotaProviders.contains(provider), let interval = intervals.quotaSeconds {
                 nextPoll = min(nextPoll, (accountAt[provider] ?? now).addingTimeInterval(Double(interval)))
             }
         }
@@ -69,11 +78,26 @@ public actor UsageEngine {
     }
 
     public func load() throws -> UsageSnapshot {
+        let revisions = Self.snapshotFiles.map(store.revision)
+        var signature = Hasher()
+        signature.combine(revisions)
+        signature.combine(Calendar.current.startOfDay(for: Date()))
         var snapshot = UsageSnapshot()
+        snapshot.presentationRevision = signature.finalize()
         snapshot.records = try sortedHistory()
         snapshot.pricing = try store.read("prices.json", default: PricingCatalog())
         snapshot.settings = try loadSettings()
         let observed = try store.read("observations.json", default: Observations())
+        let profiles = (try? AccountProfiles.list(.codex, paths: paths)) ?? []
+        let codexSelected = try? AccountProfiles.activeID(.codex, paths: paths)
+        let codexReadings = Dictionary((observed.codexAccounts ?? []).map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        snapshot.codexAccounts = ([nil] + profiles.map(Optional.some)).map { profile in
+            let status = AccountStatus(provider: .codex, executablePath: nil, windows: [], checkedAt: nil,
+                                       message: "Account quota has not been checked.")
+            let reading = codexReadings[profile?.id ?? "default"]
+                ?? CodexAccountQuota(profileID: profile?.id, label: "System default", status: status, isSelected: false)
+            return reading.displayed(settings: snapshot.settings, profile: profile, selected: codexSelected)
+        }
         snapshot.conversationInventory = observed.inventory ?? []
         let cursorProfile = try? AccountProfiles.selectedProfile(for: .cursor, paths: paths)
         let cursorUsesAPIKey = cursorProfile?.loginMethod == .apiKey
@@ -82,10 +106,20 @@ public actor UsageEngine {
         snapshot.cursorImportedUsage = observed.cursorImportedUsage
         snapshot.cursorAccountUsageMessage = cursorUsesAPIKey ? CursorAccountUsageProbe.apiKeyMessage : observed.cursorAccountUsageMessage
         snapshot.sources = snapshot.settings.orderedProviders.compactMap { observed.sources[$0.rawValue] }
-        snapshot.accounts = snapshot.settings.orderedProviders.map { provider in
-            let selected = try? AccountProfiles.activeID(provider, paths: paths)
-            let prior = observed.accountSelection?[provider.rawValue] == selected
-                ? observed.accounts[provider.rawValue] : nil
+        snapshot.accounts = snapshot.settings.orderedProviders.filter(SourceCatalog.quotaProviders.contains).map { provider in
+            if provider == .codex, let selected = snapshot.codexAccounts.first(where: { $0.isSelected && $0.status.checkedAt != nil }) {
+                return selected.status
+            }
+            if provider == .codex, let codexSelected, !profiles.contains(where: { $0.id == codexSelected }) {
+                return AccountStatus(provider: .codex, executablePath: nil, windows: [], checkedAt: nil,
+                                     message: "The selected account configuration is unavailable.")
+            }
+            let prior: AccountStatus? = if case .success(let selected) = Result(catching: { try AccountProfiles.activeID(provider, paths: paths) }),
+                                          observed.accountSelection?[provider.rawValue] == selected {
+                observed.accounts[provider.rawValue]
+            } else {
+                nil
+            }
             let executable = AccountProbe.findExecutable(provider, home: paths.home, environment: context.environment)
             return AccountStatus(
                 provider: provider, executablePath: executable?.path, windows: prior?.windows ?? [],
@@ -98,6 +132,7 @@ public actor UsageEngine {
             snapshot.settings.remoteHosts.contains { $0.destination == key }
         }
         snapshot.scannedAt = observed.scannedAt
+        loadedRevisions = revisions
         return snapshot
     }
 
@@ -113,6 +148,45 @@ public actor UsageEngine {
         }
     }
 
+    private func sourceContext(_ provider: Provider, settings: AppSettings) -> ScanContext {
+        guard let path = settings.sourcePreference(for: provider).path,
+              let key = SourceCatalog.pathVariable[provider] else { return context }
+        if let (last, cached) = overrideContexts[provider], last == path { return cached }
+        var env = context.environment
+        env[key] = path
+        let scoped = ScanContext(home: context.home, environment: env)
+        overrideContexts[provider] = (path, scoped)
+        return scoped
+    }
+
+    private func hookIsDue(_ provider: Provider) -> Bool {
+        guard SourceCatalog.hookProviders.contains(provider) else { return false }
+        let file = paths.dataDirectory.appending(path: "HookNotifications/" + provider.rawValue + ".stamp")
+        let date = try? file.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
+        return date.map { $0 > (usageAt[provider] ?? .distantPast) } ?? false
+    }
+
+    public func sourceHook(_ provider: Provider, action: String) throws -> String {
+        guard SourceCatalog.hookProviders.contains(provider), ["enable", "disable", "status", "notify"].contains(action) else {
+            throw UsageError.invalidData("This tool does not support this notification action.")
+        }
+        if action == "notify" {
+            let directory = paths.dataDirectory.appending(path: "HookNotifications")
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+            try Data().write(to: directory.appending(path: provider.rawValue + ".stamp"), options: .atomic)
+            return "{}"
+        }
+        let settings = try loadSettings()
+        var request: [String: Any] = ["hook": action, "id": provider.rawValue, "home": paths.home.path,
+            "environment": ExtendedCollector.environment(context),
+            "launcher": [paths.terminalExecutable.path, "sources", "notify", provider.rawValue]]
+        if let path = settings.sourcePreference(for: provider).path { request["path"] = path }
+        let result = try ExtendedCollector.invoke(JSONSerialization.data(withJSONObject: request), paths: paths)
+        guard result.status == 0, let info = try JSONSerialization.jsonObject(with: result.output) as? [String: Any],
+              let status = info["status"] as? String else { throw UsageError.operation("Could not configure notifications.") }
+        return (info["message"] as? String).map { status + " · " + $0 } ?? status
+    }
+
     public func sshHosts() throws -> [String] {
         try RemoteUsage.sshHosts(home: paths.home, sshConfig: context.environment["TOKEN_USAGE_SSH_CONFIG"])
     }
@@ -123,37 +197,49 @@ public actor UsageEngine {
 
     public func tick(
         force: Bool = false, provider: Provider? = nil, fetch: CheckKind = .all,
-        allowCursorKeychainPrompt: Bool = false, checkPricing: Bool = true
+        allowCursorKeychainPrompt: Bool = false, checkPricing: Bool = true,
+        onStart: (@MainActor @Sendable () -> Void)? = nil
     ) async throws -> UsageSnapshot {
         let settings = try store.read("settings.json", default: AppSettings())
         let now = Date()
-        let all = provider.map { [$0] } ?? Provider.allCases
+        let all = (provider.map { [$0] } ?? Provider.allCases).filter { settings.sourcePreference(for: $0).mode != .removed }
+        activeHooks = SourceCatalog.hookProviders.filter {
+            settings.sourcePreference(for: $0).mode != .removed && settings.polling(for: $0).usageSeconds != nil
+        }
         let usage = fetch == .quota ? [] : all.filter {
             Provider.usageProviders.contains($0)
-                && (force || Self.due(usageAt[$0], interval: settings.polling(for: $0).usageSeconds, now: now))
+                && (force || (settings.polling(for: $0).usageSeconds != nil && hookIsDue($0)) || Self.due(usageAt[$0], interval: settings.polling(for: $0).usageSeconds, now: now))
         }
         let quotas = fetch == .usage ? [] : all.filter {
-            force || Self.due(accountAt[$0], interval: settings.polling(for: $0).quotaSeconds, now: now)
+            SourceCatalog.quotaProviders.contains($0) && (force || Self.due(accountAt[$0], interval: settings.polling(for: $0).quotaSeconds, now: now))
         }
         for provider in usage { usageAt[provider] = now }
         for provider in quotas { accountAt[provider] = now }
+        if !usage.isEmpty || !quotas.isEmpty { await onStart?() }
 
         let hosts = settings.remoteHosts
         let home = paths.home
         let environment = context.environment
-        let selectedProfiles = Dictionary(uniqueKeysWithValues: quotas.compactMap { provider in
-            (try? AccountProfiles.selectedProfile(for: provider, paths: paths)).map { (provider, $0) }
+        let accountSelections = Dictionary(uniqueKeysWithValues: quotas.map { provider in
+            (provider, Result { try AccountProfiles.selectedProfile(for: provider, paths: paths) })
         })
-        let accountEnvironments = Dictionary(uniqueKeysWithValues: quotas.map { provider in
+        let selectedProfiles = accountSelections.compactMapValues { try? $0.get() }
+        let accountEnvironments: [Provider: [String: String]] = Dictionary(uniqueKeysWithValues: quotas.compactMap { provider in
+            guard let selection = accountSelections[provider], case .success(let profile) = selection,
+                  case .success(let activeID) = Result(catching: { try AccountProfiles.activeID(provider, paths: paths) }),
+                  activeID == profile?.id else { return nil }
+            if let profile {
+                guard let plan = try? PlanCredentials.environment(for: provider, paths: paths, base: environment),
+                      let scoped = try? AccountProfiles.environment(for: profile, paths: paths, base: plan) else { return nil }
+                return (provider, scoped)
+            }
             let plan = (try? PlanCredentials.environment(for: provider, paths: paths, base: environment)) ?? environment
-            let scoped = selectedProfiles[provider].flatMap {
-                try? AccountProfiles.environment(for: $0, paths: paths, base: plan)
-            } ?? plan
-            return (provider, scoped)
+            return (provider, plan)
         })
         async let accountResults = Self.checkAccounts(
-            quotas, home: home, environments: accountEnvironments, allowCursorKeychainPrompt: allowCursorKeychainPrompt
+            quotas.filter { ![.codex, .qoder, .qoderCN].contains($0) }, home: home, environments: accountEnvironments, allowCursorKeychainPrompt: allowCursorKeychainPrompt
         )
+        async let codexAccountResults = quotas.contains(.codex) ? checkCodexAccounts(checkedAt: now) : []
         async let remoteResults = Self.readRemote(
             hosts, providers: usage, sshConfig: environment["TOKEN_USAGE_SSH_CONFIG"]
         )
@@ -161,10 +247,22 @@ public actor UsageEngine {
         var incoming: [UsageRecord] = []
         var sources: [Provider: SourceStatus] = [:]
         var inventory: [ConversationInventoryEntry]?
-        for provider in usage {
-            var scan = Self.scan(provider, using: context)
+        let builtIn: Set<Provider> = [.codex, .claude, .antigravity, .grok, .cursor, .opencode, .zcode, .kimi]
+        let extendedUsage = usage.filter { !builtIn.contains($0) }
+        var installOnly: [Provider] = []
+        if provider == nil, fetch != .quota, lastInstallationCheck.map({ now.timeIntervalSince($0) >= 900 }) ?? true {
+            installOnly = all.filter { !builtIn.contains($0) && !extendedUsage.contains($0) && Provider.usageProviders.contains($0) }
+            lastInstallationCheck = now
+        }
+        let extended = ExtendedCollector.read(extendedUsage, quotas: quotas.filter { [.qoder, .qoderCN].contains($0) },
+                                             discovering: installOnly, settings: settings, context: context, paths: paths)
+        incoming += extended.events
+        sources.merge(extended.status) { _, newer in newer }
+        for provider in usage where builtIn.contains(provider) {
+            let scanContext = sourceContext(provider, settings: settings)
+            var scan = Self.scan(provider, using: scanContext)
             if provider == .cursor {
-                let desktop = CursorIDEAdapter.scan(context)
+                let desktop = CursorIDEAdapter.scan(scanContext)
                 let hasCLIUsage = !scan.records.isEmpty
                 scan.merge(desktop.usage)
                 if !hasCLIUsage, !desktop.usage.records.isEmpty { scan.note = desktop.usage.note }
@@ -180,14 +278,16 @@ public actor UsageEngine {
         }
         if usage.count == Provider.usageProviders.count { context.finishPass() }
 
-        let fetched = await accountResults
+        let fetched = await accountResults + extended.accounts
+        let codex = await codexAccountResults
         var cursorReading: CursorAccountUsageResult?
         if quotas.contains(.cursor),
            selectedProfiles[.cursor]?.loginMethod != .apiKey,
-           environment[AccountProfiles.authenticationEnvironment] != AccountLoginMethod.apiKey.rawValue {
+           environment[AccountProfiles.authenticationEnvironment] != AccountLoginMethod.apiKey.rawValue,
+           let cursorEnvironment = accountEnvironments[.cursor] {
             let found = inventory ?? ((try? store.read("observations.json", default: Observations()))?.inventory ?? [])
             cursorReading = await CursorAccountUsageProbe.scan(
-                home: home, environment: accountEnvironments[.cursor] ?? environment,
+                home: home, environment: cursorEnvironment,
                 localIDEIDs: Set(found.filter { $0.provider == .cursor && $0.source == "ide" && $0.origin == nil }.map(\.conversationID))
             )
             if let cursorReading { incoming += cursorReading.records }
@@ -201,10 +301,22 @@ public actor UsageEngine {
             }
         }
         if !incoming.isEmpty { _ = try merge(incoming) }
-        if !usage.isEmpty || !fetched.isEmpty {
+        if !usage.isEmpty || !fetched.isEmpty || !codex.isEmpty || !installOnly.isEmpty {
             _ = try store.mutate("observations.json", default: Observations()) { observations in
+                if !codex.isEmpty {
+                    let activeIDs = Set(((try? AccountProfiles.list(.codex, paths: paths)) ?? []).map(\.id) + ["default"])
+                    var known = Dictionary((observations.codexAccounts ?? []).map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+                    for account in codex where activeIDs.contains(account.id) {
+                        let last = known[account.id]?.status.checkedAt ?? .distantPast
+                        if (account.status.checkedAt ?? .distantPast) >= last { known[account.id] = account }
+                    }
+                    observations.codexAccounts = known.values.filter { activeIDs.contains($0.id) }.sorted { $0.id < $1.id }
+                }
                 for (provider, source) in sources {
-                    observations.sources[provider.rawValue] = source
+                    if installOnly.contains(provider), var last = observations.sources[provider.rawValue] {
+                        if let installed = source.detected { last.detected = installed }
+                        observations.sources[provider.rawValue] = last
+                    } else { observations.sources[provider.rawValue] = source }
                 }
                 let refreshed = Set(remote.compactMap { $0.inventory == nil ? nil : $0.host })
                 if inventory != nil || !refreshed.isEmpty {
@@ -220,7 +332,9 @@ public actor UsageEngine {
                 for status in fetched {
                     let key = status.provider.rawValue
                     let selected = selectedProfiles[status.provider]?.id
-                    guard (try? AccountProfiles.activeID(status.provider, paths: paths)) == selected else { continue }
+                    guard let selection = accountSelections[status.provider], case .success = selection,
+                          case .success(let activeID) = Result(catching: { try AccountProfiles.activeID(status.provider, paths: paths) }),
+                          activeID == selected else { continue }
                     let prior = observations.accountSelection?[key] == selected ? observations.accounts[key] : nil
                     if (status.checkedAt ?? .distantPast) >= (prior?.checkedAt ?? .distantPast) {
                         var accountSelection = observations.accountSelection ?? [:]
@@ -252,12 +366,111 @@ public actor UsageEngine {
         let refreshAfter = max(priceAttemptAt ?? .distantPast, existing.lastAttemptAt ?? .distantPast)
         if checkPricing && settings.refreshPricesAutomatically && provider == nil && fetch == .all
             && now.timeIntervalSince(refreshAfter) >= 86_400 {
+            if usage.isEmpty && quotas.isEmpty { await onStart?() }
             return try await refreshPricing()
         }
         return try load()
     }
 
     public enum CheckKind: Sendable { case all, usage, quota }
+
+    public func prepareCodexReset(profileID: String?) async throws -> CodexResetReview {
+        let profile = try codexProfile(profileID)
+        let environment = try codexEnvironment(profile)
+        let executable = AccountProbe.findExecutable(.codex, home: paths.home, environment: context.environment)
+        let reading = await AccountProbe.checkCodexAccount(executable: executable, profileID: profileID,
+                                                           environment: environment, checkedAt: Date())
+        guard reading.canRedeem else {
+            throw UsageError.operation("Codex did not report a verified account with an available reset credit.")
+        }
+        let selected = try AccountProfiles.activeID(.codex, paths: paths)
+        let account = reading.displayed(settings: try loadSettings(), profile: profile, selected: selected)
+        let now = Date()
+        let review = CodexResetReview(id: UUID(), account: account, expiresAt: now.addingTimeInterval(180))
+        pendingCodexResets = pendingCodexResets.filter { $0.value.expiresAt > now && $0.value.review.account.profileID != profileID }
+        pendingCodexResets[review.id] = PendingCodexReset(review: review)
+        return review
+    }
+
+    public func confirmCodexReset(reviewID: UUID) throws {
+        guard var pending = pendingCodexResets[reviewID], pending.expiresAt > Date(), !pending.confirmed else {
+            throw UsageError.operation("Start a new review before resetting Codex quota.")
+        }
+        pending.confirmed = true
+        pendingCodexResets[reviewID] = pending
+    }
+
+    public func cancelCodexReset(reviewID: UUID) {
+        pendingCodexResets.removeValue(forKey: reviewID)
+    }
+
+    public func redeemCodexReset(reviewID: UUID) async throws -> CodexResetOutcome {
+        guard let pending = pendingCodexResets[reviewID], pending.expiresAt > Date(), pending.confirmed,
+              let fingerprint = pending.review.account.accountFingerprint else {
+            throw UsageError.operation("Confirm the two-step Codex reset review before redeeming a credit.")
+        }
+        guard resettingCodexAccounts.insert(fingerprint).inserted else {
+            throw UsageError.operation("A reset is already running for this Codex account.")
+        }
+        pendingCodexResets.removeValue(forKey: reviewID)
+        defer { resettingCodexAccounts.remove(fingerprint) }
+        let profile = try codexProfile(pending.review.account.profileID)
+        let environment = try codexEnvironment(profile)
+        guard let executable = AccountProbe.findExecutable(.codex, home: paths.home, environment: context.environment) else {
+            throw UsageError.operation("CLI executable not found.")
+        }
+        let outcome = try await AccountProbe.redeemCodexReset(executable: executable, environment: environment,
+                                                              fingerprint: fingerprint, key: reviewID)
+        _ = try? await tick(force: true, provider: .codex, fetch: .quota, checkPricing: false)
+        return outcome
+    }
+
+    private func codexProfile(_ id: String?) throws -> AccountProfile? {
+        guard let id else { return nil }
+        guard let profile = try AccountProfiles.list(.codex, paths: paths).first(where: { $0.id == id }),
+              profile.loginMethod == .native else {
+            throw UsageError.invalidData("Select a signed-in Codex account profile.")
+        }
+        return profile
+    }
+
+    private func codexEnvironment(_ profile: AccountProfile?) throws -> [String: String] {
+        guard let profile else { return context.environment }
+        return try AccountProfiles.environment(for: profile, paths: paths, base: context.environment)
+    }
+
+    private func checkCodexAccounts(checkedAt: Date) async -> [CodexAccountQuota] {
+        guard let profiles = try? AccountProfiles.list(.codex, paths: paths) else { return [] }
+        let executable = AccountProbe.findExecutable(.codex, home: paths.home, environment: context.environment)
+        if let selected = try? AccountProfiles.activeID(.codex, paths: paths) {
+            guard let profile = profiles.first(where: { $0.id == selected }) else { return [] }
+            if (try? codexEnvironment(profile)) == nil {
+                let status = AccountStatus(provider: .codex, executablePath: executable?.path, windows: [], checkedAt: checkedAt,
+                                           message: "The selected account configuration is unavailable.")
+                return [CodexAccountQuota(profileID: selected, label: profile.name, status: status, isSelected: true)]
+            }
+        }
+        let jobs = ([nil] + profiles.map(Optional.some)).compactMap { profile -> (String?, [String: String])? in
+            guard let environment = try? codexEnvironment(profile) else { return nil }
+            return (profile?.id, environment)
+        }
+        var readings: [CodexAccountQuota] = []
+        for start in stride(from: 0, to: jobs.count, by: 4) {
+            let batch = jobs[start..<min(start + 4, jobs.count)]
+            readings += await withTaskGroup(of: CodexAccountQuota.self) { group in
+                for (profileID, environment) in batch {
+                    group.addTask {
+                        await AccountProbe.checkCodexAccount(executable: executable, profileID: profileID,
+                                                             environment: environment, checkedAt: checkedAt)
+                    }
+                }
+                var result: [CodexAccountQuota] = []
+                for await reading in group { result.append(reading) }
+                return result
+            }
+        }
+        return readings
+    }
 
     private static func scan(_ provider: Provider, using context: ScanContext) -> SourceScan {
         switch provider {
@@ -269,7 +482,7 @@ public actor UsageEngine {
         case .opencode: OpenCodeAdapter.scan(context)
         case .zcode: ZcodeAdapter.scan(context)
         case .kimi: KimiAdapter.scan(context)
-        case .devin, .minimax: SourceScan()
+        default: SourceScan()
         }
     }
 
@@ -301,8 +514,13 @@ public actor UsageEngine {
         _ providers: [Provider], home: URL, environments: [Provider: [String: String]], allowCursorKeychainPrompt: Bool
     ) async -> [AccountStatus] {
         await withTaskGroup(of: AccountStatus.self, returning: [AccountStatus].self) { group in
+            var results: [AccountStatus] = []
             for provider in providers {
-                let environment = environments[provider] ?? [:]
+                guard let environment = environments[provider] else {
+                    results.append(AccountStatus(provider: provider, executablePath: nil, windows: [], checkedAt: Date(),
+                                                 message: "The selected account configuration is unavailable."))
+                    continue
+                }
                 group.addTask {
                     await AccountProbe.scan(
                         provider: provider, home: home, environment: environment,
@@ -310,7 +528,6 @@ public actor UsageEngine {
                     )
                 }
             }
-            var results: [AccountStatus] = []
             for await status in group { results.append(status) }
             return results
         }

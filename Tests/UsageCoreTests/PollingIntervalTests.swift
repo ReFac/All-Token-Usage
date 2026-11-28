@@ -33,7 +33,7 @@ import UsageCore
 
     #expect(settings.polling(for: .codex).usageSeconds == 330)
     #expect(settings.polling(for: .cursor).usageSeconds == 330)
-    #expect(settings.polling(for: .devin).usageSeconds == 270)
+    #expect(settings.polling(for: .devin).usageSeconds == 330)
     #expect(Provider.allCases.allSatisfy { settings.polling(for: $0).quotaSeconds == nil })
 
     settings.setPollingInterval(defaultInterval, kind: .quota)

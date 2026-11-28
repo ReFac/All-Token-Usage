@@ -94,6 +94,29 @@ import Testing
     }
 }
 
+@Test func antigravityReadsInsidersAndT3ProfilesWithoutDuplicatingAliases() throws {
+    try withAntigravityHome { root in
+        let transcript = """
+            {"type":"PLANNER_RESPONSE","step_index":3,"model":"gemini-test","input_tokens":5,"output_tokens":2}
+            """
+        try writeAntigravityTranscript(transcript, at: root, surface: "antigravity-insiders")
+        let profiles = root.appending(path: ".t3/userdata/providers/antigravity")
+        let t3 = profiles.appending(path: "fixture-profile/antigravity-acp")
+        let logs = t3.appending(path: "brain/t3-conversation/.system_generated/logs")
+        try FileManager.default.createDirectory(at: logs, withIntermediateDirectories: true)
+        try Data(transcript.utf8).write(to: logs.appending(path: "transcript.jsonl"))
+        let alias = profiles.appending(path: "fixture-alias/antigravity-acp")
+        try FileManager.default.createDirectory(at: alias.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(at: alias, withDestinationURL: t3)
+
+        let result = AntigravityAdapter.scan(ScanContext(home: root, environment: [:]))
+        #expect(result.files == 2)
+        #expect(result.failures == 0)
+        #expect(Set(result.records.map(\.conversationID)) == ["sample-conversation", "t3-conversation"])
+        #expect(result.records.allSatisfy { $0.tokens.resolvedTotal == 7 })
+    }
+}
+
 private func withAntigravityHome(_ body: (URL) throws -> Void) throws {
     let manager = FileManager.default
     let root = manager.temporaryDirectory.appending(path: "antigravity-tests-" + UUID().uuidString)

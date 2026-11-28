@@ -1,0 +1,123 @@
+import Foundation
+import Testing
+@testable import UsageCore
+
+@Test func sourceChoicesKeepDetectionAndManualPathsIndependent() throws {
+    var settings = AppSettings()
+    var snapshot = UsageSnapshot()
+    snapshot.records = [
+        UsageRecord(provider: .claude, conversationID: "local", eventID: "1", model: "known", timestamp: Date(), tokens: TokenCounts(total: 1)),
+        UsageRecord(provider: .gemini, conversationID: "remote", eventID: "2", model: "known", timestamp: Date(), tokens: TokenCounts(total: 1), origin: "ssh"),
+    ]
+    #expect(settings.activeSources(in: snapshot) == [.claude, .gemini])
+    #expect(settings.activeSources(in: snapshot, matchingOrigin: { $0 == nil }) == [.claude])
+    snapshot.sources = [SourceStatus(provider: .kiro, files: 0, failures: 0, events: 0, note: nil, detected: true)]
+    #expect(settings.activeSources(in: snapshot, matchingOrigin: { $0 == nil }) == [.claude, .kiro])
+    snapshot.sources = []
+    #expect(SourceCatalog.match("GitHub Copilot Chat") == .copilotChat)
+    #expect(SourceCatalog.match("pi-dots") == .dots)
+    #expect(SourceCatalog.matches(.dsh, query: "deepseek"))
+    #expect(throws: UsageError.self) { try settings.setSource(.acode, mode: .added, path: "relative/path") }
+    try settings.setSource(.acode, mode: .added, path: "/tmp/a/../fixture")
+    try settings.setSource(.acode, mode: .removed)
+    let reloaded = try JSONDecoder().decode(AppSettings.self, from: JSONEncoder().encode(settings))
+    #expect(reloaded.sourcePreference(for: .acode).path == "/tmp/fixture")
+    #expect(!reloaded.activeSources(in: snapshot).contains(.acode))
+    settings.restoreSource(.acode)
+    #expect(settings.activeSources(in: snapshot, matchingOrigin: { $0 == nil }) == [.claude, .acode])
+
+    let original = settings
+    try settings.setSource(.acode, mode: .removed)
+    var cli = original
+    try cli.setSource(.acode, mode: .added, path: "/tmp/second")
+    try cli.setSource(.openclaw, mode: .added)
+    cli.mergeSourceChanges(from: original, to: settings)
+    #expect(cli.sourcePreference(for: .acode).mode == .removed)
+    #expect(cli.sourcePreference(for: .acode).path == "/tmp/second")
+    #expect(cli.sourcePreference(for: .openclaw).mode == .added)
+}
+
+@Test func extendedReaderBridgesInstalledEvidenceUsageAndQuotaIndependently() throws {
+    let manager = FileManager.default
+    let home = manager.temporaryDirectory.appending(path: "extended-reader-\(UUID())")
+    try manager.createDirectory(at: home, withIntermediateDirectories: true)
+    defer { try? manager.removeItem(at: home) }
+    func write(_ relative: String, _ value: Data, executable: Bool = false) throws -> URL {
+        let file = home.appending(path: relative)
+        try manager.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try value.write(to: file)
+        if executable { try manager.setAttributes([.posixPermissions: 0o700], ofItemAtPath: file.path) }
+        return file
+    }
+
+    let plist = try PropertyListSerialization.data(fromPropertyList: ["CFBundleExecutable": "Kiro"], format: .xml, options: 0)
+    _ = try write("Applications/kIrO.aPP/Contents/Info.plist", plist)
+    _ = try write("Applications/kIrO.aPP/Contents/MacOS/Kiro", Data("fixture must never execute".utf8), executable: true)
+    _ = try write("bin/code", Data("fixture is not Every Code".utf8), executable: true)
+    let geminiRoot = home.appending(path: "different Gemini home")
+    _ = try write("different Gemini home/.gemini/settings.json", Data("{}".utf8))
+    let json = """
+    {"sessionId":"fixture-session","messages":[{"type":"gemini","id":"fixture-response","model":"gemini-fixture",
+      "timestamp":"2026-11-28T10:00:00Z","tokens":{"input":5,"output":3,"total":8},"content":"fixture ignored"}]}
+    """
+    _ = try write("different Gemini home/.gemini/tmp/project/chats/session-fixture.json", Data(json.utf8))
+    let now = Date().ISO8601Format()
+    let summary = "[\(now)] {\"qoderUsage\":{\"userType\":\"Pro\",\"userQuota\":{\"used\":12,\"total\":30,\"remaining\":18}}}"
+    let log = try write("qoder logs/main.log", Data(summary.utf8))
+    let paths = AppPaths(home: home)
+    let context = ScanContext(home: home, environment: [
+        "PATH": home.appending(path: "bin").path,
+        "GEMINI_CLI_HOME": geminiRoot.path,
+        "QODER_LOG_ROOT": log.deletingLastPathComponent().path,
+        "CODEX_HOME": home.appending(path: "codex-scope").path,
+        "OPENAI_API_KEY": "excluded-fixture-key",
+        "TOKEN_USAGE_FUTURE_CREDENTIAL_PATH": "excluded-fixture-credential-location",
+    ])
+    #expect(ExtendedCollector.environment(context)["CODEX_HOME"] != nil)
+    #expect(ExtendedCollector.environment(context)["OPENAI_API_KEY"] == nil)
+    #expect(ExtendedCollector.environment(context)["TOKEN_USAGE_FUTURE_CREDENTIAL_PATH"] == nil)
+
+    var settings = AppSettings()
+    let metadata = ExtendedCollector.read([], discovering: [.kiro, .everyCode, .gemini], settings: settings, context: context, paths: paths)
+    #expect(metadata.status[.kiro]?.detected == true)
+    #expect(metadata.status[.everyCode]?.detected == false)
+    #expect(metadata.status[.gemini]?.detected == true)
+    #expect(metadata.status[.gemini]?.files == 0)
+    #expect(metadata.events.isEmpty)
+
+    try settings.setSource(.kiro, mode: .removed)
+    let reading = ExtendedCollector.read([.gemini], quotas: [.qoder], discovering: [.kiro], settings: settings, context: context, paths: paths)
+    #expect(reading.status[.kiro] == nil)
+    #expect(reading.status[.gemini]?.events == 1)
+    #expect(reading.events.first?.conversationID == "fixture-session")
+    #expect(reading.events.first?.tokens.total == 8)
+    #expect(reading.accounts.first?.windows.first?.remainingAmount == 18)
+    #expect(reading.status[.qoder] == nil)
+}
+
+@Test func widgetSnapshotKeepsOnlyLocalAggregatesAndTrackedQuota() throws {
+    var snapshot = UsageSnapshot()
+    var calendar = Calendar(identifier: .gregorian)
+    calendar.timeZone = .gmt
+    let now = Date(timeIntervalSince1970: 1_800_001_000)
+    snapshot.records = [
+        UsageRecord(provider: .codex, conversationID: "sensitive-identity", eventID: "sensitive-event", model: "measured-model",
+                    timestamp: now, tokens: TokenCounts(input: 3, output: 2), title: "sensitive-title", project: "/sensitive-path"),
+        UsageRecord(provider: .kimi, conversationID: "remote-identity", eventID: "remote-event", model: "remote-model",
+                    timestamp: now, tokens: TokenCounts(total: 900), origin: "remote-test"),
+        UsageRecord(provider: .cursor, conversationID: "outside-window", eventID: "older", model: "uncounted",
+                    timestamp: now.addingTimeInterval(-400 * 86_400), tokens: TokenCounts(total: 700)),
+    ]
+    snapshot.accounts = [AccountStatus(provider: .codex, executablePath: "/sensitive-executable", windows: [
+        QuotaWindow(name: "Five-hour limit", usedPercent: 25, resetsAt: now.addingTimeInterval(3600)),
+    ], checkedAt: now, message: "sensitive-diagnostic", planName: "Plus")]
+    let widget = snapshot.widgetSnapshot(now: now, calendar: calendar)
+    #expect(widget.days.map(\.total) == [5])
+    #expect(widget.days.map(\.conversationCount) == [1])
+    #expect(widget.models.map(\.model) == ["measured-model"])
+    #expect(widget.accounts.first?.windows.first?.remainingPercent == 75)
+    let encoded = String(decoding: try JSONEncoder().encode(widget), as: UTF8.self)
+    #expect(!encoded.contains("sensitive"))
+    #expect(!encoded.contains("remote"))
+    #expect(!encoded.contains("outside-window"))
+}

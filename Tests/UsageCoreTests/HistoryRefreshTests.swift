@@ -2,6 +2,7 @@ import Foundation
 import Testing
 @testable import UsageCore
 
+@MainActor
 @Test func idleDashboardReusesHistoryAndSeesExternalReplacements() async throws {
     let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
     defer { try? FileManager.default.removeItem(at: root) }
@@ -17,14 +18,27 @@ import Testing
                               model: "model", timestamp: nil, tokens: TokenCounts(input: 20, output: output))
         try JSONEncoder().encode([row.id: row]).write(to: root.appending(path: "usage.json"), options: .atomic)
     }
+    var syncStarts = 0
     try replaceHistory(1)
-    let first = try await engine.pollForChanges()
+    let first = try await engine.pollForChanges { syncStarts += 1 }
     #expect(first?.records.first?.tokens.output == 1)
+    #expect(first?.lastSyncedAt == nil)
     #expect(try await engine.pollForChanges() == nil)
     try replaceHistory(2)
-    #expect(try await engine.pollForChanges()?.records.first?.tokens.output == 2)
+    #expect(try await engine.pollForChanges { syncStarts += 1 }?.records.first?.tokens.output == 2)
     try FileManager.default.removeItem(at: root.appending(path: "usage.json"))
     #expect(try await engine.pollForChanges()?.records.isEmpty == true)
+
+    let external = UsageEngine(paths: AppPaths(home: root, dataDirectory: root), environment: [:])
+    let collected = try await external.tick(force: true, provider: .codex, fetch: .usage)
+    #expect(collected.lastSyncedAt != nil)
+    #expect(try await engine.pollForChanges { syncStarts += 1 }?.lastSyncedAt == collected.lastSyncedAt)
+    #expect(syncStarts == 0)
+
+    _ = try await external.updateSettings { $0.setPollingInterval(15, kind: .usage, for: .codex) }
+    let automatic = try await engine.pollForChanges { syncStarts += 1 }
+    #expect(syncStarts == 1)
+    #expect(try #require(automatic?.lastSyncedAt) > #require(collected.lastSyncedAt))
 }
 
 @Test func streamedJSONLinesHandlesLongRecordsAndUnterminatedTail() throws {
@@ -73,7 +87,7 @@ import Testing
     let item = try #require(grouped.first)
     #expect(item.id.conversationID == "main" && item.title == "Primary conversation")
     #expect(item.latest == Date(timeIntervalSince1970: 90))
-    #expect(item.members.map(\.conversationID) == ["main", "child", "nested"])
+    #expect(item.members.map(\.conversationID) == ["nested"])
     let matched = ConversationUsage.matching(sessionID: "main", records: events, inventory: inventory)
     #expect(matched.inventory.count == 3 && matched.records.count == 1)
 }
@@ -104,4 +118,25 @@ import Testing
     try await ingest([hook, overlapping])
     let snapshot = try await engine.load()
     #expect(Set(snapshot.records.map(\.id)) == Set([nextDay, otherHost, request].map(\.id)))
+}
+
+@Test func historyHidesOnlyTokenlessFamiliesAndMembers() throws {
+    func row(_ id: String, _ parent: String?, _ counts: TokenCounts) -> UsageRecord {
+        UsageRecord(provider: .codex, conversationID: id, eventID: id, model: nil, timestamp: nil,
+                    tokens: counts, title: id == "coordinator" ? "Working session" : nil, parentConversationID: parent)
+    }
+    let rows = [row("coordinator", nil, .init(input: 0)), row("empty-worker", "coordinator", .init(output: 0)),
+                row("working", "coordinator", .init(cachedInput: 20)), row("empty", nil, .init()),
+                row("idle-child", "empty", .init(total: 0)), row("independent", nil, .init(output: 1)),
+                row("also-idle", "independent", .init(reasoning: 0))]
+    let groups = ConversationUsage.group(rows)
+    #expect(ConversationUsage.count(rows) == 2)
+    #expect(Set(groups.map(\.id.conversationID)) == ["coordinator", "independent"])
+    let active = try #require(groups.first { $0.id.conversationID == "coordinator" })
+    #expect(active.title == "Working session" && active.members.map(\.conversationID) == ["working"])
+    #expect(active.records.count == 1)
+    let indexedOnly = ConversationInventoryEntry(provider: .cursor, conversationID: "meta", title: "Title",
+                                                project: nil, timestamp: nil, source: "ide")
+    #expect(ConversationUsage.count([], inventory: [indexedOnly]) == 0)
+    #expect(ConversationUsage.group([], inventory: [indexedOnly]).isEmpty)
 }

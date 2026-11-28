@@ -6,7 +6,7 @@ Open the Cursor card under **Sources and quota** to check the CLI installation, 
 
 ### Desktop conversations
 
-The app lists local Cursor IDE conversations and reads completed-turn token counters from Cursor's retained desktop hook logs when available. Select **Enable** next to **Cursor desktop capture**, or run `token-usage cursor-hooks enable`, to keep future reported counters independently of Cursor's log rotation. The hook keeps the conversation and generation IDs, reported model, timestamp, and token counts. Existing hooks stay configured. Use **Disable** or `token-usage cursor-hooks disable` to remove this app's hook. [Cursor hooks documentation](https://cursor.com/docs/hooks)
+The app indexes local Cursor IDE conversations and displays a family in history once it or a child reports positive token usage. Only measured members appear in the details. The app reads completed-turn token counters from Cursor's retained desktop hook logs when available. Select **Enable** next to **Cursor desktop capture**, or run `token-usage cursor-hooks enable`, to keep future reported counters independently of Cursor's log rotation. The hook keeps the conversation and generation IDs, reported model, timestamp, and token counts. Existing hooks stay configured. Use **Disable** or `token-usage cursor-hooks disable` to remove this app's hook. [Cursor hooks documentation](https://cursor.com/docs/hooks)
 
 Cursor's desktop completion hook covers the parent agent. Earlier conversation metadata may have no counters, subagent tokens may only appear in request telemetry, and a routed model may appear as **Unknown model**. When sources overlap for one host, conversation, and UTC day, request telemetry takes precedence over desktop turn counters, followed by dashboard-linked records. A day with partial coverage in its higher-priority source can therefore show a partial total. [Cursor support on hook counters](https://forum.cursor.com/t/real-time-cost-governance-using-cursor-hooks/178548)
 
@@ -34,7 +34,7 @@ Cursor Enterprise teams can import OTLP JSON or JSON Lines logs produced by an O
 
 ### 桌面端对话
 
-应用会列出本机 Cursor IDE 对话，并读取 Cursor 保留的桌面端钩子日志中已完成轮次的 Token 计数。在「Cursor 桌面端采集」旁选择「启用」，或运行 `token-usage cursor-hooks enable`，即可保存之后报告的计数，不受 Cursor 日志轮换影响。钩子只保存对话和生成 ID、报告的模型、时间戳和 Token 计数，并保留现有钩子配置。选择「关闭」或运行 `token-usage cursor-hooks disable` 可移除此应用的钩子。 [Cursor 钩子文档](https://cursor.com/docs/hooks)
+应用会索引本机 Cursor IDE 对话。主对话或子代理产生正数 Token 后，该组才会出现在历史中，详情中仅显示有用量的成员。应用会读取 Cursor 保留的桌面端钩子日志中已完成轮次的 Token 计数。在「Cursor 桌面端采集」旁选择「启用」，或运行 `token-usage cursor-hooks enable`，即可保存之后报告的计数，不受 Cursor 日志轮换影响。钩子只保存对话和生成 ID、报告的模型、时间戳和 Token 计数，并保留现有钩子配置。选择「关闭」或运行 `token-usage cursor-hooks disable` 可移除此应用的钩子。 [Cursor 钩子文档](https://cursor.com/docs/hooks)
 
 桌面端完成钩子覆盖主智能体。旧对话可能只有会话信息，子智能体用量可能只出现在请求级遥测中，路由模型也可能显示为「未知模型」。对于同一主机、对话和 UTC 日期，请求遥测优先于桌面端轮次计数，其次是能匹配对话的账户面板记录。若当天优先来源覆盖不全，显示的总量也可能不完整。 [Cursor 关于钩子计数的说明](https://forum.cursor.com/t/real-time-cost-governance-using-cursor-hooks/178548)
 

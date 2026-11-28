@@ -67,22 +67,20 @@ private struct Terminal {
         case "version", "--version":
             print("token-usage \(UpdateFeed.version)")
         case "overview", "sessions", "models":
-            let query = try Query(rest, language: language)
-            let snapshot = try await usageSnapshot(query)
+            let query = try Query(rest, language: language, allowSorting: command == "models")
+            let snapshot = try await usageSnapshot(query, includeQuota: command == "overview")
             try report(command, snapshot: snapshot, query: query)
-        case "sources", "accounts":
+        case "sources":
+            try await manageSources(rest)
+        case "accounts":
             let query = try Query(rest, language: language)
-            let scope: UsageEngine.CheckKind = command == "sources" ? .usage : .quota
+            let scope: UsageEngine.CheckKind = .quota
             let snapshot = if query.cached {
                 try await engine.load()
             } else {
                 try await engine.tick(force: true, provider: query.provider, fetch: scope)
             }
-            if command == "sources" {
-                try sources(snapshot, provider: query.provider, json: query.json)
-            } else {
-                try accounts(snapshot, provider: query.provider, json: query.json)
-            }
+            try accounts(snapshot, provider: query.provider, json: query.json)
         case "scan":
             let query = try Query(rest, language: language)
             let snapshot = try await engine.tick(force: true, provider: query.provider, fetch: .all)
@@ -128,11 +126,17 @@ private struct Terminal {
         var search = ""
         var session: String?
         var since: Date?
+        var until: Date?
         var json = false
         var cached = false
         var watchEvery = 5
+        var sortBy: ModelUsageSort = .tokens
+        var ascending: Bool?
 
-        init(_ arguments: [String], language: AppLanguage, allowedOptions: Set<String>? = nil) throws {
+        init(_ arguments: [String], language: AppLanguage, allowedOptions: Set<String>? = nil, allowSorting: Bool = false) throws {
+            if arguments.contains("--days") && (arguments.contains("--from") || arguments.contains("--until")) {
+                throw UsageError.invalidData(language.text("Choose a preset or a date range.", "请选择预设时间或自定义范围。"))
+            }
             var args = arguments.makeIterator()
             func value(_ option: String) throws -> String {
                 guard let value = args.next() else {
@@ -145,6 +149,18 @@ private struct Terminal {
                     throw UsageError.invalidData(language.text("Unknown option \(argument).", "未知选项 \(argument)。"))
                 }
                 switch argument {
+                case "--sort" where allowSorting:
+                    guard let sort = ModelUsageSort(rawValue: try value(argument)) else {
+                        throw UsageError.invalidData(language.text("Choose tokens, cost, cacheHitRate, name, or recent.",
+                                                                   "请选择 tokens、cost、cacheHitRate、name 或 recent。"))
+                    }
+                    sortBy = sort
+                case "--ascending" where allowSorting, "--descending" where allowSorting:
+                    let direction = argument == "--ascending"
+                    if let ascending, ascending != direction {
+                        throw UsageError.invalidData(language.text("Choose one sort direction.", "请选择一个排序方向。"))
+                    }
+                    ascending = direction
                 case "--provider":
                     provider = try Terminal.provider(value(argument), language: language)
                 case "--model":
@@ -153,6 +169,18 @@ private struct Terminal {
                     search = try value(argument)
                 case "--session":
                     session = try value(argument)
+                case "--from", "--until":
+                    let raw = try value(argument)
+                    let date = DateFormatter()
+                    date.locale = Locale(identifier: "en_US_POSIX")
+                    date.calendar = Calendar(identifier: .gregorian)
+                    date.timeZone = .current
+                    date.dateFormat = "yyyy-MM-dd"
+                    let day = date.date(from: raw).flatMap { date.string(from: $0) == raw ? $0 : nil }
+                    guard let bound = day ?? (try? Date(raw, strategy: .iso8601)) ?? (try? Date(raw, strategy: Date.ISO8601FormatStyle(includingFractionalSeconds: true))) else {
+                        throw UsageError.invalidData(language.text("Enter YYYY-MM-DD or an ISO 8601 timestamp with a timezone.", "请输入 YYYY-MM-DD 或带时区的 ISO 8601 时间。"))
+                    }
+                    if argument == "--from" { since = bound } else { until = bound }
                 case "--days":
                     let raw = try value(argument)
                     guard let days = Int(raw), (1...36_500).contains(days) else {
@@ -173,10 +201,11 @@ private struct Terminal {
                     throw UsageError.invalidData(language.text("Unknown option \(argument).", "未知选项 \(argument)。"))
                 }
             }
+            if let since, let until, since >= until { throw UsageError.invalidData(language.text("The start must precede the end.", "开始时间需早于结束时间。")) }
         }
 
         func records(in snapshot: UsageSnapshot) -> [UsageRecord] {
-            let rows = snapshot.filtered(provider: provider, model: model, search: search, since: since)
+            let rows = snapshot.filtered(provider: provider, model: model, search: search, since: since, until: until)
             guard let session else { return rows }
             return ConversationUsage.matching(sessionID: session, records: rows, inventory: snapshot.conversationInventory).records
         }
@@ -220,28 +249,34 @@ private struct Terminal {
         let vendor: String?
     }
 
-    private func usageSnapshot(_ query: Query) async throws -> UsageSnapshot {
+    private func usageSnapshot(_ query: Query, includeQuota: Bool = false) async throws -> UsageSnapshot {
         if query.cached { return try await engine.load() }
-        return try await engine.tick(provider: query.provider, fetch: .usage)
+        return try await engine.tick(provider: query.provider, fetch: includeQuota ? .all : .usage)
     }
 
     private func report(
         _ command: String, snapshot: UsageSnapshot, query: Query, includeReadings: Bool = false
     ) throws {
-        let records = query.records(in: snapshot)
+        let overview = command == "overview"
+        func includes(_ provider: Provider) -> Bool {
+            snapshot.settings.sourcePreference(for: provider).mode != .removed
+                && (query.provider == nil || provider == query.provider)
+        }
+        let queriedRecords = query.records(in: snapshot)
+        let records = overview ? queriedRecords.filter { includes($0.provider) } : queriedRecords
         let pricing = snapshot.pricing
+        var summaryRecords = records
         let rows: [Rollup]
         let title: String
         switch command {
         case "sessions":
             title = language.text("Conversation usage", "对话用量")
-            var inventory = query.model == nil ? snapshot.filteredInventory(
-                provider: query.provider, search: query.search, since: query.since
-            ) : []
-            if let id = query.session {
-                inventory = ConversationUsage.matching(sessionID: id, records: records, inventory: inventory).inventory
-            }
-            rows = ConversationUsage.group(records, inventory: inventory).map { group in
+            // Parent metadata can be outside the selected date or model.
+            // group() emits only families with measured records in this query.
+            let inventory = snapshot.conversationInventory
+            let conversations = ConversationUsage.group(records, inventory: inventory)
+            summaryRecords = conversations.flatMap(\.records)
+            rows = conversations.map { group in
                 Rollup(
                     group.title, provider: group.id.provider, conversationID: group.id.conversationID,
                     origin: group.id.origin, source: group.source, project: group.project, latest: group.latest,
@@ -251,7 +286,7 @@ private struct Terminal {
             }
         case "models":
             title = language.text("Model usage", "模型用量")
-            rows = modelRollups(records, pricing: pricing)
+            rows = modelRollups(records, pricing: pricing, by: query.sortBy, ascending: query.ascending)
         default:
             title = language.text("Usage overview", "用量概览")
             let groups = Dictionary(grouping: records, by: \.provider)
@@ -261,57 +296,76 @@ private struct Terminal {
             }
         }
 
-        let totals = UsageSummary(records, pricing: pricing)
+        let quotas = overview ? snapshot.settings.trackedQuotaAccounts(in: snapshot.accounts).filter { includes($0.provider) } : []
+        let totals = UsageSummary(summaryRecords, pricing: pricing)
         if query.json {
             struct Report: Encodable {
                 let summary: UsageSummary
                 let rows: [Rollup]
+                let planQuota: [PlanAllowance]?
                 let sources: [SourceStatus]?
                 let accounts: [AccountStatus]?
                 let remote: [String: String]?
             }
             try writeJSON(Report(
-                summary: totals, rows: rows,
-                sources: includeReadings ? snapshot.sources.filter { query.provider == nil || $0.provider == query.provider } : nil,
-                accounts: includeReadings ? snapshot.accounts.filter { query.provider == nil || $0.provider == query.provider } : nil,
+                summary: totals, rows: rows, planQuota: command == "overview" ? quotas.map(PlanAllowance.init) : nil,
+                sources: includeReadings ? snapshot.sources.filter { includes($0.provider) } : nil,
+                accounts: includeReadings ? snapshot.accounts.filter { includes($0.provider) } : nil,
                 remote: includeReadings ? snapshot.remoteStatus : nil
             ))
             return
         }
 
+        var seenColumns: Set<ModelUsageSort> = []
+        let columns = command == "models" ? (snapshot.settings.modelUsageColumns ?? [])
+            .compactMap(ModelUsageSort.init(rawValue:)).filter { seenColumns.insert($0).inserted } : []
         print(title)
-        print(metricLine(totals))
+        let summary = columns.isEmpty ? metricLine(totals) : columns.compactMap { usageMetric($0, totals) }.joined(separator: " · ")
+        if !summary.isEmpty { print(summary) }
         if rows.isEmpty {
             print(language.text("No usage records match this view.", "暂无符合筛选条件的用量记录。"))
         }
         for row in rows {
+            if !columns.isEmpty {
+                print("  " + columns.compactMap { modelColumn($0, row) }.joined(separator: " · "))
+                continue
+            }
             printRollup(row, indent: "  ", includeProvider: command != "overview")
             for model in row.models ?? [] {
                 printRollup(model, indent: "    ", includeProvider: false)
             }
         }
+        if !quotas.isEmpty, !includeReadings {
+            print("\n" + language.text("Remaining plan allowance", "套餐剩余额度"))
+            for account in quotas {
+                print([account.provider.name, account.planName.map(Self.safe)].compactMap { $0 }.joined(separator: " · "))
+                for window in account.windows { print(quotaLine(window)) }
+            }
+        }
         if includeReadings {
             print("\n" + language.text("Usage sources", "用量来源"))
-            try sources(snapshot, provider: query.provider, json: false)
+            try sources(snapshot, provider: query.provider, json: false, includeRemoved: false)
             print("\n" + language.text("Account quota", "账户配额"))
-            try accounts(snapshot, provider: query.provider, json: false)
+            try accounts(snapshot, provider: query.provider, json: false, includeRemoved: false)
         }
     }
 
-    private func modelRollups(_ records: [UsageRecord], pricing: PricingCatalog) -> [Rollup] {
+    private func modelRollups(
+        _ records: [UsageRecord], pricing: PricingCatalog, by field: ModelUsageSort = .tokens, ascending: Bool? = nil
+    ) -> [Rollup] {
         let models = Dictionary(grouping: records) {
             ModelKey(provider: $0.provider, model: $0.model, vendor: $0.modelVendor)
         }
-        return models.map { key, events in
-            Rollup(
-                key.model ?? "Unknown model", provider: key.provider, modelVendor: key.vendor,
-                usage: UsageSummary(events, pricing: pricing)
-            )
-        }.sorted {
-            if $0.usage.total.sum != $1.usage.total.sum { return $0.usage.total.sum > $1.usage.total.sum }
-            return [$0.name, $0.provider?.rawValue ?? "", $0.modelVendor ?? ""]
-                .lexicographicallyPrecedes([$1.name, $1.provider?.rawValue ?? "", $1.modelVendor ?? ""])
-        }
+        let sorted = models.map { key, events in
+            let summary = UsageSummary(events, pricing: pricing)
+            let latest = events.lazy.compactMap(\.timestamp).max()
+            let value = ModelUsageSortValue(name: key.model, provider: key.provider, vendor: key.vendor,
+                                            summary: summary, latest: latest)
+            let row = Rollup(key.model ?? "Unknown model", provider: key.provider, modelVendor: key.vendor,
+                             latest: latest, usage: summary)
+            return (value, row)
+        }.sorted { $0.0.precedes($1.0, by: field, ascending: ascending ?? field.defaultAscending) }
+        return sorted.map { $0.1 }
     }
 
     private func printRollup(_ row: Rollup, indent: String, includeProvider: Bool) {
@@ -335,32 +389,95 @@ private struct Terminal {
     }
 
     private func metricLine(_ usage: UsageSummary) -> String {
-        let hitRate = usage.cacheHitRate.map {
-            $0.formatted(.percent.precision(.fractionLength(0...2))) + (usage.cacheHitRateEvents < usage.eventCount ? " +" : "")
-        } ?? "—"
-        return [
-            language.text("Tokens", "Token") + " " + usage.total.text,
-            language.text("Input", "输入") + " " + usage.input.text,
-            language.text("Output", "输出") + " " + usage.output.text,
-            language.text("Cache hit", "缓存命中") + " " + usage.cacheHit.text,
-            language.text("Cache hit rate", "缓存命中率") + " " + hitRate,
-            language.text("Cache miss", "未命中缓存") + " " + usage.cacheMiss.text,
-            language.text("Cache write", "缓存写入") + " " + usage.cacheWrite.text,
-            language.text("Cache tokens", "缓存 Token") + " " + usage.cacheTokens.text,
-            language.text("Reasoning", "推理") + " " + usage.reasoning.text,
-            language.text("Estimated cost", "预估成本") + " " + usage.cost.text,
-            language.text("Requests", "请求") + " " + usage.eventCount.formatted(),
-        ].joined(separator: " · ")
+        let columns: [ModelUsageSort] = [.tokens, .input, .output, .cacheHit, .cacheHitRate, .cacheMiss, .cacheWrite,
+                                        .cacheTokens, .reasoning, .cost, .events]
+        return columns.compactMap { usageMetric($0, usage) }.joined(separator: " · ")
     }
 
-    private func sources(_ snapshot: UsageSnapshot, provider: Provider?, json: Bool) throws {
-        let entries = snapshot.sources.filter { provider == nil || $0.provider == provider }
+    private func usageMetric(_ column: ModelUsageSort, _ usage: UsageSummary) -> String? {
+        switch column {
+        case .tokens: language.text("Tokens", "Token") + " " + usage.total.text
+        case .input: language.text("Input", "输入") + " " + usage.input.text
+        case .output: language.text("Output", "输出") + " " + usage.output.text
+        case .cacheHit: language.text("Cache hit", "缓存命中") + " " + usage.cacheHit.text
+        case .cacheHitRate:
+            language.text("Cache hit rate", "缓存命中率") + " " + (usage.cacheHitRate.map {
+                $0.formatted(.percent.precision(.fractionLength(0...2)).locale(language.locale))
+                    + (usage.cacheHitRateEvents < usage.eventCount ? " +" : "")
+            } ?? "—")
+        case .cacheMiss: language.text("Cache miss", "未命中缓存") + " " + usage.cacheMiss.text
+        case .cacheWrite: language.text("Cache write", "缓存写入") + " " + usage.cacheWrite.text
+        case .cacheTokens: language.text("Cache tokens", "缓存 Token") + " " + usage.cacheTokens.text
+        case .reasoning: language.text("Reasoning", "推理") + " " + usage.reasoning.text
+        case .cost: language.text("Estimated cost", "预估成本") + " " + usage.cost.text
+        case .events: language.text("Requests", "请求") + " " + usage.eventCount.formatted()
+        case .name, .recent: nil
+        }
+    }
+
+    private func modelColumn(_ column: ModelUsageSort, _ row: Rollup) -> String? {
+        switch column {
+        case .name:
+            let name = row.name == "Unknown model" ? language.text("Unknown model", "未知模型") : Self.safe(row.name)
+            let identity = [name, row.provider?.name, row.modelVendor.map(Self.safe)].compactMap { $0 }.joined(separator: " / ")
+            return language.text("Model", "模型") + " " + identity
+        case .recent:
+            return language.text("Last used", "最近使用") + " " + (row.latest?.ISO8601Format() ?? "—")
+        default:
+            return usageMetric(column, row.usage)
+        }
+    }
+
+    private func manageSources(_ arguments: [String]) async throws {
+        if let action = arguments.first, ["add", "remove", "restore", "path", "hooks", "notify"].contains(action) {
+            guard arguments.count >= 2 else { throw failure("Specify a source.", "请选择一个来源。") }
+            let id = try Self.provider(arguments[1], language: language)
+            let path = arguments.count == 3 ? arguments[2] : nil
+            if action == "hooks" || action == "notify" {
+                guard action == "notify" ? (2...3).contains(arguments.count) : (path.map { ["status", "enable", "disable"].contains($0) } ?? false) else {
+                    throw failure("Choose status, enable or disable.", "请选择 status、enable 或 disable。")
+                }
+                print(try await engine.sourceHook(id, action: action == "notify" ? "notify" : (path ?? "status")))
+                return
+            }
+            guard arguments.count == 2 || (["add", "path"].contains(action) && arguments.count == 3),
+                  action != "path" || path != nil else { throw failure("Check the source arguments.", "请检查来源参数。") }
+            _ = try await engine.updateSettings { settings in
+                switch action {
+                case "add": try settings.setSource(id, mode: .added, path: path)
+                case "remove": try settings.setSource(id, mode: .removed)
+                case "restore": settings.restoreSource(id)
+                default: try settings.setSource(id, mode: settings.sourcePreference(for: id).mode, path: path)
+                }
+            }
+            print(language.text("Settings saved.", "设置已保存。"))
+            return
+        }
+        let all = arguments.contains("--all")
+        let query = try Query(arguments.filter { $0 != "--all" }, language: language,
+                              allowedOptions: ["--provider", "--search", "--cached", "--json"])
+        let snapshot = try await (query.cached ? engine.load() : engine.tick(force: true, provider: query.provider, fetch: .usage))
+        try sources(snapshot, provider: query.provider, json: query.json, all: all, search: query.search)
+    }
+
+    private func sources(_ snapshot: UsageSnapshot, provider: Provider?, json: Bool, all: Bool = false, search: String = "",
+                         includeRemoved: Bool = true) throws {
+        let available = all || provider != nil ? snapshot.settings.orderedProviders : snapshot.settings.activeSources(in: snapshot)
+        let detected = snapshot.detectedSources()
+        let known = Dictionary(uniqueKeysWithValues: snapshot.sources.map { ($0.provider, $0) })
+        let entries = available.filter {
+            (includeRemoved || snapshot.settings.sourcePreference(for: $0).mode != .removed)
+                && (provider == nil || $0 == provider) && SourceCatalog.matches($0, query: search)
+        }.map { id in
+            known[id] ?? SourceStatus(provider: id, files: 0, failures: 0, events: 0, note: nil, detected: detected.contains(id))
+        }
         if json {
             struct Report: Encodable {
                 let sources: [SourceStatus]
+                let preferences: [String: SourcePreference]
                 let remote: [String: String]
             }
-            try writeJSON(Report(sources: entries, remote: snapshot.remoteStatus))
+            try writeJSON(Report(sources: entries, preferences: Dictionary(uniqueKeysWithValues: entries.map { ($0.provider.rawValue, snapshot.settings.sourcePreference(for: $0.provider)) }), remote: snapshot.remoteStatus))
             return
         }
         if entries.isEmpty { print(language.text("No source checks in this process.", "当前进程尚未检查数据源。")) }
@@ -369,6 +486,7 @@ private struct Terminal {
             case "Read error": language.text(item.label, "读取错误")
             case "Usage available": language.text(item.label, "已读取用量")
             case "No usage in source": language.text(item.label, "数据源无用量")
+            case "Installed without usage": language.text(item.label, "已安装，尚无用量记录")
             default: language.text(item.label, "未发现数据源")
             }
             print("\(item.provider.name) · \(status) · \(item.files) \(language.text("files", "个文件")) · \(item.events) \(language.text("requests", "个请求"))")
@@ -381,14 +499,57 @@ private struct Terminal {
         }
     }
 
-    private func accounts(_ snapshot: UsageSnapshot, provider: Provider?, json: Bool) throws {
-        let entries = snapshot.accounts.filter { provider == nil || $0.provider == provider }
+    private func accounts(_ snapshot: UsageSnapshot, provider: Provider?, json: Bool, includeRemoved: Bool = true) throws {
+        let entries = snapshot.accounts.filter {
+            (includeRemoved || snapshot.settings.sourcePreference(for: $0.provider).mode != .removed)
+                && (provider == nil || $0.provider == provider)
+        }
         if json {
             try writeJSON(entries)
             return
         }
         if entries.isEmpty { print(language.text("No account checks in this process.", "当前进程尚未检查账号。")) }
         printAccounts(entries)
+    }
+
+    private struct PlanAllowance: Encodable {
+        struct Window: Encodable {
+            let name: String
+            let usedPercent: Double
+            let remainingPercent: Double
+            let remainingAmount: Double?
+            let limitAmount: Double?
+            let unit: String?
+            let resetsAt: Date?
+        }
+
+        let provider: Provider
+        let planName: String?
+        let checkedAt: Date?
+        let windows: [Window]
+
+        init(_ account: AccountStatus) {
+            provider = account.provider
+            planName = account.planName
+            checkedAt = account.checkedAt
+            windows = account.windows.map {
+                Window(name: $0.name, usedPercent: $0.usedPercent, remainingPercent: $0.remainingPercent,
+                       remainingAmount: $0.remainingAmount, limitAmount: $0.limitAmount, unit: $0.unit, resetsAt: $0.resetsAt)
+            }
+        }
+    }
+
+    private func quotaLine(_ window: QuotaWindow) -> String {
+        let format = FloatingPointFormatStyle<Double>.number.precision(.fractionLength(0...2)).locale(language.locale)
+        var parts = [Self.safe(language.quotaTitle(window.name)),
+                     window.remainingPercent.formatted(format) + "% " + language.text("remaining", "剩余"),
+                     window.usedPercent.formatted(format) + "% " + language.text("used", "已用")]
+        if let amount = window.remainingAmount {
+            let balance = [amount.formatted(format), window.unit.map(Self.safe)].compactMap { $0 }.joined(separator: " ")
+            parts.append(balance + " " + language.text("remaining", "剩余"))
+        }
+        if let reset = window.resetsAt { parts.append(language.text("resets", "重置时间") + " " + reset.ISO8601Format()) }
+        return "  " + parts.joined(separator: " · ")
     }
 
     private func printAccounts(_ entries: [AccountStatus]) {
@@ -398,13 +559,7 @@ private struct Terminal {
                 ? language.text("CLI unavailable", "未找到 CLI")
                 : language.text("CLI available", "已安装 CLI")))
             if let path = account.executablePath { print("  " + Self.safe(path)) }
-            for window in account.windows {
-                let title = Self.safe(language.quotaTitle(window.name))
-                let percentage = window.usedPercent.formatted(.number.precision(.fractionLength(0...2)))
-                var detail = "  \(title) · \(percentage)% \(language.text("used", "已用"))"
-                if let reset = window.resetsAt { detail += " · \(language.text("resets", "重置时间")) \(reset.ISO8601Format())" }
-                print(detail)
-            }
+            for window in account.windows { print(quotaLine(window)) }
             if let message = account.message { print("  \(Self.safe(language.accountNote(message)))") }
         }
     }
@@ -422,14 +577,15 @@ private struct Terminal {
         var previousAccounts: [Provider: Date] = [:]
         while !Task.isCancelled {
             let snapshot = try await engine.tick(provider: query.provider, fetch: .all)
-            let records = query.records(in: snapshot)
+            let records = query.records(in: snapshot).filter { snapshot.settings.sourcePreference(for: $0.provider).mode != .removed }
+            let accounts = snapshot.accounts.filter { snapshot.settings.sourcePreference(for: $0.provider).mode != .removed }
             let changedUsage = snapshot.scannedAt != previousScan || records.count != previousCount
-            let changedAccounts = snapshot.accounts.filter { previousAccounts[$0.provider] != $0.checkedAt }
+            let changedAccounts = accounts.filter { previousAccounts[$0.provider] != $0.checkedAt }
             if changedUsage || !changedAccounts.isEmpty {
                 if query.json {
                     try writeJSON(Status(
                         timestamp: Date(), summary: UsageSummary(records, pricing: snapshot.pricing),
-                        accounts: snapshot.accounts, remote: snapshot.remoteStatus
+                        accounts: accounts, remote: snapshot.remoteStatus
                     ), compact: true)
                 } else {
                     print(Date().ISO8601Format())
@@ -452,6 +608,7 @@ private struct Terminal {
             print(language.text("Theme", "主题") + " · " + (settings.theme ?? .system).rawValue)
             print(language.text("Provider logos", "提供商图标") + " · " + settings.providerLogoStyle.rawValue)
             print(language.text("Menu bar", "菜单栏") + " · " + status(settings.showMenuBar))
+            print(language.text("Show plan quota in menu", "菜单栏显示套餐配额") + " · " + status(settings.menuBar.showsPlanQuota))
             print("Dock · " + status(settings.showDock))
             print(language.text("Automatic pricing refresh", "自动刷新价格") + " · " + status(settings.refreshPricesAutomatically))
             print(language.text("Automatic app updates", "自动应用更新") + " · " + status(settings.automaticUpdatesEnabled))
@@ -462,7 +619,7 @@ private struct Terminal {
             ))
             print(language.text("Menu bar display", "菜单栏显示") + " · " +
                   [settings.menuBar.label.rawValue, settings.menuBar.density.rawValue,
-                   settings.menuBar.measure.rawValue, settings.menuBar.order.rawValue].joined(separator: " · "))
+                   settings.menuBar.preferredTab.rawValue, settings.menuBar.order.rawValue].joined(separator: " · "))
             for provider in settings.orderedProviders {
                 let value = settings.polling(for: provider)
                 let usage = intervalLabel(value.usageSeconds)
@@ -502,11 +659,11 @@ private struct Terminal {
                 throw settingsUsage()
             }
             update = { $0.claudeSwitchPreference = preference }
-        case "provider-order", "menu-providers":
+        case "provider-order", "menu-providers", "menu-custom-order":
             guard arguments.count == 2 else { throw settingsUsage() }
             let input = arguments[1]
             let ids: [Provider]?
-            if (setting == "provider-order" && input == "default")
+            if (setting != "menu-providers" && input == "default")
                 || (setting == "menu-providers" && input == "all") {
                 ids = nil
             } else if setting == "menu-providers" && input == "none" {
@@ -519,26 +676,57 @@ private struct Terminal {
             }
             update = {
                 if setting == "provider-order" { $0.providerOrder = ids }
+                else if setting == "menu-custom-order" { $0.menuBar.customOrder = ids }
                 else { $0.menuBar.visibleProviders = ids }
             }
+        case "model-columns":
+            guard arguments.count == 2 else { throw settingsUsage() }
+            let columns = arguments[1].split(separator: ",").map(String.init)
+            guard columns == ["default"] || (!columns.isEmpty && Set(columns).count == columns.count
+                    && columns.allSatisfy({ ModelUsageSort(rawValue: $0) != nil })) else { throw settingsUsage() }
+            update = { $0.modelUsageColumns = columns == ["default"] ? nil : columns }
         case "menu-label":
             guard arguments.count == 2, let label = MenuBarLabelStyle(rawValue: arguments[1]) else { throw settingsUsage() }
             update = { $0.menuBar.label = label }
         case "menu-layout":
             guard arguments.count == 2, let layout = MenuBarDensity(rawValue: arguments[1]) else { throw settingsUsage() }
             update = { $0.menuBar.density = layout }
-        case "menu-measure":
-            guard arguments.count == 2, let measure = MenuBarMeasure(rawValue: arguments[1]) else { throw settingsUsage() }
-            update = { $0.menuBar.measure = measure }
+        case "surface":
+            guard arguments.count == 3, let surface = UsageSurface(rawValue: arguments[1]),
+                  let style = SurfaceAppearance(rawValue: arguments[2]) else { throw settingsUsage() }
+            update = { $0.setAppearance(style, for: surface) }
+        case "menu-account-labels":
+            guard arguments.count == 2 else { throw settingsUsage() }
+            let enabled = try toggle(arguments[1])
+            update = { $0.menuBar.showsMultipleAccountLabels = enabled }
+        case "menu-tab":
+            guard arguments.count == 2, let tab = MenuBarTab(rawValue: arguments[1]) else { throw settingsUsage() }
+            update = { $0.menuBar.preferredTab = tab }
+        case "menu-trend":
+            guard arguments.count == 2, let period = MenuTokenTrendRange(rawValue: arguments[1]) else { throw settingsUsage() }
+            update = { $0.menuBar.tokenTrendRange = period }
+        case "menu-token-sections":
+            guard arguments.count == 2 else { throw settingsUsage() }
+            let names = Set(arguments[1].split(separator: ",").map(String.init))
+            guard names == ["all"] || names.isSubset(of: ["cards", "heatmap", "trend", "models"]) && !names.isEmpty else { throw settingsUsage() }
+            update = { settings in
+                var value = MenuTokenSections()
+                value.cards = names.contains("all") || names.contains("cards")
+                value.heatmap = names.contains("all") || names.contains("heatmap")
+                value.trend = names.contains("all") || names.contains("trend")
+                value.models = names.contains("all") || names.contains("models")
+                settings.menuBar.tokenSections = value
+            }
         case "menu-order":
             guard arguments.count == 2, let order = MenuBarOrder(rawValue: arguments[1]) else { throw settingsUsage() }
             update = { $0.menuBar.order = order }
-        case "menu-bar", "dock", "price-auto", "update-auto":
+        case "menu-bar", "menu-quota", "dock", "price-auto", "update-auto":
             guard arguments.count == 2 else { throw settingsUsage() }
             let enabled = try toggle(arguments[1])
             update = {
                 switch setting {
                 case "menu-bar": $0.showMenuBar = enabled
+                case "menu-quota": $0.menuBar.showsPlanQuota = enabled
                 case "dock": $0.showDock = enabled
                 case "update-auto": $0.installUpdatesAutomatically = enabled
                 default: $0.refreshPricesAutomatically = enabled
@@ -838,9 +1026,7 @@ private struct Terminal {
     }
 
     static func provider(_ value: String, language: AppLanguage) throws -> Provider {
-        let id = value.lowercased()
-        if id == "claudecode" || id == "claude-code" { return .claude }
-        guard let provider = Provider(rawValue: id) else {
+        guard let provider = SourceCatalog.match(value) else {
             throw UsageError.invalidData(language.text("Unknown CLI provider \(value).", "未知 CLI \(value)。"))
         }
         return provider
@@ -857,12 +1043,16 @@ private struct Terminal {
         token-usage \(UpdateFeed.version)
 
         \(language.text("Usage and conversations", "用量与对话"))
-          token-usage [overview|sessions|models] [--provider ID] [--days N] [--model NAME]
+          token-usage [overview|sessions|models] [--provider ID] [--days N | --from DATE --until DATE] [--model NAME]
                 [--session ID] [--search TEXT] [--json] [--cached]
+          token-usage models [--sort tokens|cost|cacheHitRate|name|recent|input|output|cacheHit|cacheMiss|cacheWrite|cacheTokens|reasoning|events] [--ascending|--descending]
           token-usage refresh [--provider ID] [--json]
           token-usage scan [--provider ID] [--json]
           token-usage watch [--provider ID] [--every DISPLAY_SECONDS] [--json]
-          token-usage sources [--provider ID] [--json]
+          token-usage sources [--all] [--search TEXT] [--provider ID] [--cached] [--json]
+          token-usage sources add ID [PATH] | remove ID | restore ID | path ID PATH|-
+          token-usage sources hooks ID status|enable|disable
+          token-usage sources notify ID
           token-usage accounts [--provider ID] [--json]
           token-usage cursor-usage [--cached | --imported] [--json]
           token-usage cursor-hooks enable|disable|status
@@ -882,12 +1072,18 @@ private struct Terminal {
           token-usage settings polling PROVIDER|all usage|quota|both MINUTES|off|default
             \(PollingInterval.inputHint(language))
             \(language.text("Run token-usage help settings polling for bulk settings and reset examples.", "运行 token-usage help settings polling 查看批量设置及恢复默认值的示例。"))
-          token-usage settings menu-bar|dock|price-auto on|off
+          token-usage settings menu-bar|menu-quota|dock|price-auto on|off
           token-usage settings provider-order ID,ID,…|default
           token-usage settings menu-providers ID,ID,…|all|none
-          token-usage settings menu-label iconOnly|tokensToday|quota
+          token-usage settings menu-label iconOnly|tokensToday|spendToday|spendTotal|quota
           token-usage settings menu-layout compact|detailed
-          token-usage settings menu-measure used|remaining
+          token-usage settings menu-account-labels on|off
+          token-usage settings menu-tab plans|tokens
+          token-usage settings menu-token-sections cards,heatmap,trend,models|all
+          token-usage settings menu-trend day|week|month|total
+          token-usage settings surface app|menu|widgets standard|glass
+          token-usage settings model-columns FIELD,FIELD,…|default
+          token-usage settings menu-custom-order ID,ID,…|default
           token-usage settings menu-order configured|mostUsed|nearestReset|name
           token-usage settings update-feed HTTPS_URL|off
           token-usage pricing [sources|refresh] [--json]
@@ -901,7 +1097,7 @@ private struct Terminal {
           token-usage remote deploy SSH_HOST
           token-usage remote scan [--provider ID] [--json]
           token-usage import FILE [--provider ID]
-          token-usage export FILE|- [--provider ID] [--days N] [--cached]
+          token-usage export FILE|- [--provider ID] [--days N | --from DATE --until DATE] [--cached]
           token-usage capture cursor|grok < output.jsonl
 
         \(language.text("Provider IDs", "CLI 标识")) · \(Provider.allCases.map(\.rawValue).joined(separator: ", "))
@@ -923,12 +1119,16 @@ private struct Terminal {
             token-usage account use PROVIDER ID_OR_NAME|default
             token-usage account run PROVIDER -- [PROVIDER_ARGUMENTS…]
             token-usage account remove PROVIDER ID_OR_NAME
+            token-usage account quotas codex [--cached] [--json]
+            token-usage account alias codex ID_OR_NAME|default NAME|-
+            token-usage account reset codex ID_OR_NAME|default
 
             \(language.text("Account and API key profiles", "支持账户与 API 密钥配置")) · codex, claude, grok, opencode, kimi
             \(language.text("Cursor device sign-in uses agent login. Cursor named profiles use a CLI API key.", "Cursor 设备登录使用 agent login，Cursor 命名配置使用 CLI API 密钥。"))
             \(language.text("Gemini API keys and gcloud apply to Antigravity.", "Gemini API 密钥和 gcloud 适用于 Antigravity。"))
             \(language.text("Devin uses its own account sign-in.", "Devin 使用自己的账户登录方式。"))
             \(language.text("Account selection applies to new managed commands and quota checks.", "所选账户用于新启动的托管命令和配额检查。"))
+            \(language.text("Codex quotas includes all saved accounts. Reset requires two yes confirmations in an interactive terminal.", "Codex 配额包含所有已保存账户。重置需要在交互式终端中输入两次 yes。"))
             """)
         case "plan":
             print("""
@@ -949,14 +1149,24 @@ private struct Terminal {
             \(language.text("Refresh token usage and account quota once. Omit --provider to check all supported CLIs.", "立即检查一次 Token 用量和账户配额。省略 --provider 即可检查所有受支持的 CLI。"))
             \(language.text("JSON output includes the usage overview, source status, account quota, and SSH status.", "JSON 输出包含用量概览、数据源状态、账户配额和 SSH 状态。"))
             """)
-        case "overview", "sessions", "models", "scan", "watch", "sources", "accounts":
+        case "models":
             print("""
-            token-usage \(command) [--provider ID] [--model NAME] [--session ID] [--days N]
+            token-usage models [--provider ID] [--model NAME] [--session ID] [--days N | --from DATE --until DATE] [--search TEXT]
+                [--sort tokens|cost|cacheHitRate|name|recent|input|output|cacheHit|cacheMiss|cacheWrite|cacheTokens|reasoning|events] [--ascending|--descending] [--cached] [--json]
+
+            \(language.text("Defaults to highest token usage. Name sorts A–Z. Unreported values appear last.",
+                             "默认按 Token 用量从高到低排列。名称默认升序，缺少数据的模型排在末尾。"))
+            """)
+        case "sources":
+            print("token-usage sources [--all] [--search TEXT] [--provider ID] [--cached] [--json]\ntoken-usage sources add ID [PATH] | remove ID | restore ID | path ID PATH|-\ntoken-usage sources hooks ID status|enable|disable")
+        case "overview", "sessions", "scan", "watch", "accounts":
+            print("""
+            token-usage \(command) [--provider ID] [--model NAME] [--session ID] [--days N | --from DATE --until DATE]
                 [--search TEXT] [--cached] [--json]
             token-usage watch [--every DISPLAY_SECONDS]
 
             \(language.text("Use --cached to query saved data without a new check. Watch uses per-provider polling settings.", "使用 --cached 读取已保存的数据。持续监视使用每个提供商自己的检测间隔。"))
-            \(language.text("Sessions includes locally indexed Cursor IDE conversations.", "sessions 包含在本机编入索引的 Cursor IDE 对话。"))
+            \(language.text("Sessions includes conversations and agents with reported token usage.", "sessions 仅显示有 Token 用量记录的对话与子代理。"))
             """)
         case "settings":
             help()
@@ -1008,7 +1218,7 @@ private struct Terminal {
         case "import", "export", "capture":
             print("""
             token-usage import FILE [--provider ID]
-            token-usage export FILE|- [--provider ID] [--model NAME] [--session ID] [--days N] [--search TEXT] [--cached]
+            token-usage export FILE|- [--provider ID] [--model NAME] [--session ID] [--days N | --from DATE --until DATE] [--search TEXT] [--cached]
             token-usage capture cursor|grok < output.jsonl
 
             \(language.text("Import accepts canonical JSON / JSON Lines and supported provider exports.", "导入接受标准 JSON、JSON Lines 及受支持的提供商导出。"))

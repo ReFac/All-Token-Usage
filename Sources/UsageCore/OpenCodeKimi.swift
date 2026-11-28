@@ -254,15 +254,17 @@ enum OpenCodeAdapter {
 
 enum KimiAdapter {
     static func scan(_ context: ScanContext) -> SourceScan {
-        let currentHome = context.directory(".kimi-code", environment: "KIMI_CODE_HOME")
-        let legacyHome = context.directory(".kimi", environment: "KIMI_SHARE_DIR")
-        let current = context.files(in: currentHome.appendingPathComponent("sessions")) { url in
-            url.lastPathComponent == "wire.jsonl"
-                && url.deletingLastPathComponent().deletingLastPathComponent().lastPathComponent == "agents"
-        }
-        let legacy = context.files(in: legacyHome.appendingPathComponent("sessions")) {
-            $0.lastPathComponent == "wire.jsonl"
-                && $0.deletingLastPathComponent().deletingLastPathComponent().lastPathComponent != "agents"
+        let current: [URL]
+        let legacy: [URL]
+        if let custom = context.environment["TOKEN_USAGE_KIMI_SOURCE_PATH"], !custom.isEmpty {
+            let files = customWires(URL(filePath: custom), context: context)
+            current = files.filter(isCodeWire)
+            legacy = files.filter { !isCodeWire($0) }
+        } else {
+            let currentHome = context.directory(".kimi-code", environment: "KIMI_CODE_HOME")
+            let legacyHome = context.directory(".kimi", environment: "KIMI_SHARE_DIR")
+            current = wires(in: currentHome.appendingPathComponent("sessions"), context: context).filter(isCodeWire)
+            legacy = wires(in: legacyHome.appendingPathComponent("sessions"), context: context).filter { !isCodeWire($0) }
         }
         var result = context.collect(current, parse: readCodeWire)
         let older = context.collect(legacy, parse: readLegacyWire)
@@ -270,7 +272,31 @@ enum KimiAdapter {
         if older.records.contains(where: { $0.model == nil }) {
             result.note = "Some legacy Kimi logs omit the model name. Their token usage is attributed to Unknown model."
         }
+        var seen: Set<String> = []
+        result.records = result.records.filter { seen.insert($0.id).inserted }
         return result
+    }
+
+    private static func wires(in directory: URL, context: ScanContext) -> [URL] {
+        context.files(in: directory.resolvingSymlinksInPath()) { $0.lastPathComponent == "wire.jsonl" }
+    }
+
+    private static func isCodeWire(_ url: URL) -> Bool {
+        url.deletingLastPathComponent().deletingLastPathComponent().lastPathComponent == "agents"
+    }
+
+    private static func customWires(_ path: URL, context: ScanContext) -> [URL] {
+        let root = path.resolvingSymlinksInPath()
+        var directory: ObjCBool = false
+        let manager = FileManager.default
+        guard manager.fileExists(atPath: root.path, isDirectory: &directory) else { return [] }
+        guard directory.boolValue else { return root.lastPathComponent == "wire.jsonl" ? [root] : [] }
+        let conventional = ["sessions", ".kimi-code/sessions", ".kimi/sessions"].map { root.appending(path: $0) }.filter {
+            (try? $0.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true
+        }
+        let roots = conventional.isEmpty ? [root] : conventional
+        let found = Set(roots.flatMap { wires(in: $0, context: context).map { $0.resolvingSymlinksInPath() } })
+        return found.sorted { $0.path < $1.path }
     }
 
     private static func readCodeWire(_ url: URL) throws -> [UsageRecord] {

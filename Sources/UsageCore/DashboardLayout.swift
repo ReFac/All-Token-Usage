@@ -6,17 +6,17 @@ public enum DashboardLayoutScope: String, CaseIterable, Codable, Identifiable, S
 
 public enum DashboardSectionID: String, Codable, Identifiable, Sendable {
     case activitySummary, usageSummary, dailyActivity, tokenDistribution, providers
-    case dailyUsage, byModel, byProject, cursorAccount, modelCosts, recentConversations
+    case subscriptionQuota, dailyUsage, byModel, byProject, cursorAccount, modelCosts, recentConversations
 
     public var id: String { rawValue }
 
     static func defaults(in scope: DashboardLayoutScope) -> [Self] {
         switch scope {
         case .overall:
-            [.activitySummary, .usageSummary, .dailyActivity, .tokenDistribution, .providers,
-             .modelCosts, .recentConversations]
+            [.activitySummary, .usageSummary, .subscriptionQuota, .dailyActivity, .tokenDistribution, .providers,
+             .dailyUsage, .byProject, .modelCosts, .recentConversations]
         case .provider:
-            [.usageSummary, .dailyUsage, .byModel, .byProject, .cursorAccount, .modelCosts,
+            [.usageSummary, .subscriptionQuota, .dailyUsage, .byModel, .byProject, .cursorAccount, .modelCosts,
              .recentConversations]
         }
     }

@@ -22,18 +22,39 @@ struct MenuBarSettingsView: View {
                     get: { model.settings.showMenuBar },
                     set: { enabled in model.modifySettings { $0.showMenuBar = enabled } }
                 ))
+                Toggle(l.text("Show plan quotas", "显示套餐配额"), isOn: preference(\.showsPlanQuota))
+                Picker(l.text("Menu tab", "菜单标签页"), selection: preference(\.preferredTab)) {
+                    ForEach(MenuBarTab.allCases) { tab in Text(tab.title(l)).tag(tab) }
+                }
+                .disabled(!model.settings.menuBar.showsPlanQuota)
                 Picker(l.text("Status item label", "状态栏标签"), selection: preference(\.label)) {
                     ForEach(MenuBarLabelStyle.allCases, id: \.self) { label in Text(label.title(l)).tag(label) }
                 }
-                Picker(l.text("Quota layout", "配额布局"), selection: preference(\.density)) {
-                    ForEach(MenuBarDensity.allCases, id: \.self) { density in Text(density.title(l)).tag(density) }
+                Toggle(l.text("Show multiple Codex accounts in the status item", "在状态栏显示多个 Codex 账户"),
+                       isOn: preference(\.showsMultipleAccountLabels))
+                    .disabled(!model.settings.menuBar.showsPlanQuota || model.settings.menuBar.label != .quota)
+                Group {
+                    Picker(l.text("Quota layout", "配额布局"), selection: preference(\.density)) {
+                        ForEach(MenuBarDensity.allCases, id: \.self) { density in Text(density.title(l)).tag(density) }
+                    }
+                    Picker(l.text("Quota sort", "配额排序"), selection: preference(\.order)) {
+                        ForEach(MenuBarOrder.allCases, id: \.self) { order in Text(order.title(l)).tag(order) }
+                    }
                 }
-                Picker(l.text("Quota percentage", "配额百分比"), selection: preference(\.measure)) {
-                    ForEach(MenuBarMeasure.allCases, id: \.self) { measure in Text(measure.title(l)).tag(measure) }
+                .disabled(!model.settings.menuBar.showsPlanQuota)
+            }
+            .dashboardPanel()
+
+            VStack(alignment: .leading, spacing: 10) {
+                Text(l.text("Tokens tab", "用量标签页")).font(.headline)
+                Toggle(l.text("Today, 7-day and 30-day totals", "今日、7 天和 30 天用量"), isOn: tokenSection(\.cards))
+                Toggle(l.text("Activity calendar", "活动日历"), isOn: tokenSection(\.heatmap))
+                Toggle(l.text("Token trend", "Token 趋势"), isOn: tokenSection(\.trend))
+                Toggle(l.text("Top models", "用量最多的模型"), isOn: tokenSection(\.models))
+                Picker(l.text("Trend and model period", "趋势与模型时间范围"), selection: preference(\.tokenTrendRange)) {
+                    ForEach(MenuTokenTrendRange.allCases) { range in Text(range.title(l)).tag(range) }
                 }
-                Picker(l.text("Quota sort", "配额排序"), selection: preference(\.order)) {
-                    ForEach(MenuBarOrder.allCases, id: \.self) { order in Text(order.title(l)).tag(order) }
-                }
+                .disabled(!model.settings.menuBar.tokenSections.trend && !model.settings.menuBar.tokenSections.models)
             }
             .dashboardPanel()
 
@@ -43,29 +64,34 @@ struct MenuBarSettingsView: View {
                     Spacer()
                     Button(l.text("Reset", "恢复默认")) {
                         model.modifySettings {
-                            $0.providerOrder = nil
+                            $0.menuBar.customOrder = nil
                             $0.menuBar.visibleProviders = nil
                         }
                     }
-                    .disabled(model.settings.providerOrder == nil && model.settings.menuBar.visibleProviders == nil)
+                    .disabled(model.settings.menuBar.customOrder == nil && model.settings.menuBar.visibleProviders == nil)
                 }
-                Toggle(l.text("Show configured accounts automatically", "自动显示已配置账户"), isOn: Binding(
-                    get: { model.settings.menuBar.visibleProviders == nil },
-                    set: { automatic in
-                        model.modifySettings { settings in
-                            settings.menuBar.visibleProviders = automatic ? nil : settings.orderedProviders
-                        }
-                    }
-                ))
-                Text(l.text("Configured order also applies to the dashboard and provider settings.",
-                            "服务商顺序也适用于面板与服务商设置。"))
+                Text(l.text("The menu shows providers with quota polling enabled and a reported limit. Use the handles in the menu to arrange providers in Custom order.",
+                            "菜单显示已启用配额检测且已报告额度的服务商。在自定义顺序下，拖动菜单中的手柄可调整顺序。"))
                     .font(.caption).foregroundStyle(.secondary)
-                ForEach(Array(model.settings.orderedProviders.enumerated()), id: \.element) { position, provider in
+                ForEach(Array(model.settings.orderedMenuBarProviders.enumerated()), id: \.element) { position, provider in
                     Divider()
                     providerRow(provider, position: position)
                 }
             }
             .dashboardPanel()
+
+            if !model.snapshot.codexAccounts.isEmpty {
+                VStack(alignment: .leading, spacing: 10) {
+                    Text(l.text("Codex account labels", "Codex 账户标签")).font(.headline)
+                    Text(l.text("Aliases distinguish accounts in the menu when more than one Codex account is tracked.",
+                                "跟踪多个 Codex 账户时，使用别名在菜单中区分账户。"))
+                        .font(.caption).foregroundStyle(.secondary)
+                    ForEach(model.snapshot.codexAccounts) { account in
+                        CodexQuotaAliasEditor(model: model, account: account)
+                    }
+                }
+                .dashboardPanel()
+            }
         }
     }
 
@@ -74,10 +100,10 @@ struct MenuBarSettingsView: View {
             ProviderMark(provider: provider)
             Text(provider.name).fontWeight(.medium)
             Spacer()
-            Toggle(l.text("Show \(provider.name)", "显示 \(provider.name)"), isOn: visibility(provider))
+            Toggle(l.text("Show \(provider.name) quotas", "显示 \(provider.name) 配额"), isOn: visibility(provider))
                 .labelsHidden().toggleStyle(.switch).controlSize(.small)
-                .disabled(model.settings.menuBar.visibleProviders == nil)
-                .help(l.text("Show \(provider.name) in the menu bar", "在菜单栏显示 \(provider.name)"))
+                .disabled(!model.settings.menuBar.showsPlanQuota)
+                .help(l.text("Show \(provider.name) quotas in the menu bar", "在菜单栏显示 \(provider.name) 配额"))
             moveButton(provider, position: position, change: -1)
             moveButton(provider, position: position, change: 1)
         }
@@ -89,17 +115,16 @@ struct MenuBarSettingsView: View {
             : l.text("Move \(provider.name) down", "向下移 \(provider.name)")
         return Button {
             model.modifySettings { settings in
-                var providers = settings.orderedProviders
-                guard providers.indices.contains(target), providers.indices.contains(position) else { return }
-                providers.swapAt(position, target)
-                settings.providerOrder = providers
+                let providers = settings.orderedMenuBarProviders
+                guard providers.indices.contains(target) else { return }
+                settings.moveMenuBarProvider(provider, toward: providers[target])
             }
         } label: {
             Label(title, systemImage: change < 0 ? "chevron.up" : "chevron.down").labelStyle(.iconOnly)
         }
         .buttonStyle(.borderless)
         .help(title)
-        .disabled(!model.settings.orderedProviders.indices.contains(target))
+        .disabled(!model.settings.orderedMenuBarProviders.indices.contains(target))
     }
 
     private func preference<Value>(_ path: WritableKeyPath<MenuBarPreferences, Value>) -> Binding<Value> {
@@ -118,6 +143,62 @@ struct MenuBarSettingsView: View {
             }
         })
     }
+
+    private func tokenSection(_ key: WritableKeyPath<MenuTokenSections, Bool>) -> Binding<Bool> {
+        Binding(get: { model.settings.menuBar.tokenSections[keyPath: key] }, set: { value in
+            model.modifySettings { $0.menuBar.tokenSections[keyPath: key] = value }
+        })
+    }
+}
+
+extension MenuBarTab {
+    func title(_ l: AppLanguage) -> String {
+        switch self {
+        case .plans: l.text("Plans", "套餐")
+        case .tokens: l.text("Tokens", "用量")
+        }
+    }
+}
+
+private struct CodexQuotaAliasEditor: View {
+    let model: UsageAppModel
+    let account: CodexAccountQuota
+    @State private var alias = ""
+    @State private var error: String?
+
+    private var l: AppLanguage { model.language }
+    private var saved: String { model.settings.codexAccountAlias(profileID: account.profileID) ?? "" }
+    private var label: String {
+        account.label == "System default" ? l.text("System default", "系统默认") : account.label
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 8) {
+                Text(label).lineLimit(1).frame(width: 116, alignment: .leading)
+                TextField(l.text("Account alias", "账户别名"), text: $alias)
+                    .labelsHidden().onSubmit(save)
+                    .accessibilityLabel(l.text("Alias for \(label)", "\(label) 的别名"))
+                Button(l.text("Save", "保存"), action: save)
+                    .disabled(alias == saved)
+            }
+            if let error { Text(error).font(.caption).foregroundStyle(.secondary) }
+        }
+        .onAppear { alias = saved }
+        .onChange(of: saved) { _, value in alias = value }
+    }
+
+    private func save() {
+        do {
+            var draft = model.settings
+            try draft.setCodexAccountAlias(alias, profileID: account.profileID)
+            model.modifySettings { $0.codexAccountAliases = draft.codexAccountAliases }
+            alias = draft.codexAccountAlias(profileID: account.profileID) ?? ""
+            error = nil
+        } catch {
+            self.error = l.text("Enter an account alias of up to 80 characters.", "请输入不超过 80 个字符的账户别名。")
+        }
+    }
 }
 
 struct MenuBarStatusLabel: View {
@@ -133,33 +214,54 @@ struct MenuBarStatusLabel: View {
         case .tokensToday:
             Label(Self.todayTokens(model, compact: true), systemImage: "chart.bar.xaxis")
                 .accessibilityLabel(l.text("Today's tokens", "今日 Token") + " " + Self.todayTokens(model, compact: false))
+        case .spendToday, .spendTotal:
+            let allTime = model.settings.menuBar.label == .spendTotal
+            if let spend = Self.spend(model, allTime: allTime) {
+                Label(spend, systemImage: "dollarsign.circle")
+                    .accessibilityLabel((allTime ? l.text("Total estimated token spend", "累计估算 Token 成本") : l.text("Today's estimated token spend", "今日估算 Token 成本")) + " " + spend)
+            } else {
+                Label(title, systemImage: "chart.bar.xaxis").labelStyle(.iconOnly)
+            }
         case .quota:
-            Label(quotaLabel, systemImage: "gauge.with.dots.needle.50percent")
-                .accessibilityLabel(l.text("Account quota", "账户配额") + " " + quotaLabel)
+            if let quotaLabels {
+                Label(quotaLabels.visible, systemImage: "gauge.with.dots.needle.50percent")
+                    .accessibilityLabel(l.text("Account quota", "账户配额") + ", " + quotaLabels.accessible)
+            } else {
+                Label(title, systemImage: "chart.bar.xaxis").labelStyle(.iconOnly)
+            }
         }
     }
 
-    private var quotaLabel: String {
-        let options = model.settings.menuBar
-        let selected = Set(options.visibleProviders ?? model.settings.orderedProviders)
-        let accounts = Dictionary(model.snapshot.accounts.map { ($0.provider, $0) }, uniquingKeysWith: { current, _ in current })
+    private var quotaLabels: (visible: String, accessible: String)? {
         let now = Date()
-        for provider in model.settings.orderedProviders where selected.contains(provider) {
-            guard let window = accounts[provider]?.windows.filter({ $0.resetsAt.map { $0 > now } ?? true })
-                .max(by: { $0.usedPercent < $1.usedPercent }) else { continue }
-            let percent = options.measure.fraction(for: window)
-            return provider.name + " " + percent.formatted(.percent.precision(.fractionLength(0...1)).locale(l.locale))
+        let groups = QuotaMenuData.groups(model, now: now)
+        let accounts: [QuotaMenuAccount]
+        if model.settings.menuBar.showsMultipleAccountLabels,
+           let codex = groups.first(where: { $0.provider == .codex }), codex.rows.count > 1 {
+            accounts = codex.rows
+        } else if let preferred = groups.first?.preferred {
+            accounts = [preferred]
+        } else {
+            return nil
         }
-        return "—"
+        let maxName = accounts.count > 1 ? 13 : 16
+        let labels = accounts.compactMap { account -> (String, String)? in
+            guard let window = QuotaMenuData.primaryWindow(account.status, now: now) else { return nil }
+            let name = account.label ?? account.status.provider.name
+            let short = name.count > maxName ? String(name.prefix(maxName - 1)) + "…" : name
+            let usage = QuotaPresentation(language: l).percentage(window, measure: .used)
+            return (short + " " + usage, name + " " + l.text("used", "已用") + " " + usage)
+        }
+        guard !labels.isEmpty else { return nil }
+        return (labels.map(\.0).joined(separator: " · "), labels.map(\.1).joined(separator: ", "))
     }
 
     static func todayTokens(_ model: UsageAppModel, compact: Bool) -> String {
         let calendar = Calendar.current
-        let visible = Set(model.settings.menuBar.visibleProviders ?? model.settings.orderedProviders)
         var total: Int64 = 0
         var known = false
         var partial = false
-        for record in model.snapshot.records where visible.contains(record.provider) && record.timestamp.map(calendar.isDateInToday) == true {
+        for record in model.snapshot.records where record.timestamp.map(calendar.isDateInToday) == true {
             guard let count = record.tokens.resolvedTotal else {
                 partial = true
                 continue
@@ -173,6 +275,15 @@ struct MenuBarStatusLabel: View {
         let style = IntegerFormatStyle<Int64>.number.locale(model.language.locale)
         return total.formatted(compact ? style.notation(.compactName) : style) + (partial ? " +" : "")
     }
+
+    static func spend(_ model: UsageAppModel, allTime: Bool) -> String? {
+        let estimate = model.statusCost(allTime: allTime)
+        guard estimate.pricedEvents > 0 else { return nil }
+        let amount = estimate.estimatedUSD.formatted(
+            .currency(code: "USD").precision(.fractionLength(2...6)).locale(model.language.locale)
+        )
+        return "≈" + amount + (estimate.unpricedEvents > 0 ? "+" : "")
+    }
 }
 
 extension MenuBarLabelStyle {
@@ -180,6 +291,8 @@ extension MenuBarLabelStyle {
         switch self {
         case .iconOnly: l.text("Icon only", "仅图标")
         case .tokensToday: l.text("Today's tokens", "今日 Token")
+        case .spendToday: l.text("Today's estimated spend", "今日估算成本")
+        case .spendTotal: l.text("Total estimated spend", "累计估算成本")
         case .quota: l.text("Account quota", "账户配额")
         }
     }
@@ -206,7 +319,7 @@ extension MenuBarMeasure {
 extension MenuBarOrder {
     func title(_ l: AppLanguage) -> String {
         switch self {
-        case .configured: l.text("Configured order", "自定义顺序")
+        case .configured: l.text("Custom order", "自定义顺序")
         case .mostUsed: l.text("Most used", "已用比例最高")
         case .nearestReset: l.text("Next reset", "最早重置")
         case .name: l.text("Name", "名称")

@@ -11,6 +11,7 @@ import hashlib
 import io
 import json
 import os
+import math
 from pathlib import Path
 import re
 import shlex
@@ -25,14 +26,60 @@ import zipfile
 import token_usage_agent as agent
 import portable_accounts as accounts
 import portable_profiles
+import extended_scan
+import extended_hooks
 
-VERSION = "1.4.0"
+VERSION = "1.5.0"
 NAMES = {
     "codex": "Codex", "claude": "Claude Code", "antigravity": "Antigravity", "grok": "Grok", "cursor": "Cursor",
-    "opencode": "OpenCode", "zcode": "ZCode", "kimi": "Kimi CLI", "devin": "Devin", "minimax": "MiniMax",
+    "opencode": "OpenCode", "zcode": "ZCode", "kimi": "KIMI", "devin": "Devin", "minimax": "MiniMax",
 }
+QUOTA_PROVIDERS = (*NAMES, "qoder", "qoder-cn")
+NAMES.update({
+    "acode": "AStudio",
+    "kiro": "Kiro",
+    "gemini": "Gemini CLI",
+    "opensquilla": "OpenSquilla",
+    "openclaw": "OpenClaw",
+    "every-code": "Every Code",
+    "hermes": "Hermes Agent",
+    "copilot": "GitHub Copilot App / CLI",
+    "copilot-chat": "GitHub Copilot Chat / Legacy CLI",
+    "omp": "oh-my-pi",
+    "codebuddy": "CodeBuddy",
+    "workbuddy": "WorkBuddy",
+    "workbuddy-ai": "WorkBuddy AI",
+    "kilo-cli": "Kilo CLI",
+    "kilocode": "Kilo Code",
+    "omo": "OmO",
+    "pi": "pi",
+    "dots": "Dots",
+    "prime-agent": "Prime Agent",
+    "craft": "Craft Agents",
+    "reasonix": "Reasonix",
+    "muse": "Muse Code",
+    "roocode": "Roo Code",
+    "zed": "Zed Agent",
+    "goose": "Goose",
+    "droid": "Droid",
+    "mimo": "Mimo Code",
+    "dumate": "DuMate",
+    "qoder": "Qoder",
+    "qoder-cn": "Qoder CN",
+    "lmstudio": "LM Studio",
+    "unsloth": "Unsloth Studio",
+    "anythingllm": "AnythingLLM Desktop",
+    "cline": "Cline CLI v3",
+    "minimax-code": "MiniMax Code",
+    "command-code": "Command Code",
+    "deepai": "DeepAI Code",
+    "claude-science": "Claude Science",
+    "dsh": "DeepSeek Harness",
+    "trae": "TRAE International",
+    "trae-cn": "TRAE Work CN"
+})
 PROVIDERS = tuple(NAMES)
-USAGE_PROVIDERS = tuple(name for name in PROVIDERS if name not in ("devin", "minimax"))
+USAGE_PROVIDERS = tuple(name for name in PROVIDERS if name != "minimax")
 DEFAULT_POLLING_SECONDS = 900
 TOKEN_KEYS = ("input", "output", "total", "cachedInput", "cacheWrite", "reasoning")
 REFERENCE = dt.datetime(2001, 1, 1, tzinfo=dt.timezone.utc)
@@ -42,7 +89,7 @@ DEFAULTS = {
     "polling": {}, "remoteHosts": [],
 }
 MENU_DEFAULTS = {"label": "quota", "density": "compact", "measure": "used", "order": "configured"}
-RUNTIME_FILES = ("token_usage_agent.py", "token_usage.py", "portable_accounts.py", "portable_profiles.py")
+RUNTIME_FILES = ("token_usage_agent.py", "token_usage.py", "portable_accounts.py", "portable_profiles.py", "extended_scan.py", "extended_logs.py", "extended_sqlite.py", "extended_hooks.py", "lmstudio_reader.py")
 GITHUB = "https://github.com/ReFac/Clis-Token-Usage"
 GITHUB_RELEASE = "https://api.github.com/repos/ReFac/Clis-Token-Usage/releases/latest"
 SERVER_ASSET = "Clis-Token-Usage-server.zip"
@@ -147,6 +194,11 @@ def normalize(record):
     if clean.get("output") is not None and clean.get("reasoning", 0) > clean["output"]:
         raise ValueError("Reasoning counter cannot exceed output")
     result = {key: record[key] for key in ("provider", "conversationID", "eventID")}
+    if "reportedCostUSD" in record:
+        amount = record["reportedCostUSD"]
+        if type(amount) not in (int, float) or not math.isfinite(amount) or amount < 0:
+            raise ValueError("Invalid reported cost")
+        result["reportedCostUSD"] = amount
     result["tokens"] = clean
     for key in ("model", "title", "project", "origin", "modelVendor", "source", "parentConversationID", "parentTitle", "agentID"):
         if isinstance(record.get(key), str) and record[key]:
@@ -242,7 +294,12 @@ def merge(store, incoming):
 
 
 def provider(value):
-    value = {"claudecode": "claude", "claude-code": "claude"}.get(value.lower(), value.lower())
+    folded = re.sub(r"[^a-z0-9]", "", value.lower())
+    aliases = {"claudecode": "claude", "codexcli": "codex", "pidots": "dots", "astudio": "acode",
+               "grokbuild": "grok", "kimicli": "kimi", "kimicode": "kimi", "copilotcli": "copilot",
+               "githubcopilot": "copilot", "githubcopilotchat": "copilot-chat", "copilototel": "copilot-chat"}
+    value = aliases.get(folded, next((key for key, title in NAMES.items()
+                       if folded in (re.sub(r"[^a-z0-9]", "", title.lower()), key.replace("-", ""))), value.lower()))
     if value not in PROVIDERS:
         raise argparse.ArgumentTypeError("Unknown provider " + value)
     return value
@@ -288,6 +345,12 @@ def displayed_duration(seconds, zh):
 
 def display_order(config):
     return list(dict.fromkeys([item for item in config.get("providerOrder") or [] if item in PROVIDERS] + list(PROVIDERS)))
+
+
+def overview_providers(config, selected=None):
+    options = config.get("sourceOptions") or {}
+    return {name for name in PROVIDERS if (not selected or name == selected)
+            and options.get(name, {}).get("mode") != "removed"}
 
 
 def polling_for(config, name):
@@ -377,6 +440,9 @@ def ssh_runner(host):
     digest = hashlib.sha256(wire).hexdigest()
     prelude = f'''import hashlib,pathlib,sys
 if sys.version_info < (3,9): sys.exit(91)
+if sys.platform == "darwin":
+    import platform
+    if platform.machine() != "arm64" or int(platform.mac_ver()[0].split(".")[0]) < 26: sys.exit(91)
 digest = {digest!r}
 base = pathlib.Path.home()/'.cli-token-usage'/'ssh'
 target = base/digest
@@ -403,7 +469,7 @@ def valid():
 wire = sys.stdin.buffer.read(8000000)
 if hashlib.sha256(wire).hexdigest() != digest: sys.exit(92)
 files = json.loads(wire)
-if 'token_usage_agent.py' not in files or files.keys()-{'token_usage_agent.py','token_usage.py','portable_accounts.py','portable_profiles.py'}: sys.exit(93)
+if 'token_usage_agent.py' not in files or files.keys()-{'token_usage_agent.py','token_usage.py','portable_accounts.py','portable_profiles.py','extended_scan.py','extended_sqlite.py','extended_logs.py','extended_hooks.py','lmstudio_reader.py'}: sys.exit(93)
 base.mkdir(parents=True,exist_ok=True,mode=0o700)
 stage = pathlib.Path(tempfile.mkdtemp(prefix='install-',dir=base))
 try:
@@ -439,11 +505,23 @@ def fetch_remote(host, providers):
     status = "Connected"
     try:
         runner = ssh_runner(host)
-        for name in providers:
-            result = ssh(host, [*runner, "scan", "--provider", name])
+        grouped = {}
+        if len(providers) > 1:
+            result = ssh(host, [*runner, "batch", *providers])
             if result.returncode:
-                raise OSError(f"Collector returned exit {result.returncode} for {name}")
-            parsed = json.loads(result.stdout)
+                raise OSError("The remote source scan failed")
+            grouped = json.loads(result.stdout)
+        for name in providers:
+            if len(providers) == 1:
+                result = ssh(host, [*runner, "scan", "--provider", name])
+                if result.returncode:
+                    raise OSError(f"Collector returned exit {result.returncode} for {name}")
+                parsed = json.loads(result.stdout)
+            else:
+                entry = grouped.get(name, {})
+                parsed = entry.get("records")
+                if entry.get("failures"):
+                    status = "Some remote sources could not be read"
             if not isinstance(parsed, list):
                 raise ValueError("Remote collector returned the wrong data format")
             for record in parsed:
@@ -504,6 +582,8 @@ class Collector:
     def __init__(self, store):
         self.store = store
         self.last_checked = {}
+        self.hook_versions = {}
+        self.last_quota_profile = {}
         self.last_prices = None
 
     def tick(self, selector=None, mode="usage", force=False, refresh_pricing=True):
@@ -511,27 +591,46 @@ class Collector:
         now = time.monotonic()
         sources, results, remote, observed_accounts = {}, [], {}, {}
         inventory_by_origin = {}
+        registry = portable_profiles.registry(self.store)
+        active = registry["active"]
+        named = {(row["provider"], row["id"]): row for row in registry["profiles"]}
 
         def due(name, kind):
             field = kind + "Seconds"
             interval = polling_for(config, name).get(field)
             key = name, kind
             last = self.last_checked.get(key)
-            if force or interval is not None and (last is None or now - last >= interval):
+            if kind == "quota" and self.last_quota_profile.get(name) != active.get(name):
+                last = None
+            dirty = False
+            if kind == "usage" and interval is not None and name in extended_hooks.PROVIDERS:
+                try:
+                    version = (self.store.root / "HookNotifications" / (name + ".stamp")).stat().st_mtime_ns
+                    dirty = self.hook_versions.get(name) != version
+                    self.hook_versions[name] = version
+                except FileNotFoundError:
+                    pass
+            if force or dirty or interval is not None and (last is None or now - last >= interval):
                 self.last_checked[key] = now
+                if kind == "quota":
+                    self.last_quota_profile[name] = active.get(name)
                 return True
             return False
 
-        candidates = [selector] if selector else display_order(config)
+        choices = config.get("sourceOptions") or {}
+        candidates = [name for name in ([selector] if selector else display_order(config))
+                      if choices.get(name, {}).get("mode") != "removed"]
         usage = [name for name in candidates if mode != "quota" and name in USAGE_PROVIDERS and due(name, "usage")]
-        quota = [name for name in candidates if mode != "usage" and due(name, "quota")]
+        quota = [name for name in candidates if mode != "usage" and name in QUOTA_PROVIDERS and due(name, "quota")]
         secrets = Store(self.store.root / "Credentials")
         if usage:
-            profiles = [] if os.environ.get("TOKEN_USAGE_SKIP_MANAGED") else portable_profiles.registry(self.store)["profiles"]
+            profiles = [] if os.environ.get("TOKEN_USAGE_SKIP_MANAGED") else registry["profiles"]
             # This collector scans each managed profile itself to retain per-profile source diagnostics.
             with skip_standalone_profile_discovery():
                 for name in usage:
-                    local = agent.scan(name, status=sources)
+                    path = choices.get(name, {}).get("path")
+                    local = (agent.scan(name, status=sources, override=path) if path
+                             else agent.scan(name, status=sources))
                     if name == "cursor":
                         cursor_inventory, ide_status = agent.scan_cursor_ide()
                         inventory_by_origin[None] = cursor_inventory
@@ -550,7 +649,28 @@ class Collector:
                     sources[name]["events"] = len({record_id(row) for row in local})
                     results.extend(local)
         for name in quota:
-            environment = portable_profiles.environment(self.store, secrets, name, os.environ)
+            if name == "codex":
+                profiles = portable_profiles.codex_quota_rows(self.store, secrets, refresh=True)
+                selected_row = next((item for item in profiles if item["id"] == (active.get("codex") or "default")), None)
+                if selected_row:
+                    observed_accounts[name] = selected_row["status"]
+                continue
+            if name in ("qoder", "qoder-cn"):
+                quota_reading = extended_scan.extended_sqlite.qoder_quota(
+                    name, agent.scan_home(), os.environ, choices.get(name, {}).get("path"))
+                if quota_reading:
+                    observed_accounts[name] = quota_reading
+                continue
+            selected = active.get(name)
+            try:
+                profile = named[(name, selected)] if selected else None
+                environment = portable_profiles.environment(self.store, secrets, name, os.environ, profile=profile)
+            except (OSError, ValueError, KeyError, TypeError):
+                observed_accounts[name] = {
+                    "provider": name, "windows": [], "message": "The selected account configuration is unavailable.",
+                    "checkedAt": (dt.datetime.now(dt.timezone.utc) - REFERENCE).total_seconds(),
+                }
+                continue
             observed_accounts[name] = accounts.probe(name, NAMES[name], self.store.root, environment)
         if usage:
             for host in config.get("remoteHosts", []):
@@ -564,7 +684,20 @@ class Collector:
         if usage or quota:
             def edit(state):
                 state.setdefault("sources", {}).update(sources)
-                state.setdefault("accounts", {}).update(observed_accounts)
+                if observed_accounts:
+                    current = portable_profiles.registry(self.store)["active"]
+                    selections = state.get("accountSelection") or {}
+                    account_cache = state.setdefault("accounts", {})
+                    for name, reading in observed_accounts.items():
+                        selected = active.get(name)
+                        if current.get(name) != selected:
+                            continue
+                        account_cache[name] = reading
+                        if selected:
+                            selections[name] = selected
+                        else:
+                            selections.pop(name, None)
+                    state["accountSelection"] = selections
                 state.setdefault("remoteStatus", {}).update(remote)
                 if inventory_by_origin:
                     remaining = [row for row in state.get("inventory") or []
@@ -647,7 +780,14 @@ def summarize(rows, catalog):
 
 
 def select(rows, args, family=None):
-    since = dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=args.days) if args.days else None
+    since = getattr(args, "start", None)
+    until = getattr(args, "until", None)
+    if args.days and (since or until):
+        raise ValueError("Choose --days or a date range")
+    if since and until and since >= until:
+        raise ValueError("The start must precede the end")
+    if args.days:
+        since = dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=args.days)
     for row in rows:
         if args.provider and row["provider"] != args.provider:
             continue
@@ -656,9 +796,9 @@ def select(rows, args, family=None):
         if (args.session and args.session not in (row["conversationID"], row.get("parentConversationID"), row.get("agentID"))
                 and (family is None or family(row)[1] != args.session)):
             continue
-        if since:
+        if since or until:
             stamp = as_date(row.get("timestamp"))
-            if not stamp or stamp < since:
+            if not stamp or (since and stamp < since) or (until and stamp >= until):
                 continue
         if args.search and not any(args.search.casefold() in row.get(key, "").casefold()
                                    for key in ("model", "conversationID", "project", "title", "origin", "parentConversationID", "parentTitle", "agentID")):
@@ -703,46 +843,69 @@ def conversation_hierarchy(rows, inventory):
     return root, family
 
 
-def build_report(command, rows, catalog, order, inventory=()):
+def build_report(command, rows, catalog, order, inventory=(), sort_by="tokens", ascending=None):
     def models_for(items):
         indexed = group(items, lambda row: (row["provider"], row.get("model"), row.get("modelVendor")))
         values = []
         for (name, model, vendor), events in indexed.items():
-            values.append({"name": model or "Unknown model", "provider": name, "modelVendor": vendor,
-                           "usage": summarize(events, catalog)})
-        return sorted(values, key=lambda value: (-value["usage"]["total"]["sum"], value["name"].casefold()))
+            latest = max((as_date(row.get("timestamp")) for row in events if row.get("timestamp")), default=None)
+            summary = summarize(events, catalog)
+            total = summary["total"]
+            metrics = {
+                "tokens": total["sum"] if total["knownEvents"] and not total["overflowed"] else None,
+                "cost": summary["cost"]["estimatedUSD"] if summary["cost"]["pricedEvents"] else None,
+                "cacheHitRate": summary["cacheHitRate"], "recent": latest, "name": model.casefold() if model else None,
+            }
+            for field in ("input", "output", "cacheHit", "cacheMiss", "cacheWrite", "cacheTokens", "reasoning"):
+                value = summary[field]
+                metrics[field] = value["sum"] if value["knownEvents"] and not value["overflowed"] else None
+            metrics["events"] = summary["eventCount"]
+            row = {"name": model or "Unknown model", "provider": name, "modelVendor": vendor,
+                   "usage": summary, "latest": wire_date(latest) if latest else None}
+            values.append((metrics[sort_by], (model or "", name, vendor or ""), row))
+        values.sort(key=lambda value: value[1])
+        ordered = [item for item in values if item[0] is not None]
+        descending = sort_by != "name" if ascending is None else not ascending
+        ordered.sort(key=lambda value: value[0], reverse=descending)
+        return [row for _, _, row in ordered] + [row for value, _, row in values if value is None]
 
+    summary_rows = rows
     if command == "models":
         values = models_for(rows)
     elif command == "sessions":
         values = []
+        summary_rows = []
         root, family = conversation_hierarchy(rows, inventory)
         indexed = {}
         for row in inventory:
             key = root(conversation_key(row))
             indexed.setdefault(key, []).append(row)
         measured = group(rows, family)
-        for key in dict.fromkeys([*measured, *indexed]):
+        for key, all_events in measured.items():
             name, identity, origin = key
-            events = measured.get(key, [])
+            seen = {row.get("agentID") or row["conversationID"] for row in all_events
+                    if any(amount > 0 for amount in row["tokens"].values())}
+            if not seen:
+                continue
+            events = [row for row in all_events if (row.get("agentID") or row["conversationID"]) in seen]
+            summary_rows.extend(events)
             entries = indexed.get(key, [])
             metadata = next((entry for entry in entries if conversation_key(entry) == key), {})
             events.sort(key=lambda value: value.get("timestamp") or "", reverse=True)
-            main = next((row for row in events if row["conversationID"] == identity and not row.get("agentID")), {})
+            main = next((row for row in all_events if row["conversationID"] == identity and not row.get("agentID")), {})
             reviews = bool(events) and not main and all(row.get("isAutomaticReview") for row in events)
             title = (metadata.get("title") or main.get("title")
                      or next((row["parentTitle"] for row in events if row.get("parentTitle")), None)
                      or ("Automatic reviews" if reviews else identity))
-            members = sorted(({row.get("agentID") or row["conversationID"] for row in events}
-                              | {entry["conversationID"] for entry in entries}) - {identity})
-            if not identity.startswith("unlinked-reviews:"):
+            members = sorted(seen - {identity})
+            if identity in seen:
                 members.insert(0, identity)
             values.append({
                 "provider": name, "conversationID": identity, "origin": origin or None,
                 "source": metadata.get("source") or next((row["source"] for row in events if row.get("source")), None),
                 "name": title, "members": members,
                 "project": metadata.get("project") or main.get("project") or next((row["project"] for row in events if row.get("project")), None),
-                "latest": max(max((row.get("timestamp") or "" for row in entries), default=""), (events[0].get("timestamp") or "") if events else "") or None,
+                "latest": max(max((row.get("timestamp") or "" for row in entries if row["conversationID"] in seen), default=""), (events[0].get("timestamp") or "") if events else "") or None,
                 "usage": summarize(events, catalog) if events else None, "models": models_for(events),
             })
         values.sort(key=lambda value: value["conversationID"])
@@ -751,37 +914,59 @@ def build_report(command, rows, catalog, order, inventory=()):
         indexed = group(rows, lambda row: row["provider"])
         values = [{"provider": name, "name": NAMES[name], "usage": summarize(indexed[name], catalog)}
                   for name in order if name in indexed]
-    return {"summary": summarize(rows, catalog), "rows": values}
+    return {"summary": summarize(summary_rows, catalog), "rows": values}
 
 
-def print_report(command, report, zh):
+def print_report(command, report, zh, model_columns=None):
     titles = {"overview": ("Usage overview", "用量概览"), "sessions": ("Conversation usage", "对话用量"),
               "models": ("Model usage", "模型用量")}
-    labels = [("total", "Tokens", "Token"), ("input", "Input", "输入"), ("output", "Output", "输出"),
-              ("cacheHit", "Cache hit", "缓存命中"), ("cacheMiss", "Cache miss", "未命中缓存"),
-              ("cacheWrite", "Cache write", "缓存写入"), ("cacheTokens", "Cache tokens", "缓存 Token"),
-              ("reasoning", "Reasoning", "推理")]
+    labels = {"tokens": ("Tokens", "Token"), "input": ("Input", "输入"), "output": ("Output", "输出"),
+              "cacheHit": ("Cache hit", "缓存命中"), "cacheMiss": ("Cache miss", "未命中缓存"),
+              "cacheWrite": ("Cache write", "缓存写入"), "cacheTokens": ("Cache tokens", "缓存 Token"),
+              "reasoning": ("Reasoning", "推理"), "cacheHitRate": ("Cache hit rate", "缓存命中率"),
+              "cost": ("Estimated cost", "预估成本"), "events": ("Requests", "请求")}
+    default_columns = tuple(key for key in labels if key != "events")
+    columns = []
+    if command == "models" and isinstance(model_columns, list):
+        columns = list(dict.fromkeys(key for key in model_columns
+                                     if isinstance(key, str) and (key in labels or key in ("name", "recent"))))
+
+    def metric(summary, key):
+        if key == "cacheHitRate":
+            rate = summary.get(key)
+            amount = f"{rate:.2%}" if rate is not None else "—"
+            if rate is not None and summary["cacheHitRateEvents"] < summary["eventCount"]:
+                amount += " +"
+        elif key == "cost":
+            cost = summary[key]
+            amount = f"${cost['estimatedUSD']:.6f}".rstrip("0").rstrip(".") if cost["pricedEvents"] else "—"
+        elif key == "events":
+            amount = f"{summary['eventCount']:,}"
+        else:
+            value = summary["total" if key == "tokens" else key]
+            amount = "—" if not value["knownEvents"] or value["overflowed"] else f"{value['sum']:,}"
+            if amount != "—" and value["missingEvents"]:
+                amount += " +"
+        return labels[key][zh] + " " + amount
 
     def counts(summary):
-        values = []
-        for key, english, chinese in labels:
-            item = summary[key]
-            amount = "—" if not item["knownEvents"] or item["overflowed"] else f"{item['sum']:,}"
-            if amount != "—" and item["missingEvents"]:
-                amount += " +"
-            values.append((chinese if zh else english) + " " + amount)
-        rate = summary.get("cacheHitRate")
-        rate_text = f"{rate:.2%}" if rate is not None else "—"
-        if rate is not None and summary["cacheHitRateEvents"] < summary["eventCount"]:
-            rate_text += " +"
-        values.append(("缓存命中率" if zh else "Cache hit rate") + " " + rate_text)
-        cost = summary["cost"]
-        estimated = f"${cost['estimatedUSD']:.6f}".rstrip("0").rstrip(".") if cost["pricedEvents"] else "—"
-        values.append(("预估成本" if zh else "Estimated cost") + " " + estimated)
-        return " · ".join(values)
+        return " · ".join(metric(summary, key) for key in (columns or default_columns) if key in labels)
+
+    def model_column(row, name, key):
+        if key == "name":
+            identity = [name, NAMES[row["provider"]]]
+            if row.get("modelVendor"):
+                identity.append(safe(row["modelVendor"]))
+            return ("模型" if zh else "Model") + " " + " / ".join(identity)
+        if key == "recent":
+            return ("最近使用" if zh else "Last used") + " " + (row.get("latest") or "—")
+        return metric(row["usage"], key)
 
     def item(row, indent):
         name = "未知模型" if zh and row["name"] == "Unknown model" else safe(row["name"])
+        if columns:
+            print(indent + " · ".join(model_column(row, name, key) for key in columns))
+            return
         source = {"ide": "IDE", "cli": "CLI"}.get(row.get("source"))
         print(indent + " · ".join([name, *([source] if source else []),
                                     *[safe(row[key]) for key in ("origin", "modelVendor") if row.get(key)]]))
@@ -796,9 +981,14 @@ def print_report(command, report, zh):
             item(model, indent + "  ")
 
     print(titles[command][zh])
-    print(counts(report["summary"]))
+    summary = counts(report["summary"])
+    if summary:
+        print(summary)
     for row in report["rows"]:
         item(row, "  ")
+    if report.get("planQuota"):
+        print("套餐剩余额度" if zh else "Remaining plan allowance")
+        print_accounts(report["planQuota"], False, zh)
 
 
 def read_import(path, name):
@@ -819,7 +1009,21 @@ def read_import(path, name):
             return [row for row in parsers[name](path) if row]
 
 
+def date_bound(raw):
+    try:
+        if re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", raw):
+            return dt.datetime.fromisoformat(raw).astimezone()
+        bound = dt.datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        if bound.tzinfo is not None:
+            return bound
+    except ValueError:
+        pass
+    raise argparse.ArgumentTypeError("Enter YYYY-MM-DD or an ISO 8601 timestamp with a timezone")
+
+
 def query_options(parser):
+    parser.add_argument("--from", dest="start", type=date_bound, help="Inclusive local date or timestamp with timezone")
+    parser.add_argument("--until", type=date_bound, help="Exclusive local date or timestamp with timezone")
     parser.add_argument("--provider", type=provider, help="Only include this CLI")
     parser.add_argument("--model", help="Exact model ID")
     parser.add_argument("--session", help="Exact conversation ID")
@@ -848,6 +1052,18 @@ def argument_parser():
     }.items():
         node = sub.add_parser(command, help=description, description=description)
         query_options(node)
+        if command == "sources":
+            node.add_argument("--all", action="store_true", help="Show the full tool catalog")
+            node.add_argument("action", nargs="?", choices=("add", "remove", "restore", "path", "hooks", "notify"))
+            node.add_argument("tool", nargs="?", type=provider, help="Tool ID to configure")
+            node.add_argument("value", nargs="?", help="Local path, or hook status|enable|disable")
+        if command == "models":
+            node.add_argument("--sort", choices=("tokens", "cost", "cacheHitRate", "name", "recent", "input", "output", "cacheHit", "cacheMiss", "cacheWrite", "cacheTokens", "reasoning", "events"), default="tokens",
+                              help="Sort by tokens (default), estimated cost, cache hit rate, model name, or last activity")
+            direction = node.add_mutually_exclusive_group()
+            direction.add_argument("--ascending", dest="ascending", action="store_true", help="Lowest or earliest first")
+            direction.add_argument("--descending", dest="ascending", action="store_false", help="Highest or latest first")
+            node.set_defaults(ascending=None)
         if command == "watch":
             node.add_argument("--every", type=int, choices=range(1, 61), default=5, metavar="DISPLAY_SECONDS")
     refresh = sub.add_parser("refresh", help="Refresh usage and account quotas immediately",
@@ -859,9 +1075,9 @@ def argument_parser():
     prefs = cmd.add_subparsers(dest="setting")
     for key, values in (("language", ("system", "en", "zh-CN", "english", "simplifiedChinese")),
                         ("logo-style", ("official", "monochrome")), ("theme", ("system", "light", "dark")), ("menu-bar", ("on", "off")),
-                        ("dock", ("on", "off")), ("price-auto", ("on", "off")),
-                        ("update-auto", ("on", "off")), ("menu-label", ("iconOnly", "tokensToday", "quota")),
-                        ("menu-layout", ("compact", "detailed")), ("menu-measure", ("used", "remaining")),
+                        ("menu-quota", ("on", "off")), ("menu-account-labels", ("on", "off")), ("dock", ("on", "off")), ("price-auto", ("on", "off")),
+                        ("update-auto", ("on", "off")), ("menu-label", ("iconOnly", "tokensToday", "spendToday", "spendTotal", "quota")),
+                        ("menu-layout", ("compact", "detailed")), ("menu-tab", ("plans", "tokens")), ("menu-trend", ("day", "week", "month", "total")),
                         ("menu-order", ("configured", "mostUsed", "nearestReset", "name"))):
         option = prefs.add_parser(key, help=f"Set {key}")
         option.add_argument("value", choices=values)
@@ -873,8 +1089,16 @@ def argument_parser():
     option.add_argument("minutes", type=duration, metavar="MINUTES|off|default")
     option = prefs.add_parser("update-feed", help="Configure an HTTPS update feed")
     option.add_argument("value")
+    option = prefs.add_parser("surface", help="Set materials independently for the Mac app, menu or widgets")
+    option.add_argument("surface", choices=("app", "menu", "widgets"))
+    option.add_argument("value", choices=("standard", "glass"))
+    option = prefs.add_parser("menu-token-sections", help="Choose which token sections the menu displays")
+    option.add_argument("value", help="cards,heatmap,trend,models or all")
+    option = prefs.add_parser("model-columns", help="Set the visible model table fields or restore defaults")
+    option.add_argument("value", help="Comma-separated model metric names or default")
     for key, description in (("provider-order", "Set comma-separated display order, or use default"),
-                             ("menu-providers", "Set comma-separated menu providers, all or none")):
+                             ("menu-providers", "Set comma-separated menu providers, all or none"),
+                             ("menu-custom-order", "Set independent menu provider order or default")):
         option = prefs.add_parser(key, help=description)
         option.add_argument("values", nargs="+")
     for command, descriptions in (
@@ -931,7 +1155,9 @@ def set_preferences(store, args, zh):
             print(label[zh] + " · " + (("开启" if config.get(key, default) else "关闭") if zh
                                        else ("On" if config.get(key, default) else "Off")))
         menu = {**MENU_DEFAULTS, **(config.get("menuBarOptions") or {})}
-        print(("菜单栏布局" if zh else "Menu layout") + " · " + " / ".join(menu[key] for key in MENU_DEFAULTS))
+        print(("菜单栏显示套餐配额" if zh else "Show plan quota in menu") + " · " +
+              (("开启" if zh else "On") if menu.get("showPlanQuota", True) else ("关闭" if zh else "Off")))
+        print(("菜单栏布局" if zh else "Menu layout") + " · " + " / ".join(menu.get(key, "plans") for key in ("label", "density", "menuTab", "order")))
         for name in display_order(config):
             p = polling_for(config, name)
             usage = displayed_duration(p.get("usageSeconds"), zh)
@@ -951,8 +1177,31 @@ def set_preferences(store, args, zh):
                 if args.kind in ("quota", "both"):
                     current["quotaSeconds"] = args.minutes
                 config.setdefault("polling", {})[name] = current
-        elif args.setting in ("provider-order", "menu-providers"):
-            if args.values == (["default"] if args.setting == "provider-order" else ["all"]):
+        elif args.setting == "surface":
+            values = config.setdefault("surfaceAppearance", {})
+            if args.value == "standard":
+                values.pop(args.surface, None)
+            else:
+                values[args.surface] = args.value
+        elif args.setting == "menu-token-sections":
+            choices = {"cards", "heatmap", "trend", "models"}
+            selected = choices if args.value == "all" else set(args.value.split(","))
+            if not selected or not selected.issubset(choices):
+                raise ValueError("Choose cards, heatmap, trend, models or all")
+            config["menuBarOptions"] = {**MENU_DEFAULTS, **(config.get("menuBarOptions") or {}),
+                                        "tokenDisplay": {key: key in selected for key in choices}}
+        elif args.setting == "model-columns":
+            fields = args.value.split(",")
+            allowed = {"name", "tokens", "input", "output", "cost", "cacheHit", "cacheMiss", "cacheWrite",
+                       "cacheTokens", "reasoning", "cacheHitRate", "events", "recent"}
+            if fields == ["default"]:
+                config.pop("modelUsageColumns", None)
+            elif set(fields) <= allowed and len(fields) == len(set(fields)):
+                config["modelUsageColumns"] = fields
+            else:
+                raise ValueError("Choose distinct model column names")
+        elif args.setting in ("provider-order", "menu-providers", "menu-custom-order"):
+            if args.values == (["default"] if args.setting != "menu-providers" else ["all"]):
                 identifiers = None
             elif args.setting == "menu-providers" and args.values == ["none"]:
                 identifiers = []
@@ -964,9 +1213,14 @@ def set_preferences(store, args, zh):
                 config["providerOrder"] = identifiers
             else:
                 config["menuBarOptions"] = {**MENU_DEFAULTS, **(config.get("menuBarOptions") or {}),
-                                             "visibleProviders": identifiers}
-        elif args.setting in ("menu-label", "menu-layout", "menu-measure", "menu-order"):
-            key = {"menu-label": "label", "menu-layout": "density", "menu-measure": "measure",
+                                             ("customOrder" if args.setting == "menu-custom-order" else "visibleProviders"): identifiers}
+        elif args.setting == "menu-account-labels":
+            config["menuBarOptions"] = {**MENU_DEFAULTS, **(config.get("menuBarOptions") or {}), "showMultipleAccountLabels": args.value == "on"}
+        elif args.setting == "menu-quota":
+            config["menuBarOptions"] = {**MENU_DEFAULTS, **(config.get("menuBarOptions") or {}),
+                                        "showPlanQuota": args.value == "on"}
+        elif args.setting in ("menu-label", "menu-layout", "menu-tab", "menu-trend", "menu-order"):
+            key = {"menu-label": "label", "menu-layout": "density", "menu-tab": "menuTab", "menu-trend": "tokenTrend",
                    "menu-order": "order"}[args.setting]
             config["menuBarOptions"] = {**MENU_DEFAULTS, **(config.get("menuBarOptions") or {}), key: args.value}
         elif args.setting == "language":
@@ -988,10 +1242,68 @@ def set_preferences(store, args, zh):
     print("设置已保存。" if saved.get("language") == "simplifiedChinese" else "Settings saved.")
 
 
-def print_sources(state, selected, as_json, zh):
-    sources = [value for key, value in state["sources"].items() if not selected or key == selected]
+def manage_source(store, args, zh):
+    action, name, value = args.action, args.tool, args.value
+    if not name or (value is not None and action not in ("hooks", "path", "add", "notify")):
+        raise ValueError("Specify a source and valid arguments (see sources --help)")
+    if action == "notify":
+        extended_hooks.record_hook(name, agent.scan_home(), {**os.environ, "TOKEN_USAGE_DATA_DIR": str(store.root)})
+        return show_json({})
+    if action == "hooks":
+        if value not in ("status", "enable", "disable"):
+            raise ValueError("Choose status, enable or disable")
+        result = extended_hooks.configure(name, value, agent.scan_home(), os.environ,
+            [sys.executable, str(Path(__file__).resolve()), "sources", "notify", name],
+            (store.settings().get("sourceOptions") or {}).get(name, {}).get("path"))
+        return show_json(result) if args.json else print(result.get("message") or result["status"])
+    if action == "path" and value is None:
+        raise ValueError("Specify an absolute path or - to clear the override")
+    if value and value != "-":
+        path = Path(value).expanduser()
+        if not path.is_absolute() or any(ord(char) < 32 for char in value):
+            raise ValueError("Use an absolute source path")
+        value = str(path.resolve())
+    def edit(config):
+        choices = config.setdefault("sourceOptions", {})
+        choice = choices.setdefault(name, {"mode": "automatic"})
+        if action == "remove" and choice.get("mode") != "removed":
+            choice["restoreMode"], choice["mode"] = choice.get("mode", "automatic"), "removed"
+        elif action == "restore" and choice.get("mode") == "removed":
+            choice["mode"] = choice.pop("restoreMode", "automatic")
+        elif action == "add":
+            choice["mode"] = "added"
+            choice.pop("restoreMode", None)
+        if value == "-":
+            choice.pop("path", None)
+        elif value:
+            choice["path"] = value
+    store.mutate("settings.json", DEFAULTS, edit)
+    print("数据源设置已保存。" if zh else "Source preference saved.")
+
+
+def print_sources(state, selected, as_json, zh, store=None, show_all=False, search="", include_removed=True):
+    config = store.settings() if store else {}
+    choices = config.get("sourceOptions") or {}
+    detected = {key for key, row in state["sources"].items() if row.get("detected") or row.get("files") or row.get("events")}
+    detected.update(key for key, row in state.get("accounts", {}).items() if row.get("windows") or row.get("executablePath"))
+    detected.update(row["provider"] for row in state.get("inventory") or [])
+    if store:
+        detected.update(row.get("provider") for row in store.read("usage.json", {}).values())
+    sources = []
+    for key in display_order(config):
+        option = choices.get(key, {})
+        if selected and key != selected:
+            continue
+        if not include_removed and option.get("mode") == "removed":
+            continue
+        if search and search.casefold() not in (key + " " + NAMES[key]).casefold():
+            continue
+        if not show_all and not selected and (option.get("mode") == "removed" or (option.get("mode") != "added" and key not in detected)):
+            continue
+        sources.append({"provider": key, "files": 0, "events": 0, "failures": 0, **state["sources"].get(key, {}),
+                        "detected": key in detected})
     if as_json:
-        return show_json({"sources": sources, "remote": state["remoteStatus"]})
+        return show_json({"sources": sources, "preferences": {item["provider"]: choices.get(item["provider"], {"mode": "automatic"}) for item in sources}, "remote": state["remoteStatus"]})
     for source in sources:
         print(f"{NAMES[source['provider']]} · {source['files']} {'个文件' if zh else 'files'} · "
               f"{source['events']} {'个事件' if zh else 'events'} · {source['failures']} {'项错误' if zh else 'errors'}")
@@ -1005,13 +1317,15 @@ def print_sources(state, selected, as_json, zh):
         print(f"{safe(host)} · {safe(status)}")
 
 
-def account_rows(state, chosen):
+def account_rows(state, chosen, store):
+    active = portable_profiles.registry(store)["active"]
+    selections = state.get("accountSelection") or {}
     values = []
-    for name in PROVIDERS:
+    for name in QUOTA_PROVIDERS:
         if chosen and name != chosen:
             continue
-        existing = state["accounts"].get(name, {})
-        row = {"provider": name, "windows": [], **existing}
+        existing = state["accounts"].get(name) if active.get(name) == selections.get(name) else None
+        row = {"provider": name, "windows": [], **(existing or {"message": "Account quota has not been checked."})}
         row["executablePath"] = accounts.find_executable(name)
         if row.get("checkedAt") is not None:
             row["checkedAt"] = read_storage_date(row["checkedAt"])
@@ -1021,6 +1335,14 @@ def account_rows(state, chosen):
     return values
 
 
+def plan_allowance(config, entries):
+    rows = {row["provider"]: row for row in entries if row.get("windows") and polling_for(config, row["provider"]).get("quotaSeconds")}
+    return [{"provider": name, "planName": row.get("planName"), "checkedAt": row.get("checkedAt"),
+             "windows": [{**window, "remainingPercent": 100 - min(100, max(0, window["usedPercent"]))}
+                         for window in row["windows"]]}
+            for name in display_order(config) if (row := rows.get(name)) is not None]
+
+
 def print_accounts(values, as_json, zh=False):
     if as_json:
         return show_json(values)
@@ -1028,6 +1350,8 @@ def print_accounts(values, as_json, zh=False):
         "Five-hour limit": "5 小时上限", "Weekly limit": "每周上限", "Monthly limit": "每月上限",
         "Monthly membership credits": "每月会员共享额度",
         "Account subscription quota is unavailable for this API or cloud credential.": "此 API 或云端凭证无法读取账户订阅配额。",
+        "The selected account configuration is unavailable.": "无法读取所选账户的配置。",
+        "Account quota has not been checked.": "尚未检测账户配额。",
         "Kimi Open Platform is billed separately. Select Kimi Code API key in subscription settings to check membership quota.":
             "Kimi 开放平台单独计费。如需查询会员配额，请在订阅设置中选择 Kimi Code API 密钥。",
         "Kimi Code quota requires a Kimi Code Console API key. Open Platform keys are billed separately.":
@@ -1045,7 +1369,16 @@ def print_accounts(values, as_json, zh=False):
         if row.get("executablePath"):
             print("  " + safe(row["executablePath"]))
         for window in row["windows"]:
-            print(f"  {safe(labels.get(window['name'], window['name']))} · {window['usedPercent']:.2f}% · {window.get('resetsAt') or '—'}")
+            remaining = 100 - min(100, max(0, window["usedPercent"]))
+            detail = [safe(labels.get(window["name"], window["name"])),
+                      f"{remaining:.2f}% " + ("剩余" if zh else "remaining"),
+                      f"{window['usedPercent']:.2f}% " + ("已用" if zh else "used")]
+            if window.get("remainingAmount") is not None:
+                detail.append(f"{window['remainingAmount']:g} {safe(window.get('unit') or '')}".strip()
+                              + (" 剩余" if zh else " remaining"))
+            if window.get("resetsAt"):
+                detail.append(("重置 " if zh else "resets ") + window["resetsAt"])
+            print("  " + " · ".join(detail))
         if row.get("message"):
             print("  " + safe(labels.get(row["message"], row["message"])))
 
@@ -1264,10 +1597,12 @@ def run(root, store, args):
                                                          os.environ.get("LANG", "").lower().startswith("zh_cn"))
     collector = Collector(store)
     command = args.command
+    if command == "sources" and args.action:
+        return manage_source(store, args, zh)
     if command in ("account", "plan"):
         def check_quota(provider_id, output_json):
             state = collector.tick(selector=provider_id, mode="quota", force=True)
-            print_accounts(account_rows(state, provider_id), output_json, zh)
+            print_accounts(account_rows(state, provider_id, store), output_json, zh)
 
         return portable_profiles.run(args, store, Store(store.root / "Credentials"), zh, check_quota=check_quota)
     if command == "version":
@@ -1296,28 +1631,29 @@ def run(root, store, args):
                 print("已关闭 Cursor 桌面端采集。" if zh else "Cursor desktop capture is disabled.")
     elif command == "refresh":
         state = collector.tick(selector=args.provider, mode="all", force=True, refresh_pricing=False)
-        entries = [row for row in records(store) if args.provider is None or row["provider"] == args.provider]
+        visible = overview_providers(config, args.provider)
+        entries = [row for row in records(store) if row["provider"] in visible]
         report = build_report("overview", entries, store.read("prices.json", {}), display_order(config))
-        quotas = account_rows(state, args.provider)
+        quotas = [row for row in account_rows(state, args.provider, store) if row["provider"] in visible]
         if args.json:
-            sources = [source for name, source in state["sources"].items() if args.provider is None or name == args.provider]
-            return show_json({**report, "sources": sources, "accounts": quotas, "remote": state["remoteStatus"]})
+            sources = [source for name, source in state["sources"].items() if name in visible]
+            return show_json({**report, "planQuota": plan_allowance(config, quotas), "sources": sources, "accounts": quotas, "remote": state["remoteStatus"]})
         print_report("overview", report, zh)
         print("数据源" if zh else "Usage sources")
-        print_sources(state, args.provider, False, zh)
+        print_sources(state, args.provider, False, zh, store=store, include_removed=False)
         print("账户配额" if zh else "Account quota")
         print_accounts(quotas, False, zh)
     elif command in ("overview", "sessions", "models", "scan", "watch", "sources", "accounts", "export"):
-        mode = "quota" if command == "accounts" else "all" if command in ("scan", "watch") else "usage"
+        mode = "quota" if command == "accounts" else "all" if command in ("overview", "scan", "watch") else "usage"
         while True:
             state = store.observations() if args.cached else collector.tick(
                 selector=args.provider, mode=mode, force=command in ("scan", "sources", "accounts"))
             if command == "sources":
-                return print_sources(state, args.provider, args.json, zh)
+                return print_sources(state, args.provider, args.json, zh, store, args.all, args.search)
             if command == "accounts":
-                return print_accounts(account_rows(state, args.provider), args.json, zh)
+                return print_accounts(account_rows(state, args.provider, store), args.json, zh)
             inventory = []
-            if command == "sessions":
+            if command == "sessions" or args.session:
                 for stored in state.get("inventory") or []:
                     row = {key: value for key, value in stored.items() if value is not None}
                     if row.get("provider") in PROVIDERS and isinstance(row.get("conversationID"), str):
@@ -1328,6 +1664,11 @@ def run(root, store, args):
             metadata = {conversation_key(row): {key: row[key] for key in ("title", "project", "source") if key in row}
                         for row in inventory}
             stored = records(store)
+            is_overview = command in ("overview", "scan", "watch")
+            if is_overview:
+                config = store.settings()
+                visible = overview_providers(config, args.provider)
+                stored = [row for row in stored if row["provider"] in visible]
             family = conversation_hierarchy(stored, inventory)[1] if args.session else None
             rows = list(select(({**metadata.get(conversation_key(row), {}), **row} for row in stored), args, family))
             if command == "export":
@@ -1336,26 +1677,20 @@ def run(root, store, args):
                 Path(args.file).write_text(json.dumps(rows, ensure_ascii=True, indent=2) + "\n", encoding="utf-8")
                 print(f"{len(rows)} {'条用量记录已导出' if zh else 'usage records exported'}")
                 return
-            if args.model:
-                inventory = []
-            else:
-                indexed = {conversation_key(row): row for row in inventory}
-                inventory = list(select(inventory, args, family))
-                included = {conversation_key(row) for row in inventory}
-                for entry in inventory:
-                    parent = entry.get("parentConversationID")
-                    key = (entry["provider"], parent, entry.get("origin", ""))
-                    if parent and key in indexed and key not in included:
-                        inventory.append(indexed[key])
-                        included.add(key)
-            report = build_report(command, rows, store.read("prices.json", {}), display_order(config), inventory)
+            # Keep ancestors for grouping even if the query selected only a child's model or date.
+            report = build_report(command, rows, store.read("prices.json", {}), display_order(config), inventory,
+                                  getattr(args, "sort", "tokens"), getattr(args, "ascending", None))
+            if is_overview:
+                quotas = [row for row in account_rows(state, args.provider, store) if row["provider"] in visible]
+                report["planQuota"] = plan_allowance(config, quotas)
             if command == "watch":
-                report["accounts"] = account_rows(state, args.provider)
+                report["accounts"] = quotas
                 report["remote"] = state["remoteStatus"]
             if args.json:
                 show_json(report, compact=command == "watch")
             else:
-                print_report(command if command in ("sessions", "models") else "overview", report, zh)
+                print_report(command if command in ("sessions", "models") else "overview", report, zh,
+                             model_columns=config.get("modelUsageColumns"))
             if command != "watch":
                 break
             time.sleep(args.every)
@@ -1429,6 +1764,7 @@ def run(root, store, args):
 
 
 def main():
+    agent.require_supported_mac()
     parser = argument_parser()
     args = sys.argv[1:] or ["overview"]
     if args[0] in {"--provider", "--days", "--model", "--search", "--session", "--json", "--cached"}:

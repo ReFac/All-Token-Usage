@@ -105,7 +105,7 @@ def record(provider, conversation, event, counts, *, model=None, time=None, titl
 
 @contextlib.contextmanager
 def line_stream(path):
-    if path.suffix != ".zst":
+    if path.suffix not in (".zst", ".zstd"):
         with path.open("rb") as stream:
             yield stream
         return
@@ -307,6 +307,19 @@ def kimi_legacy(path):
 
 
 def kimi_sources():
+    override = scan_env().get("TOKEN_USAGE_KIMI_SOURCE_PATH")
+    if override:
+        root = Path(override).resolve()
+        if root.is_file():
+            paths = (root,) if root.name == "wire.jsonl" else ()
+        elif root.is_dir():
+            candidates = (root / "sessions", root / ".kimi-code" / "sessions", root / ".kimi" / "sessions")
+            selected = [path for path in candidates if path.is_dir()] or [root]
+            paths = sorted({file.resolve() for path in selected for file in path.rglob("wire.jsonl") if file.is_file()})
+        else:
+            paths = ()
+        yield from ((path, kimi_current if path.parent.parent.name == "agents" else kimi_legacy) for path in paths)
+        return
     current = directory(".kimi-code", "KIMI_CODE_HOME") / "sessions"
     legacy = directory(".kimi", "KIMI_SHARE_DIR") / "sessions"
     for path in sorted(current.glob("*/*/agents/*/wire.jsonl")):
@@ -1354,11 +1367,15 @@ def antigravity_file(path):
 
 
 def antigravity_sources():
-    roots = tuple(dict.fromkeys((
+    t3 = directory(".t3", "TOKENTRACKER_T3_HOME") / "userdata" / "providers" / "antigravity"
+    profiles = (p for p in sorted(t3.glob("*/antigravity-acp")) if p.is_dir())
+    standards = (
         directory(".gemini/antigravity-cli", "ANTIGRAVITY_CLI_DIR"),
         scan_home() / ".gemini" / "antigravity",
         scan_home() / ".gemini" / "antigravity-ide",
-    )))
+        scan_home() / ".gemini" / "antigravity-insiders",
+    )
+    roots = tuple(dict.fromkeys(root.resolve() for root in (*standards, *profiles) if root.is_dir()))
     summaries = antigravity_summaries(roots)
 
     def read_database(path):
@@ -1367,17 +1384,20 @@ def antigravity_sources():
     def read_transcript(path):
         return antigravity_labeled(antigravity_transcript(path), summaries)
 
-    for root in sorted(roots):
-        for path in sorted((root / "conversations").rglob("*.db")):
-            if path.is_file():
-                yield path, read_database
-    for root in sorted(roots):
+    databases = {path.resolve() for root in roots for path in (root / "conversations").rglob("*")
+                 if path.suffix.lower() == ".db" and path.is_file()}
+    for path in sorted(databases):
+        yield path, read_database
+    transcripts = set()
+    for root in roots:
         for session in sorted((root / "brain").glob("*")):
             logs = session / ".system_generated" / "logs"
             for name in ("transcript.jsonl", "transcript_full.jsonl"):
                 path = logs / name
                 if path.is_file():
-                    yield path, read_transcript
+                    transcripts.add(path.resolve())
+    for path in sorted(transcripts):
+        yield path, read_transcript
 
 
 SOURCES = {
@@ -1394,7 +1414,26 @@ SOURCES = {
 }
 
 
-def scan(provider, status=None, environment=None):
+def scan(provider, status=None, environment=None, override=None):
+    import extended_scan
+    if provider in extended_scan.TOOLS:
+        env = environment if environment is not None else scan_env()
+        home = Path(env.get("USERPROFILE" if os.name == "nt" else "HOME") or scan_home())
+        item = extended_scan.batch({"home": str(home), "environment": env, "sources": [{"id": provider, "path": override}]})[provider]
+        rows = item.pop("records")
+        if status is not None:
+            status[provider] = {**item, "events": len(rows)}
+        elif item["failures"] and not rows:
+            raise ValueError(item.get("note") or "The configured usage source could not be read")
+        return rows
+    if override:
+        variable = {"codex": "CODEX_HOME", "claude": "CLAUDE_CONFIG_DIR", "cursor": "CURSOR_USER_DATA_DIR", "grok": "GROK_HOME",
+                    "antigravity": "ANTIGRAVITY_CLI_DIR", "opencode": "OPENCODE_DB", "kimi": "TOKEN_USAGE_KIMI_SOURCE_PATH", "zcode": "ZCODE_SESSION_DB_PATH"}.get(provider)
+        if variable:
+            environment = {**(environment or scan_env()), variable: override}
+    if provider is None:
+        return [event for name in dict.fromkeys([*SOURCES, *sorted(extended_scan.TOOLS)])
+                for event in scan(name, status=status, environment=environment)]
     if environment is not None:
         scope = SCAN_ENVIRONMENT.set(environment)
         try:
@@ -1477,15 +1516,43 @@ def scan(provider, status=None, environment=None):
     return list(result.values())
 
 
+def require_supported_mac():
+    if sys.platform == "darwin":
+        import platform
+        release = platform.mac_ver()[0].split(".")[0]
+        if platform.machine() != "arm64" or not release.isdigit() or int(release) < 26:
+            raise SystemExit("The Mac edition requires Apple Silicon and macOS 26 or later.")
+
+
 def main():
+    require_supported_mac()
     parser = argparse.ArgumentParser(prog="token-usage-agent")
     commands = parser.add_subparsers(dest="command", required=True)
     scan_command = commands.add_parser("scan", help="Emit available local usage records as a JSON array")
-    scan_command.add_argument("--provider", choices=sorted(SOURCES))
+    import extended_scan
+    tools = sorted(set(SOURCES) | extended_scan.TOOLS)
+    scan_command.add_argument("--provider", choices=tools)
+    batch = commands.add_parser("batch", help="Collect several tools in one SSH request")
+    batch.add_argument("providers", nargs="+", choices=tools)
     inventory = commands.add_parser("inventory", help="Emit available Cursor IDE conversation metadata as a JSON array")
     inventory.add_argument("--provider", choices=("cursor",), default="cursor")
     args = parser.parse_args()
-    if args.command == "inventory":
+    if args.command == "batch":
+        rows = {}
+        try:
+            from token_usage import Store, data_root
+            preferences = Store(data_root()).settings().get("sourceOptions") or {}
+        except OSError:
+            preferences = {}
+        for name in dict.fromkeys(args.providers):
+            option = preferences.get(name, {})
+            readings = {}
+            try:
+                events = [] if option.get("mode") == "removed" else scan(name, status=readings, override=option.get("path"))
+                rows[name] = {"records": events, "failures": readings.get(name, {}).get("failures", 0)}
+            except (OSError, ValueError):
+                rows[name] = {"records": [], "failures": 1}
+    elif args.command == "inventory":
         rows, status = scan_cursor_ide()
         if status["failures"]:
             raise SystemExit(1)

@@ -94,6 +94,16 @@ private struct GeneralSettings: View {
                     Text(l.text("Dark", "深色")).tag(DisplayTheme.dark)
                 }
                 .frame(maxWidth: 250)
+                ForEach(UsageSurface.allCases) { surface in
+                    Picker(surfaceTitle(surface), selection: Binding(
+                        get: { model.settings.appearance(for: surface) },
+                        set: { value in model.modifySettings { $0.setAppearance(value, for: surface) } }
+                    )) {
+                        Text(l.text("Standard", "标准")).tag(SurfaceAppearance.standard)
+                        Text(l.text("Liquid Glass", "液态玻璃")).tag(SurfaceAppearance.glass)
+                    }
+                    .frame(maxWidth: 330)
+                }
                 Picker(l.text("Provider icons", "服务商图标"), selection: setting(\.providerLogoStyle)) {
                     Text(l.text("Official logos", "官方标志")).tag(ProviderLogoStyle.official)
                     Text(l.text("Monochrome", "单色")).tag(ProviderLogoStyle.monochrome)
@@ -153,6 +163,14 @@ private struct GeneralSettings: View {
             .dashboardPanel()
         }
         .onAppear { feed = model.settings.updateManifestURL?.absoluteString ?? "" }
+    }
+
+    private func surfaceTitle(_ surface: UsageSurface) -> String {
+        switch surface {
+        case .app: l.text("App material", "主窗口材质")
+        case .menu: l.text("Menu bar material", "菜单栏材质")
+        case .widgets: l.text("Widget material", "小组件材质")
+        }
     }
 
     private func setting<Value>(_ path: WritableKeyPath<AppSettings, Value>) -> Binding<Value> {

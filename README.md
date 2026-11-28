@@ -65,11 +65,36 @@ token-usage remote scan
 
 Remote records keep their machine identity. [Portable and SSH installation](remote/README.md)
 
+## Menu, widgets and models
+
+Choose **Plans** or **Tokens** at the top of the menu. Plans shows tracked accounts and reset times. The status label can show today's or lifetime estimated cost. Tokens displays configurable summaries, a calendar, a trend curve and the model breakdown. Hover over a calendar cell to see the date and exact reported tokens. Drag to reorder providers in the menu under Custom order. Sources and Overview share a separate order.
+
+In **Models → Columns**, choose any of the available token, cache, cost and activity columns. Click the same heading three times to cycle through descending, ascending and the original order. Use **Period → Custom** to set an exact interval.
+
+In **Settings → Appearance**, choose the material independently for the window, menu and widgets. Right-click the Mac desktop and select **Edit Widgets → CLIs Token Usage** to add Token Totals, Activity Calendar, Usage Overview, Top Models or Account Quota. Right-click an added widget to edit its options. WidgetKit schedules refreshes from the app’s last local reading.
+
+**Sources** shows detected tools and manual additions. Enable the full catalog to search all 51 entries. Remove and restore actions remember your choice. Use a path override to read a supported alternate installation. [Supported tools, input formats and limits](remote/SOURCE_FORMATS.md)
+
+```sh
+token-usage sources --all --search kiro --cached
+token-usage sources add hermes /absolute/path/to/state.db
+token-usage sources remove hermes
+token-usage sources restore hermes
+token-usage models --from 2026-10-01 --until 2026-11-01 --sort cacheHitRate --descending
+token-usage settings model-columns name,input,cacheHitRate,cost
+token-usage settings surface menu glass
+token-usage settings menu-tab tokens
+token-usage settings menu-token-sections cards,heatmap,trend,models
+token-usage account quotas codex --cached
+```
+
+An eligible Codex account can redeem a banked reset with `token-usage account reset codex default` or the Plans menu. Both interfaces ask for two confirmations. The official CLI reports eligibility and the current number of credits. [Codex reset details](https://help.openai.com/en/articles/20001498-how-resets-work-in-codex)
+
 ## Usage sources
 
 - **Codex** reads session rollouts and archived transcripts, including Zstandard archives. **Claude Code** reads project transcripts and deduplicates repeated assistant message usage.
 - **Grok** reads Grok Build CLI usage ledgers and legacy CLI session updates. **Antigravity** reads conversation databases and transcripts from the desktop app, CLI, and IDE. Legacy encrypted conversations without a transcript do not expose token counts.
-- **OpenCode** reads V1 and V2 SQLite and legacy JSON history, with message deduplication across format migrations. **ZCode** reads local SQLite usage and retained request logs. **Kimi CLI** reads session wire logs. Older Kimi versions may report counts without a model ID.
+- **OpenCode** reads V1 and V2 SQLite and legacy JSON history, with message deduplication across format migrations. **ZCode** reads local SQLite usage and retained request logs. **KIMI** reads session wire logs. Older Kimi versions may report counts without a model ID.
 - **Cursor** indexes locally saved IDE conversations, including archived conversations, and reads desktop and CLI token telemetry when Cursor reports it. Cursor account usage is also available as a day/model breakdown after authorization. Capture headless CLI results or import Cursor Enterprise telemetry for exact per-conversation usage when native history lacks counts. [Cursor usage guide](docs/cursor-usage.md)
 
 ```sh
@@ -81,15 +106,15 @@ You can import structured Cursor or Grok reports from the app or with `token-usa
 
 ## Dashboard and account quotas
 
-Overall shows token activity, composition, provider cards, and costs by model. The model list starts with the three most recently used models. Expand it to see the rest. Select a CLI in the Overview toolbar to see its cache hit rate, hourly usage, and costs. Switch the chart to Day for daily totals. Click the Input, Output, Cache, or Reasoning legend buttons to show or hide those series.
+Overall and individual CLI overviews show token activity, cache hit rate, estimated costs by model, and the remaining allowance for tracked local plans. Model costs start with the three most recently used models. Expand the list to see the rest. In Models, sort by tokens, cost, cache hit rate, name, or last use in either direction. In Terminal, use `token-usage models --sort cost --descending`.
 
-Click a date in the activity calendar for its hourly usage and provider totals. Conversation history groups parent sessions and their subagents by project and host. Open a session to inspect member IDs and usage. The recent sessions table shows the last activity, project, model, events, input, output, and total tokens. In Terminal, use `sessions --json` for member IDs and `sessions --session ID` to inspect a session or agent.
+Token charts start with daily totals. Switch to Hour or click a date in the activity calendar to inspect its hourly distribution. Click Input, Output, Cache, or Reasoning to toggle a series. Select a project to open its full conversation history on that host across all dates. Each root conversation appears once and includes the agents with measured token usage. A coordinator can provide the title even when only its children recorded tokens. Open a conversation for agent IDs, model costs, and cache hit rate. Terminal provides the same groups with `sessions --json` and `sessions --session ID`.
 
 The dark theme uses the VS Code Dark Modern palette. **Settings → Appearance** switches the bundled provider logos between original colors and monochrome. The Terminal equivalent is `token-usage settings logo-style official|monochrome`.
 
 Open **Customize layout** in the Overview toolbar or **Settings → Layout**. Turn on the custom layout to show, hide, or reorder sections and choose the column layout and spacing. The all-CLI view and individual CLI views have separate layouts. Turning off customization restores the standard view and keeps your saved layouts.
 
-The menu bar shows account usage in compact or detailed views, with used percentages and reset times by default. Select Remaining to highlight available allowance instead. Expand a provider to see each reported window. Settings lets you change provider order, visible providers, the menu bar label, and the default quota view. Cache hit rate is cached input divided by measured input over requests that report both counts.
+The compact and detailed menu bar views show tracked accounts with a reported quota. Select a provider to open its quota windows on the left and inspect remaining allowance and reset times. Used is highlighted by default. Select Remaining to change the emphasis. **Settings → Menu Bar** controls plan visibility, providers, order, and the status label. To toggle the plan list in Terminal use `token-usage settings menu-quota on|off`. The menu follows the logo style in Appearance. Cache hit rate is the sum of cache hits divided by the sum of inputs for requests reporting both counts.
 
 Counts use reported request telemetry. **Input** includes ordinary input, cache hits, and cache writes. **Cache miss** is input minus cache hits, so it includes any newly written cache tokens. **Cache tokens** combines reported cache reads and writes. **Cache write** and **Reasoning** are component counts. A dash means unavailable and `+` indicates an aggregate with incomplete telemetry.
 

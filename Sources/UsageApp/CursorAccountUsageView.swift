@@ -4,6 +4,7 @@ import UsageCore
 struct CursorAccountUsageView: View {
     let model: UsageAppModel
     let since: Date?
+    var until: Date? = nil
     @State private var expanded = false
     @State private var showCSV = false
 
@@ -14,7 +15,9 @@ struct CursorAccountUsageView: View {
     }
 
     var body: some View {
-        let rows = report?.buckets.filter { bucket in since.map { bucket.day >= $0 } ?? true } ?? []
+        let rows = report?.buckets.filter { bucket in
+            (since.map { bucket.day >= $0 } ?? true) && (until.map { bucket.day.addingTimeInterval(86_400) <= $0 } ?? true)
+        } ?? []
         VStack(alignment: .leading, spacing: 11) {
             HStack(spacing: 8) {
                 ProviderMark(provider: .cursor)
@@ -38,6 +41,10 @@ struct CursorAccountUsageView: View {
                 : l.text("Account-wide billing events from the past 30 days. Daily buckets use UTC and can include events shown in conversations.",
                          "来自最近 30 天的整个账户计费事件。按 UTC 日期汇总，可能包含已在对话中展示的事件。"))
                 .font(.caption).foregroundStyle(.secondary)
+            if until != nil {
+                Text(l.text("Only complete UTC days are included in the selected range.", "所选范围仅包含完整的 UTC 日期。"))
+                    .font(.caption).foregroundStyle(.secondary)
+            }
             if report?.importedFromCSV != true, let message = model.snapshot.cursorAccountUsageMessage {
                 Text(localizedMessage(message)).font(.caption).foregroundStyle(.secondary)
             }

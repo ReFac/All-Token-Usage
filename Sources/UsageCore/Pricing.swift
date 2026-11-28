@@ -82,6 +82,7 @@ public struct PricingCatalog: Codable, Equatable, Sendable {
     }
 
     func estimate(_ record: UsageRecord) -> Decimal? {
+        if let amount = record.reportedCostUSD { return amount }
         guard let model = record.model, let input = record.tokens.input else { return nil }
         let key = ModelKey(model: model, vendor: record.modelVendor, provider: record.provider)
         return rates(for: key).first { $0.minimumInput <= input }?.estimate(record)

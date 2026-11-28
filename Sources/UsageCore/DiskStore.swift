@@ -6,7 +6,7 @@ struct DiskStore: Sendable {
 
     init(paths: AppPaths) { self.paths = paths }
 
-    struct FileRevision: Equatable, Sendable {
+    struct FileRevision: Hashable, Sendable {
         let device: dev_t
         let inode: ino_t
         let size: off_t

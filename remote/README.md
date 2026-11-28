@@ -23,3 +23,7 @@ token-usage remote scan --provider codex
 ```
 
 For a manually installed collector, `ssh build-host token-usage-agent scan --provider codex` returns normalized JSON. Make sure its launcher directory is on the non-interactive SSH PATH. Set the optional `TOKEN_USAGE_SSH_CONFIG` environment variable to an absolute path to use a separate OpenSSH configuration.
+
+## Sources and display preferences
+
+Run `token-usage sources --all --search NAME` to search the catalog. Use `sources add ID [PATH]`, `sources remove ID` and `sources restore ID` to edit the shared selection. Model reports accept `--from` and `--until` as local dates or timestamps with offsets. Run `token-usage settings --help` for surface, menu, display columns and polling settings. [Collection formats and limitations](SOURCE_FORMATS.md)
