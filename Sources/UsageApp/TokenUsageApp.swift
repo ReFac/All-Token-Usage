@@ -427,8 +427,11 @@ final class UsageAppModel {
                 }
             } catch {
                 if revision == settingsRevision {
-                    settings = (try? await engine.load())?.settings ?? delta.previous
-                    updateDock()
+                    let saved = (try? await engine.loadSettings()) ?? delta.previous
+                    if revision == settingsRevision {
+                        settings = saved
+                        updateDock()
+                    }
                 }
                 actionMessage = language.text("Could not save settings.", "无法保存设置。")
             }
