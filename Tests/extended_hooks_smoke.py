@@ -20,9 +20,11 @@ def run():
         env = {"TOKEN_USAGE_DATA_DIR": str(home / "usage store")}
         launcher_file = home / "launcher's script.py"
         launcher_file.write_text(
-            "from pathlib import Path\nimport sys\n"
+            "from pathlib import Path\nimport sys\nimport time\n"
             f"sys.path.insert(0, {str(Path(hooks.__file__).parent)!r})\n"
             "from extended_hooks import record_hook\n"
+            "if sys.argv[3] in ('openclaw', 'opencode', 'omp'):\n"
+            "    time.sleep(0.2)\n"
             f"record_hook(sys.argv[3], Path({str(home)!r}), {env!r})\n"
             "print('{}')\n", encoding="utf-8",
         )
@@ -150,6 +152,13 @@ def run():
         opencode = Path(configure("opencode", "enable")["path"])
         omp = Path(configure("omp", "enable")["path"])
 
+        for source, path in (("openclaw", claw_folder / "index.js"), ("opencode", opencode), ("omp", omp)):
+            previous = hooks._plugin(source, launcher(source), legacy=True)
+            path.write_bytes(previous)
+            assert configure(source, "status")["enabled"], source
+            assert configure(source, "enable")["enabled"], source
+            assert path.read_bytes() != previous
+
         node = shutil.which("node")
         if node:
             for source, path, handler in (
@@ -165,11 +174,12 @@ def run():
                 subprocess.run([node, "--input-type=module", "-e",
                                 f"import plugin from {json.dumps(module.as_uri())};\n{handler}"],
                                check=True, capture_output=True)
-                for _ in range(50):
-                    if stamp(source).is_file():
-                        break
+                signal = stamp(source)
+                deadline = time.monotonic() + 5
+                while not signal.is_file() and time.monotonic() < deadline:
                     time.sleep(0.025)
-                assert stamp(source).read_bytes() == b""
+                assert signal.is_file(), f"{source} hook did not signal after the Node host exited"
+                assert signal.read_bytes() == b""
 
         omp.write_text("// edited app extension", encoding="utf-8")
         assert configure("omp", "disable")["status"] == "conflict"

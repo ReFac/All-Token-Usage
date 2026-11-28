@@ -11,8 +11,10 @@ mkdir -p "$plugin/Contents/MacOS" "$resources" "$metadata"
 
 host_info="$app/Contents/Info.plist"
 extension_info="$plugin/Contents/Info.plist"
+widget_id="$(plutil -extract CFBundleIdentifier raw "$host_info").widgets"
+executable="$plugin/Contents/MacOS/UsageWidgets"
 cp Packaging/Widgets-Info.plist "$extension_info"
-/usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier $(plutil -extract CFBundleIdentifier raw "$host_info").widgets" "$extension_info"
+/usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier $widget_id" "$extension_info"
 /usr/libexec/PlistBuddy -c "Add :CFBundleShortVersionString string $(plutil -extract CFBundleShortVersionString raw "$host_info")" "$extension_info"
 /usr/libexec/PlistBuddy -c "Add :CFBundleVersion string $(plutil -extract CFBundleVersion raw "$host_info")" "$extension_info"
 cp -R Sources/UsageWidgets/Resources/. "$resources/"
@@ -27,13 +29,18 @@ cat > "$metadata/protocols.json" <<'PROTOCOLS'
 ["AppIntent", "WidgetConfigurationIntent", "AppEnum", "AppEntity", "EntityQuery", "EntityStringQuery"]
 PROTOCOLS
 
-xcrun --sdk macosx swiftc -swift-version 6 -module-name UsageWidgets -parse-as-library \
-    -sdk "$sdk" -target arm64-apple-macos26.0 -application-extension -O -whole-module-optimization \
-    -const-gather-protocols-list "$metadata/protocols.json" \
+# Extract constants in the frontend so the build also works with Xcode 26's Swift driver.
+xcrun --sdk macosx swiftc -frontend -c -swift-version 6 -module-name UsageWidgets -parse-as-library \
+    -sdk "$sdk" -target arm64-apple-macos26.0 -application-extension -O \
+    -const-gather-protocols-file "$metadata/protocols.json" \
     -emit-const-values-path "$metadata/UsageWidgets.swiftconstvalues" \
-    -o "$plugin/Contents/MacOS/UsageWidgets" "${sources[@]}"
+    -o "$metadata/UsageWidgets.o" "${sources[@]}"
+test -s "$metadata/UsageWidgets.swiftconstvalues"
+xcrun --sdk macosx swiftc -sdk "$sdk" -target arm64-apple-macos26.0 -application-extension \
+    -o "$executable" "$metadata/UsageWidgets.o"
 xcrun appintentsmetadataprocessor --force --output "$resources" --module-name UsageWidgets \
     --toolchain-dir "$toolchain" --sdk-root "$sdk" --xcode-version "$xcode_version" \
     --platform-family macOS --deployment-target 26.0 --target-triple arm64-apple-macos26.0 \
+    --bundle-identifier "$widget_id" --binary-file "$executable" --compile-time-extraction \
     --source-file-list "$metadata/sources" --swift-const-vals-list "$metadata/constants"
 test -s "$resources/Metadata.appintents/extract.actionsdata"

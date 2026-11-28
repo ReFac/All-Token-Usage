@@ -351,8 +351,10 @@ def _toml_hook(name, path, action, old_argv, argv, receipt):
     return action == "enable", None, [(path, original, result if result or receipt.get("hadConfig") else None)]
 
 
-def _js_runner(argv):
+def _js_runner(argv, *, legacy=False):
     command = json.dumps(argv, ensure_ascii=True)
+    # On Windows libuv's non-detached job exits with the Node host, even when the child is unreferenced.
+    detach = "" if legacy else ", detached: globalThis.process.platform === 'win32'"
     return f"""import {{ spawn }} from 'node:child_process';
 const [executable, ...args] = {command};
 let lastSignal = 0;
@@ -361,7 +363,7 @@ function signal() {{
   if (now - lastSignal < 2500) return;
   lastSignal = now;
   try {{
-    const process = spawn(executable, args, {{ stdio: 'ignore', windowsHide: true }});
+    const process = spawn(executable, args, {{ stdio: 'ignore', windowsHide: true{detach} }});
     process.on('error', () => {{}});
     process.unref();
   }} catch {{}}
@@ -369,8 +371,8 @@ function signal() {{
 """
 
 
-def _plugin(name, launcher):
-    js = f"// {MARKER}\n" + _js_runner(launcher)
+def _plugin(name, launcher, *, legacy=False):
+    js = f"// {MARKER}\n" + _js_runner(launcher, legacy=legacy)
     if name == "omp":
         js += """export default function usage(pi) {
   pi.on('turn_end', signal);
@@ -398,13 +400,13 @@ export default { id: 'clis-token-usage', server, setup: async () => {} };
 
 
 def _standalone(name, path, action, old_argv, argv, receipt):
-    def content(command):
+    def content(command, *, legacy=False):
         if name == "grok":
             return _dump({"hooks": {"SessionEnd": [_group(name, command)]}})
-        return _plugin(name, command)
+        return _plugin(name, command, legacy=legacy)
 
     original = _read(path)
-    if original is not None and (old_argv is None or original != content(old_argv)):
+    if original is not None and (old_argv is None or original not in (content(old_argv), content(old_argv, legacy=True))):
         raise HookConflict("A file already occupies this hook path or the installed hook was modified.")
     if name == "omp" and action != "disable" and original is None:
         candidates = ("tokentracker-notify.ts", "tokentracker-notify.js", f"{PLUGIN_ID}-notify.js")
@@ -451,14 +453,14 @@ def _openclaw(path, action, old_argv, argv, receipt):
         warning = "OpenClaw's allowlist omits this hook. Passive collection remains available."
     plans = []
     for filename, before, after in (
-        ("openclaw.plugin.json", manifest, manifest),
-        ("package.json", package, package),
-        ("index.js", _plugin("openclaw", old_argv) if installed else None,
+        ("openclaw.plugin.json", (manifest,), manifest),
+        ("package.json", (package,), package),
+        ("index.js", (_plugin("openclaw", old_argv), _plugin("openclaw", old_argv, legacy=True)) if installed else (),
          _plugin("openclaw", argv) if argv else None),
     ):
         file = folder / filename
         old = _read(file)
-        if old is not None and (not installed or old != before):
+        if old is not None and (not installed or old not in before):
             raise HookConflict("An OpenClaw plugin file is unmanaged or was modified.")
         plans.append((file, old, after if action == "enable" else None))
     complete = installed and all(old is not None for _, old, _ in plans) and PLUGIN_ID in entries and location in paths
