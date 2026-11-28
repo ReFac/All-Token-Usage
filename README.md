@@ -73,6 +73,8 @@ In **Models → Columns**, choose any of the available token, cache, cost and ac
 
 In **Settings → Appearance**, choose the material independently for the window, menu and widgets. Right-click the Mac desktop and select **Edit Widgets → CLIs Token Usage** to add Token Totals, Activity Calendar, Usage Overview, Top Models or Account Quota. Right-click an added widget to edit its options. WidgetKit schedules refreshes from the app’s last local reading.
 
+The v1.5.0 release uses ad hoc macOS signing. The system registered the widget extension during testing, but its five layouts have not been verified in the desktop gallery. On systems that omit the extension from the gallery, a Developer ID–signed build is needed for further verification.
+
 **Sources** shows detected tools and manual additions. Enable the full catalog to search all 51 entries. Remove and restore actions remember your choice. Use a path override to read a supported alternate installation. [Supported tools, input formats and limits](remote/SOURCE_FORMATS.md)
 
 ```sh
