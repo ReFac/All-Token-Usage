@@ -557,6 +557,8 @@ struct DashboardView: View {
             ProviderCardData(provider: cli, records: grouped[cli, default: []], pricing: model.snapshot.pricing)
         }
         let maximum = sources.map(\.summary.total.sum).max() ?? 0
+        let byProvider = Dictionary(uniqueKeysWithValues: sources.map { ($0.provider, $0) })
+        let peers = sources.map(\.provider)
         return VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .firstTextBaseline) {
                 Text(l.text("CLI providers", "CLI 提供方")).font(.headline)
@@ -565,29 +567,31 @@ struct DashboardView: View {
                 Text(l.text("\(number(available)) with data", "\(number(available)) 个有数据"))
                     .font(.caption).foregroundStyle(.secondary)
             }
-            LazyVGrid(columns: metricColumns(2), spacing: 10) {
-                ForEach(sources) { source in
+            ReorderableProviderCards(model: model, providers: peers, minimumCardWidth: 282) { provider, handle in
+                if let source = byProvider[provider] {
                     VStack(alignment: .leading, spacing: 9) {
                         Button {
-                            provider = source.provider
+                            self.provider = source.provider
                         } label: {
-                            providerCard(source, maximum: maximum)
+                            providerCard(source, maximum: maximum, reservesHandle: peers.count > 1)
                         }
                         .buttonStyle(.plain)
                         .accessibilityHint(l.text("Opens the CLI overview", "打开该 CLI 的概览"))
-                        .contextMenu { ProviderMoveActions(provider: source.provider, peers: usageProviders, model: model) }
+                        .contextMenu { ProviderMoveActions(provider: source.provider, peers: peers, model: model, preserveHidden: true) }
                         if origin.includes(nil) {
                             AccountNamesView(model: model, provider: source.provider)
                         }
                     }
                     .dashboardPanel(inset: 12)
-                    .providerOrderTarget(source.provider, peers: usageProviders, model: model)
+                    .overlay(alignment: .topTrailing) {
+                        if peers.count > 1 { handle.padding(.top, 12).padding(.trailing, 26) }
+                    }
                 }
             }
         }
     }
 
-    private func providerCard(_ source: ProviderCardData, maximum: Int64) -> some View {
+    private func providerCard(_ source: ProviderCardData, maximum: Int64, reservesHandle: Bool) -> some View {
         let cli = source.provider
         let tint = providerColor(cli)
         let hasData = source.hasData
@@ -597,7 +601,7 @@ struct DashboardView: View {
                 ProviderMark(provider: cli)
                 Text(cli.name).font(.headline)
                 Spacer(minLength: 4)
-                providerOrderGrip(cli, language: l)
+                if reservesHandle { Color.clear.frame(width: 28, height: 26).accessibilityHidden(true) }
                 Image(systemName: "chevron.right").font(.caption2.weight(.semibold)).foregroundStyle(.tertiary)
             }
             HStack(spacing: 7) {
