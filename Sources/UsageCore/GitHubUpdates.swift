@@ -1,0 +1,282 @@
+import AppKit
+import CryptoKit
+import Darwin
+import Foundation
+
+public enum GitHubUpdates {
+    public static let releasesURL = URL(string: "https://github.com/ReFac/Clis-Token-Usage/releases")!
+    static let signingPublicKey = "DSSB65hsVNP2FnR26cKjM1pV00EjOKNM0/6hhMoUFzM="
+    private static let repository = "ReFac/Clis-Token-Usage"
+    private static let metadataURL = URL(string: "https://api.github.com/repos/\(repository)/releases/latest")!
+    private static let bundleIdentifier = "io.github.clis-token-usage"
+    private static let appName = "CLIs Token Usage.app"
+    private static let desktopAsset = "Clis-Token-Usage-macOS-arm64.zip"
+    private static let terminalAsset = "Clis-Token-Usage-terminal-macOS-arm64.zip"
+
+    struct Asset: Codable, Sendable {
+        let name: String
+        let size: Int
+        let digest: String?
+        let state: String
+    }
+
+    public enum Installation: String, Sendable { case desktop, terminal }
+
+    public static func check(currentVersion: String = UpdateFeed.version) async throws -> AppUpdate? {
+        var request = URLRequest(url: metadataURL, timeoutInterval: 18)
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+        let (data, response) = try await URLSession.shared.data(for: request, delegate: ReleaseRedirects())
+        guard let http = response as? HTTPURLResponse, http.statusCode == 200,
+              http.url?.host == "api.github.com", data.count <= 1_000_000 else {
+            throw UsageError.operation("The GitHub release could not be checked.")
+        }
+        return try parseRelease(data, currentVersion: currentVersion)
+    }
+
+    static func parseRelease(_ data: Data, currentVersion: String) throws -> AppUpdate? {
+        struct Release: Decodable {
+            let tag_name: String
+            let draft: Bool
+            let prerelease: Bool
+            let body: String?
+            let assets: [Asset]
+        }
+        let release = try JSONDecoder().decode(Release.self, from: data)
+        guard !release.draft, !release.prerelease, release.tag_name.hasPrefix("v") else { return nil }
+        let version = String(release.tag_name.dropFirst())
+        guard let newer = UpdateFeed.isNewer(version, than: currentVersion) else {
+            throw UsageError.invalidData("The GitHub release has an invalid version.")
+        }
+        guard newer else { return nil }
+        return AppUpdate(
+            version: version, url: releasesURL.appending(path: "tag/\(release.tag_name)"),
+            notes: release.body, githubAssets: release.assets
+        )
+    }
+
+    public static func installedDesktop(in paths: AppPaths = AppPaths()) -> URL? {
+        let locations = [
+            URL(filePath: "/Applications", directoryHint: .isDirectory),
+            paths.home.appending(path: "Applications", directoryHint: .isDirectory),
+        ]
+        return locations.map { $0.appending(path: appName, directoryHint: .isDirectory) }
+            .first { (try? desktopVersion(at: $0)) != nil }
+    }
+
+    public static func desktopVersion(at url: URL) throws -> String {
+        let values = try url.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+        guard url.pathExtension == "app", values.isDirectory == true, values.isSymbolicLink != true,
+              let info = try PropertyListSerialization.propertyList(
+                from: Data(contentsOf: url.appending(path: "Contents/Info.plist")), format: nil
+              ) as? [String: Any],
+              info["CFBundleIdentifier"] as? String == bundleIdentifier,
+              info["CFBundlePackageType"] as? String == "APPL",
+              info["CFBundleExecutable"] as? String == "TokenUsage",
+              let version = info["CFBundleShortVersionString"] as? String,
+              UpdateFeed.isNewer(version, than: version) == false else {
+            throw UsageError.invalidData("The application bundle could not be verified.")
+        }
+        return version
+    }
+
+    @MainActor
+    public static func installDesktop(
+        _ update: AppUpdate, at destination: URL, paths: AppPaths = AppPaths(),
+        activate: Bool = true
+    ) async throws {
+        let original = try desktopVersion(at: destination)
+        guard UpdateFeed.isNewer(update.version, than: original) == true else {
+            throw UsageError.operation("This update is already installed.")
+        }
+
+        let staging = try await stage(update, asset: desktopAsset, beside: destination)
+        var discardStaging = true
+        defer { if discardStaging { try? FileManager.default.removeItem(at: staging) } }
+        let replacement = staging.appending(path: appName, directoryHint: .isDirectory)
+        guard try desktopVersion(at: replacement) == update.version else {
+            throw UsageError.invalidData("The signed application version does not match the release.")
+        }
+        try await verifyMachO(replacement.appending(path: "Contents/MacOS/TokenUsage"))
+        try await verifyMachO(replacement.appending(path: "Contents/Resources/token-usage"))
+        try await runTool("/usr/bin/codesign", ["--verify", "--deep", "--strict", replacement.path])
+
+        let lock = try acquireLock(paths)
+        defer { close(lock) }
+        guard try desktopVersion(at: destination) == original else {
+            throw UsageError.operation("Another process updated the application.")
+        }
+        let formerInstances = NSRunningApplication.runningApplications(withBundleIdentifier: bundleIdentifier)
+            .filter { $0.bundleURL?.standardizedFileURL.path == destination.standardizedFileURL.path }
+        try exchange(destination, replacement)
+        do {
+            let configuration = NSWorkspace.OpenConfiguration()
+            configuration.createsNewApplicationInstance = true
+            configuration.addsToRecentItems = false
+            configuration.activates = activate
+            let launched = try await NSWorkspace.shared.openApplication(at: destination, configuration: configuration)
+            try? await Task.sleep(for: .milliseconds(500))
+            guard !launched.isTerminated,
+                  !formerInstances.contains(where: { $0.processIdentifier == launched.processIdentifier }) else {
+                throw UsageError.operation("The new application instance did not start.")
+            }
+            for former in formerInstances where former.processIdentifier != launched.processIdentifier
+                && former.processIdentifier != ProcessInfo.processInfo.processIdentifier {
+                _ = former.terminate()
+            }
+        } catch {
+            do { try exchange(destination, replacement) }
+            catch {
+                discardStaging = false
+                throw UsageError.operation("The previous app could not be restored automatically. It is saved at \(replacement.path).")
+            }
+            throw UsageError.operation("The new app did not relaunch. The previous version was restored.")
+        }
+    }
+
+    public static func installTerminal(_ update: AppUpdate, paths: AppPaths = AppPaths(), current: URL) async throws {
+        let destination = paths.terminalExecutable
+        guard current.standardizedFileURL.path == destination.standardizedFileURL.path else {
+            throw UsageError.operation("Run the installed command at ~/.local/bin/token-usage to update it.")
+        }
+        let original = try Data(contentsOf: destination)
+        let staging = try await stage(update, asset: terminalAsset, beside: destination)
+        defer { try? FileManager.default.removeItem(at: staging) }
+        let executable = staging.appending(path: "token-usage")
+        try await verifyMachO(executable)
+        try await runTool("/usr/bin/codesign", ["--verify", "--strict", executable.path])
+        let actual = try await ProcessCapture.run(executable, arguments: ["--version"], timeout: 10)
+        guard actual.status == 0,
+              String(decoding: actual.output, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+                == "token-usage " + update.version else {
+            throw UsageError.invalidData("The signed Terminal version does not match the release.")
+        }
+        let lock = try acquireLock(paths)
+        defer { close(lock) }
+        guard try Data(contentsOf: destination) == original else {
+            throw UsageError.operation("Another process updated the Terminal command.")
+        }
+        _ = try TerminalInstaller.install(bundled: executable, paths: paths, replacingExecutable: current)
+    }
+
+    static func hasSignedAsset(_ name: String, in assets: [Asset]?) -> Bool {
+        guard let assets else { return false }
+        return asset(named: name, max: 100_000_000, in: assets) != nil
+            && asset(named: name + ".sig", max: 512, in: assets) != nil
+    }
+
+    static func verifySignature(_ payload: Data, using signature: Data, publicKey rawKey: String = signingPublicKey) throws {
+        guard let publicKey = Data(base64Encoded: rawKey),
+              let signatureText = String(data: signature, encoding: .utf8),
+              let decoded = Data(base64Encoded: signatureText.trimmingCharacters(in: .whitespacesAndNewlines)),
+              let key = try? Curve25519.Signing.PublicKey(rawRepresentation: publicKey),
+              key.isValidSignature(decoded, for: payload) else {
+            throw UsageError.invalidData("The release archive signature is invalid.")
+        }
+    }
+
+    private static func stage(_ update: AppUpdate, asset name: String, beside destination: URL) async throws -> URL {
+        guard let assets = update.githubAssets,
+              let archive = asset(named: name, max: 100_000_000, in: assets),
+              let signature = asset(named: name + ".sig", max: 512, in: assets) else {
+            throw UsageError.invalidData("This release does not include a signed update for this edition.")
+        }
+        async let payload = download(archive, version: update.version)
+        async let signatureFile = download(signature, version: update.version)
+        let (contents, signed) = try await (payload, signatureFile)
+        try verifySignature(contents, using: signed)
+
+        let staging = destination.deletingLastPathComponent().appending(path: ".clis-update-" + UUID().uuidString)
+        let manager = FileManager.default
+        try manager.createDirectory(at: staging, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        do {
+            let zip = staging.appending(path: ".payload.zip")
+            try contents.write(to: zip, options: .withoutOverwriting)
+            try await runTool("/usr/bin/ditto", ["-x", "-k", zip.path, staging.path])
+            try manager.removeItem(at: zip)
+            return staging
+        } catch {
+            try? manager.removeItem(at: staging)
+            throw error
+        }
+    }
+
+    private static func asset(named name: String, max: Int, in assets: [Asset]) -> Asset? {
+        let matches = assets.filter { $0.name == name && $0.state == "uploaded" }
+        guard matches.count == 1, let asset = matches.first, (1...max).contains(asset.size),
+              asset.digest?.range(of: #"^sha256:[a-f0-9]{64}$"#, options: .regularExpression) != nil else { return nil }
+        return asset
+    }
+
+    private static func download(_ asset: Asset, version: String) async throws -> Data {
+        let address = releasesURL.appending(path: "download/v\(version)/\(asset.name)")
+        var request = URLRequest(url: address, timeoutInterval: 75)
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        let (file, response) = try await URLSession.shared.download(for: request, delegate: ReleaseRedirects())
+        defer { try? FileManager.default.removeItem(at: file) }
+        guard let http = response as? HTTPURLResponse, http.statusCode == 200,
+              let actualURL = http.url, ReleaseRedirects.allowed(actualURL),
+              try file.resourceValues(forKeys: [.fileSizeKey]).fileSize == asset.size else {
+            throw UsageError.operation("The GitHub release asset could not be downloaded.")
+        }
+        let data = try Data(contentsOf: file, options: .mappedIfSafe)
+        let hash = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+        guard "sha256:" + hash == asset.digest else {
+            throw UsageError.invalidData("The GitHub release asset checksum does not match.")
+        }
+        return data
+    }
+
+    private static func verifyMachO(_ binary: URL) async throws {
+        let values = try binary.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+        guard values.isRegularFile == true, values.isSymbolicLink != true else {
+            throw UsageError.invalidData("The update executable is missing.")
+        }
+        let result = try await ProcessCapture.run(
+            URL(filePath: "/usr/bin/lipo"), arguments: ["-archs", binary.path], timeout: 10
+        )
+        guard result.status == 0,
+              String(decoding: result.output, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines) == "arm64" else {
+            throw UsageError.invalidData("The release executable is not for Apple silicon.")
+        }
+    }
+
+    private static func runTool(_ executable: String, _ arguments: [String]) async throws {
+        let result = try await ProcessCapture.run(URL(filePath: executable), arguments: arguments, timeout: 45)
+        guard result.status == 0 else { throw UsageError.operation("The staged update could not be verified or extracted.") }
+    }
+
+    private static func exchange(_ installed: URL, _ staged: URL) throws {
+        guard renamex_np(installed.path, staged.path, UInt32(RENAME_SWAP)) == 0 else {
+            throw UsageError.operation("The installed application could not be replaced.")
+        }
+    }
+
+    private static func acquireLock(_ paths: AppPaths) throws -> Int32 {
+        try FileManager.default.createDirectory(
+            at: paths.dataDirectory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700]
+        )
+        let descriptor = open(paths.dataDirectory.appending(path: ".update.lock").path,
+                              O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, mode_t(0o600))
+        guard descriptor >= 0 else { throw UsageError.operation("The update lock could not be opened.") }
+        guard flock(descriptor, LOCK_EX | LOCK_NB) == 0 else {
+            close(descriptor)
+            throw UsageError.operation("Another update is in progress.")
+        }
+        return descriptor
+    }
+}
+
+private final class ReleaseRedirects: NSObject, URLSessionTaskDelegate {
+    static func allowed(_ url: URL) -> Bool {
+        url.isHTTPS && ["api.github.com", "github.com", "release-assets.githubusercontent.com",
+                        "objects.githubusercontent.com"].contains(url.host?.lowercased())
+    }
+
+    func urlSession(
+        _ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest, completionHandler: @escaping @Sendable (URLRequest?) -> Void
+    ) {
+        completionHandler(request.url.map(Self.allowed) == true ? request : nil)
+    }
+}

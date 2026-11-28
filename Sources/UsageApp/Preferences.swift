@@ -80,6 +80,15 @@ private struct GeneralSettings: View {
                     Text("简体中文").tag(AppLanguage.simplifiedChinese)
                 }
                 .frame(maxWidth: 250)
+                Picker(l.text("Theme", "主题"), selection: Binding(
+                    get: { model.settings.theme ?? .system },
+                    set: { theme in model.modifySettings { $0.theme = theme } }
+                )) {
+                    Text(l.text("Match macOS", "跟随系统")).tag(DisplayTheme.system)
+                    Text(l.text("Light", "浅色")).tag(DisplayTheme.light)
+                    Text(l.text("Dark", "深色")).tag(DisplayTheme.dark)
+                }
+                .frame(maxWidth: 250)
                 Toggle(l.text("Show menu bar icon", "显示菜单栏图标"), isOn: setting(\.showMenuBar))
                 Toggle(l.text("Show Dock icon", "显示程序坞图标"), isOn: setting(\.showDock))
             }
@@ -102,21 +111,33 @@ private struct GeneralSettings: View {
                     Spacer()
                     Text("v\(UpdateFeed.version)").monospacedDigit().foregroundStyle(.secondary)
                 }
-                HStack {
-                    TextField(l.text("HTTPS update manifest URL", "HTTPS 更新清单网址"), text: $feed)
-                        .onSubmit(saveFeed)
-                    Button(l.text("Save", "保存"), action: saveFeed)
-                        .disabled(feed == (model.settings.updateManifestURL?.absoluteString ?? ""))
-                }
+                Toggle(l.text("Automatically install GitHub updates", "自动安装 GitHub 更新"), isOn: Binding(
+                    get: { model.settings.automaticUpdatesEnabled },
+                    set: { enabled in model.modifySettings { $0.installUpdatesAutomatically = enabled } }
+                ))
                 HStack {
                     Button(l.text("Check for updates", "检查更新")) { model.checkForUpdate() }
-                        .disabled(model.isCheckingUpdate || model.settings.updateManifestURL == nil)
-                    if model.isCheckingUpdate { ProgressView().controlSize(.small) }
+                        .disabled(model.isCheckingUpdate || model.isInstallingUpdate)
+                    Link(l.text("GitHub Releases", "GitHub 发行页"), destination: GitHubUpdates.releasesURL)
+                    if model.isCheckingUpdate || model.isInstallingUpdate { ProgressView().controlSize(.small) }
                     if let message = model.updateMessage { Text(message).font(.caption).foregroundStyle(.secondary) }
                 }
                 if let release = model.availableUpdate {
-                    Link(l.text("Download version", "下载版本") + " " + release.version, destination: release.url)
-                    if let notes = release.notes { Text(notes).font(.caption).foregroundStyle(.secondary).textSelection(.enabled) }
+                    HStack {
+                        if release.canInstallDesktop {
+                            Button(l.text("Install and relaunch", "安装并重新启动")) { model.installUpdate(release) }
+                                .disabled(model.isInstallingUpdate)
+                        }
+                        Link(l.text("Version", "版本") + " " + release.version, destination: release.url)
+                    }
+                }
+                DisclosureGroup(l.text("Custom release notice", "自定义版本通知")) {
+                    HStack {
+                        TextField(l.text("HTTPS update manifest URL", "HTTPS 更新清单网址"), text: $feed)
+                            .onSubmit(saveFeed)
+                        Button(l.text("Save", "保存"), action: saveFeed)
+                            .disabled(feed == (model.settings.updateManifestURL?.absoluteString ?? ""))
+                    }
                 }
             }
             .dashboardPanel()
@@ -156,10 +177,9 @@ private struct PollingRow: View {
     private var original: PollingSettings { model.settings.polling(for: provider) }
 
     private var candidate: PollingSettings? {
-        let parsedUsage = Int(usage.trimmingCharacters(in: .whitespacesAndNewlines))
-        let parsedQuota = Int(quota.trimmingCharacters(in: .whitespacesAndNewlines))
-        guard (!useUsage || parsedUsage.map(PollingSettings.allowedSeconds.contains) == true),
-              (!useQuota || parsedQuota.map(PollingSettings.allowedSeconds.contains) == true) else { return nil }
+        let parsedUsage = PollingInterval.parse(minutes: usage)
+        let parsedQuota = PollingInterval.parse(minutes: quota)
+        guard !useUsage || parsedUsage != nil, !useQuota || parsedQuota != nil else { return nil }
         return PollingSettings(usageSeconds: useUsage ? parsedUsage : nil, quotaSeconds: useQuota ? parsedQuota : nil)
     }
 
@@ -180,14 +200,14 @@ private struct PollingRow: View {
         }
         .onAppear(perform: reset)
         .onChange(of: original) { reset() }
-        .help(l.text("Enter between 15 and 86,400 seconds, or disable either check.", "请输入 15 到 86,400 秒，或关闭任一检测。"))
+        .help(PollingInterval.inputHint(l))
     }
 
     private func reset() {
         useUsage = original.usageSeconds != nil
         useQuota = original.quotaSeconds != nil
-        usage = String(original.usageSeconds ?? 60)
-        quota = String(original.quotaSeconds ?? 300)
+        usage = PollingInterval.format(minutesFrom: original.usageSeconds ?? 60)
+        quota = PollingInterval.format(minutesFrom: original.quotaSeconds ?? 300)
     }
 }
 
@@ -203,10 +223,10 @@ private struct SpanField: View {
             HStack(spacing: 5) {
                 Toggle(title, isOn: $enabled).labelsHidden().toggleStyle(.switch).controlSize(.mini)
                 TextField(title, text: $value)
-                    .multilineTextAlignment(.trailing).monospacedDigit().frame(width: 56)
+                    .multilineTextAlignment(.trailing).monospacedDigit().frame(width: 62)
                     .disabled(!enabled)
-                    .accessibilityLabel(title)
-                Text(language.text("sec", "秒")).font(.caption).foregroundStyle(.secondary)
+                    .accessibilityLabel(title + " " + language.text("in minutes", "（分钟）"))
+                Text(language.text("min", "分钟")).font(.caption).foregroundStyle(.secondary)
             }
         }
     }

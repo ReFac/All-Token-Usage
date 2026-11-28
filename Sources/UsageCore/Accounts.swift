@@ -2,15 +2,21 @@ import CoreFoundation
 import CryptoKit
 import Darwin
 import Foundation
-import LocalAuthentication
-import Security
 
 public struct QuotaWindow: Codable, Equatable, Identifiable, Sendable {
     public let name: String
     public let usedPercent: Double
     public let resetsAt: Date?
+    public let durationMinutes: Int64?
 
     public var id: String { name }
+
+    public init(name: String, usedPercent: Double, resetsAt: Date?, durationMinutes: Int64? = nil) {
+        self.name = name
+        self.usedPercent = usedPercent
+        self.resetsAt = resetsAt
+        self.durationMinutes = durationMinutes
+    }
 }
 
 public struct AccountStatus: Codable, Equatable, Identifiable, Sendable {
@@ -19,25 +25,51 @@ public struct AccountStatus: Codable, Equatable, Identifiable, Sendable {
     public let windows: [QuotaWindow]
     public let checkedAt: Date?
     public let message: String?
+    public let planName: String?
 
     public var id: Provider { provider }
+
+    public init(
+        provider: Provider, executablePath: String?, windows: [QuotaWindow], checkedAt: Date?,
+        message: String?, planName: String? = nil
+    ) {
+        self.provider = provider
+        self.executablePath = executablePath
+        self.windows = windows
+        self.checkedAt = checkedAt
+        self.message = message
+        self.planName = planName
+    }
 }
 
 enum AccountProbe {
-    static func scan(provider: Provider, home: URL, environment: [String: String]) async -> AccountStatus {
-        let executable = findExecutable(provider, home: home, environment: environment)
+    private struct Reading {
         let windows: [QuotaWindow]
-        let message: String?
+        var planName: String? = nil
+        var message: String? = nil
+    }
+
+    static func scan(
+        provider: Provider, home: URL, environment: [String: String], allowCursorKeychainPrompt: Bool = false
+    ) async -> AccountStatus {
+        let executable = findExecutable(provider, home: home, environment: environment)
+        let reading: Reading
         do {
-            windows = try await quota(provider, executable: executable, home: home, environment: environment)
-            message = windows.isEmpty ? missingMessage(provider, installed: executable != nil, environment: environment) : nil
+            switch provider {
+            case .codex:
+                reading = try await codexQuota(executable: executable, environment: environment)
+            case .cursor:
+                reading = try await cursorQuota(home: home, environment: environment, allowPrompt: allowCursorKeychainPrompt)
+            default:
+                reading = Reading(windows: try await quota(provider, executable: executable, home: home, environment: environment))
+            }
         } catch {
-            windows = []
-            message = "The provider did not return account quota. Check your sign-in or API key."
+            reading = Reading(windows: [], message: "The provider did not return account quota. Check your sign-in or API key.")
         }
+        let message = reading.message ?? (reading.windows.isEmpty ? missingMessage(provider, installed: executable != nil) : nil)
         return AccountStatus(
             provider: provider, executablePath: executable?.path,
-            windows: windows, checkedAt: Date(), message: message
+            windows: reading.windows, checkedAt: Date(), message: message, planName: reading.planName
         )
     }
 
@@ -62,7 +94,22 @@ enum AccountProbe {
         case .antigravity: ["/Applications/Antigravity.app/Contents/Resources/app/bin/agy"]
         default: []
         }
-        let candidates = names.flatMap { name in directories.map { "\($0)/\(name)" } } + appResources
+        let managedCursor: [String]
+        if provider == .cursor {
+            let layouts = [
+                (".local/share/cursor-agent/versions", "cursor-agent"),
+                ("Library/Application Support/Zed/external_agents/registry/cursor", "dist-package/cursor-agent"),
+            ]
+            managedCursor = layouts.flatMap { directory, executable in
+                ((try? FileManager.default.contentsOfDirectory(
+                    at: home.appending(path: directory), includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]
+                )) ?? []).sorted { $0.lastPathComponent > $1.lastPathComponent }
+                    .map { $0.appending(path: executable).path }
+            }
+        } else {
+            managedCursor = []
+        }
+        let candidates = names.flatMap { name in directories.map { "\($0)/\(name)" } } + managedCursor + appResources
         for path in candidates {
             var directory: ObjCBool = false
             if FileManager.default.fileExists(atPath: path, isDirectory: &directory), !directory.boolValue,
@@ -77,24 +124,8 @@ enum AccountProbe {
         _ provider: Provider, executable: URL?, home: URL, environment: [String: String]
     ) async throws -> [QuotaWindow] {
         switch provider {
-        case .codex:
-            guard let executable else { return [] }
-            let handshake = """
-            {"id":1,"method":"initialize","params":{"clientInfo":{"name":"cli-token-usage","version":"1.0.0"}}}
-
-            """
-            let request = """
-            {"method":"initialized"}
-            {"id":2,"method":"account/rateLimits/read"}
-
-            """
-            let data = try await run(
-                executable, arguments: ["app-server", "--listen", "stdio://"], environment: environment,
-                input: handshake, requestAfterInitialize: request
-            )
-            let response = try JSONFields.object(data)
-            guard let result = response["result"] as? JSONObject else { throw ProbeFailure.response }
-            return parseCodex(result)
+        case .codex, .cursor:
+            return []
         case .antigravity:
             guard let executable else { return [] }
             let english = environment.merging(["LC_ALL": "C", "LANG": "C"]) { _, override in override }
@@ -159,43 +190,101 @@ enum AccountProbe {
             )
             guard let result = try JSONFields.object(data)["result"] as? JSONObject else { throw ProbeFailure.response }
             return parseGrok(result)
-        case .cursor:
-            guard let cookie = environment["CURSOR_USAGE_COOKIE"]?.trimmingCharacters(in: .whitespaces).nilIfEmpty,
-                  cookie.contains("="), cookie.rangeOfCharacter(from: .newlines) == nil else { return [] }
-            let headers = ["Cookie": cookie, "Origin": "https://cursor.com", "Referer": "https://cursor.com/dashboard"]
-            let summary = try await getJSON("https://cursor.com/api/usage-summary", headers: headers)
-            if summary["isUnlimited"] as? Bool == true { return [] }
-            let windows = parseCursor(summary)
-            let plan = windows.filter { $0.name != "On-demand limit" }
-            let unified = (summary["membershipType"] as? String)?.hasPrefix("unified_") == true
-            if unified || (!plan.isEmpty && plan.allSatisfy { $0.usedPercent == 0 }) {
-                let url = "https://cursor.com/api/dashboard/get-current-period-usage"
-                if let period = try? await getJSON(url, headers: headers, method: "POST"),
-                   let (periodWindows, minutes) = parseCursorPeriod(period), unified || minutes < 27 * 1440 {
-                    return periodWindows + windows.filter { $0.name == "On-demand limit" }
-                }
-                if unified { return windows.filter { $0.name == "On-demand limit" } }
-            }
-            return windows
         }
+    }
+
+    private static func codexQuota(executable: URL?, environment: [String: String]) async throws -> Reading {
+        guard let executable else { return Reading(windows: []) }
+        let handshake = """
+        {"id":1,"method":"initialize","params":{"clientInfo":{"name":"cli-token-usage","version":"1.0.0"}}}
+
+        """
+        let request = """
+        {"method":"initialized"}
+        {"id":2,"method":"account/rateLimits/read"}
+        {"id":3,"method":"account/read","params":{"refreshToken":false}}
+
+        """
+        let data = try await run(
+            executable, arguments: ["app-server", "--listen", "stdio://"], environment: environment,
+            input: handshake, requestAfterInitialize: request, responseIDs: [2, 3]
+        )
+        var limits: JSONObject?
+        var account: JSONObject?
+        for line in data.split(separator: 10) {
+            guard let response = try? JSONFields.object(Data(line)), let result = response["result"] as? JSONObject else { continue }
+            switch JSONFields.integer(response["id"]) {
+            case 2: limits = result
+            case 3: account = result["account"] as? JSONObject
+            default: break
+            }
+        }
+        let keyed = limits?["rateLimitsByLimitId"] as? [String: JSONObject]
+        let plan = planLabel(account?["planType"])
+            ?? planLabel((limits?["rateLimits"] as? JSONObject)?["planType"])
+            ?? planLabel(keyed?["codex"]?["planType"])
+        return Reading(windows: limits.map(parseCodex) ?? [], planName: plan)
+    }
+
+    private static func cursorQuota(
+        home: URL, environment: [String: String], allowPrompt: Bool
+    ) async throws -> Reading {
+        let authentication = await Task.detached(priority: .utility) {
+            CursorAccountLogin.find(home: home, environment: environment, allowPrompt: allowPrompt)
+        }.value
+        let session: CursorAccountLogin.Session
+        switch authentication {
+        case .active(let current): session = current
+        case .accessDenied: return Reading(windows: [], message: "Allow Cursor sign-in access to load account quota.")
+        case .expired: return Reading(windows: [], message: "The Cursor sign-in expired. Sign in again in Cursor.")
+        case .missing: return Reading(windows: [], message: "Sign in to Cursor to load account quota.")
+        }
+        let headers = ["Cookie": session.cookie, "Origin": "https://cursor.com", "Referer": "https://cursor.com/dashboard"]
+        let summary = try await getJSON("https://cursor.com/api/usage-summary", headers: headers)
+        let planName = planLabel(summary["membershipType"]) ?? planLabel(session.plan)
+        if summary["isUnlimited"] as? Bool == true {
+            return Reading(windows: [], planName: planName, message: "Cursor reports unlimited account quota.")
+        }
+        var windows = parseCursor(summary)
+        let plan = windows.filter { $0.name != "On-demand limit" }
+        let unified = (summary["membershipType"] as? String)?.hasPrefix("unified_") == true
+        if unified || (!plan.isEmpty && plan.allSatisfy { $0.usedPercent == 0 }) {
+            let url = "https://cursor.com/api/dashboard/get-current-period-usage"
+            if let period = try? await getJSON(url, headers: headers, method: "POST"),
+               let (periodWindows, minutes) = parseCursorPeriod(period), unified || minutes < 27 * 1440 {
+                return Reading(windows: periodWindows + windows.filter { $0.name == "On-demand limit" }, planName: planName)
+            }
+            if unified { windows.removeAll { $0.name != "On-demand limit" } }
+        }
+        if windows.isEmpty, !unified, let subject = session.subject,
+           var legacyURL = URLComponents(string: "https://cursor.com/api/usage") {
+            legacyURL.queryItems = [URLQueryItem(name: "user", value: subject)]
+            if let address = legacyURL.url?.absoluteString,
+               let result = try? await getJSON(address, headers: headers) {
+                windows = parseCursorLegacy(result)
+            }
+        }
+        return Reading(windows: windows, planName: planName)
     }
 
     static func parseCodex(_ result: JSONObject) -> [QuotaWindow] {
         let keyed = result["rateLimitsByLimitId"] as? [String: JSONObject] ?? [:]
-        let snapshots: [(key: String, value: JSONObject)] = keyed.isEmpty
-            ? (result["rateLimits"] as? JSONObject).map { [("codex", $0)] } ?? []
-            : keyed.sorted { $0.key < $1.key }
-
-        return snapshots.flatMap { key, limit in
+        var snapshots = keyed.sorted { $0.key < $1.key }
+        if let legacy = result["rateLimits"] as? JSONObject {
+            snapshots.append(((legacy["limitId"] as? String) ?? "codex", legacy))
+        }
+        var names = Set<String>()
+        let windows = snapshots.flatMap { key, limit in
             ["primary", "secondary"].compactMap { role -> QuotaWindow? in
                 guard let row = limit[role] as? JSONObject else { return nil }
                 let minutes = JSONFields.integer(row["windowDurationMins"])
                 let period = periodName(minutes) ?? (role == "primary" ? "Primary limit" : "Secondary limit")
                 let group = (limit["limitName"] as? String)?.nilIfEmpty ?? key
                 let name = key == "codex" ? period : "\(group) · \(period)"
-                return window(name, row["usedPercent"], row["resetsAt"])
+                return window(name, row["usedPercent"], row["resetsAt"], durationMinutes: minutes)
             }
         }
+        return windows.filter { names.insert($0.name).inserted }
     }
 
     static func parseAntigravity(_ text: String) -> [QuotaWindow] {
@@ -205,12 +294,13 @@ enum AccountProbe {
             guard fields.count >= 3, !fields[0].isEmpty, fields[2].hasSuffix("%"),
                   let remaining = Double(fields[2].dropLast()), (0...100).contains(remaining) else { return nil }
             let name: String
+            let minutes: Int64
             switch fields[1] {
-            case "Five Hour Limit Remaining": name = "Five-hour limit"
-            case "Weekly Limit Remaining": name = "Weekly limit"
+            case "Five Hour Limit Remaining": (name, minutes) = ("Five-hour limit", 300)
+            case "Weekly Limit Remaining": (name, minutes) = ("Weekly limit", 10_080)
             default: return nil
             }
-            return window("\(fields[0]) · \(name)", 100 - remaining, fields.count > 3 ? fields[3] : nil)
+            return window("\(fields[0]) · \(name)", 100 - remaining, fields.count > 3 ? fields[3] : nil, durationMinutes: minutes)
         }
     }
 
@@ -241,7 +331,6 @@ enum AccountProbe {
         guard summary["isUnlimited"] as? Bool != true, let usage = summary["individualUsage"] as? JSONObject else { return [] }
         let reset = summary["billingCycleEnd"]
         let duration = cursorPeriodMinutes(summary)
-        let period = duration.map { $0 >= 27 * 1440 ? "Monthly limit" : periodName($0) ?? "Plan limit" } ?? "Plan limit"
         let plan = usage["plan"] as? JSONObject
         let overall = usage["overall"] as? JSONObject
         let bucket = plan?["enabled"] as? Bool == false && overall?["enabled"] as? Bool == true ? overall : plan ?? overall
@@ -252,13 +341,13 @@ enum AccountProbe {
         var windows: [QuotaWindow] = []
         if let bucket, bucket["enabled"] as? Bool != false {
             windows = [
-                window(period, number(bucket["totalPercentUsed"]) ?? fromLimit(bucket), reset),
-                window("Cursor models · \(period)", bucket["autoPercentUsed"], reset),
-                window("Other models · \(period)", bucket["apiPercentUsed"], reset),
+                window("Cursor Models", bucket["autoPercentUsed"], reset, durationMinutes: duration),
+                window("Other Models", bucket["apiPercentUsed"], reset, durationMinutes: duration),
+                window("Plan", number(bucket["totalPercentUsed"]) ?? fromLimit(bucket), reset, durationMinutes: duration),
             ].compactMap { $0 }
         }
         if let onDemand = usage["onDemand"] as? JSONObject, onDemand["enabled"] as? Bool == true,
-           let window = window("On-demand limit", fromLimit(onDemand) ?? number(onDemand["totalPercentUsed"]), reset) {
+           let window = window("On-demand limit", fromLimit(onDemand) ?? number(onDemand["totalPercentUsed"]), reset, durationMinutes: duration) {
             windows.append(window)
         }
         return windows
@@ -278,6 +367,19 @@ enum AccountProbe {
         mapped["individualUsage"] = ["plan": plan]
         let windows = parseCursor(mapped)
         return windows.isEmpty ? nil : (windows, minutes)
+    }
+
+    private static func parseCursorLegacy(_ result: JSONObject) -> [QuotaWindow] {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(secondsFromGMT: 0) ?? .gmt
+        let reset = JSONFields.date(result["startOfMonth"]).flatMap { calendar.date(byAdding: .month, value: 1, to: $0) }
+        let quotas = result.compactMap { key, value -> (name: String, used: Double, limit: Double)? in
+            guard let row = value as? JSONObject, let used = number(row["numRequests"]), used >= 0,
+                  let limit = number(row["maxRequestUsage"]), limit > 0 else { return nil }
+            return (key, used, limit)
+        }
+        guard let main = quotas.first(where: { $0.name == "gpt-4" }) ?? quotas.max(by: { $0.limit < $1.limit }) else { return [] }
+        return [QuotaWindow(name: "Plan", usedPercent: min(100, main.used / main.limit * 100), resetsAt: reset)]
     }
 
     private static func claudeStatusLine(home: URL) -> [QuotaWindow] {
@@ -326,38 +428,15 @@ enum AccountProbe {
         }
         let services = directory.standardizedFileURL == home.appending(path: ".claude", directoryHint: .isDirectory).standardizedFileURL
             ? scoped + [legacy] : scoped
-        if let keychainToken = claudeKeychainLock.withLock({ () -> String? in
-            // Claude CLI's macOS account lives in the legacy keychain. Its app ACL is authoritative.
-            var previous = DarwinBoolean(true)
-            guard SecKeychainGetUserInteractionAllowed(&previous) == errSecSuccess,
-                  SecKeychainSetUserInteractionAllowed(false) == errSecSuccess else { return nil }
-            defer { _ = SecKeychainSetUserInteractionAllowed(previous.boolValue) }
-            var tried = Set<String>()
-            let authentication = LAContext()
-            authentication.interactionNotAllowed = true
-            for service in services where tried.insert(service).inserted {
-                let query: [String: Any] = [
-                    kSecClass as String: kSecClassGenericPassword,
-                    kSecAttrService as String: service,
-                    kSecAttrAccount as String: NSUserName(),
-                    kSecReturnData as String: true,
-                    kSecMatchLimit as String: kSecMatchLimitOne,
-                    kSecUseAuthenticationContext as String: authentication,
-                ]
-                var result: CFTypeRef?
-                if SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess,
-                   let data = result as? Data, let token = token(data) { return token }
-            }
-            return nil
-        }) {
-            return keychainToken
+        var tried = Set<String>()
+        for service in services where tried.insert(service).inserted {
+            if case let .data(data) = AccountKeychain.read(service: service, account: NSUserName()),
+               let value = token(data) { return value }
         }
         let file = directory.appending(path: ".credentials.json")
         guard let data = try? Data(contentsOf: file) else { return nil }
         return token(data)
     }
-
-    private static let claudeKeychainLock = NSLock()
 
     private static func parseKimi(_ result: JSONObject) -> [QuotaWindow] {
         let data = result["data"] as? JSONObject ?? result
@@ -419,15 +498,33 @@ enum AccountProbe {
         }
     }
 
-    private static func window(_ label: String, _ percent: Any?, _ resetsAt: Any?) -> QuotaWindow? {
+    private static func window(
+        _ label: String, _ percent: Any?, _ resetsAt: Any?, durationMinutes: Int64? = nil
+    ) -> QuotaWindow? {
         guard let used = number(percent), used >= 0 else { return nil }
-        return QuotaWindow(name: label, usedPercent: min(100, used), resetsAt: JSONFields.date(resetsAt))
+        return QuotaWindow(name: label, usedPercent: min(100, used), resetsAt: JSONFields.date(resetsAt), durationMinutes: durationMinutes)
     }
 
     private static func number(_ value: Any?) -> Double? {
         if let string = value as? String { return Double(string).flatMap { $0.isFinite ? $0 : nil } }
         guard let data = value as? NSNumber, CFGetTypeID(data) != CFBooleanGetTypeID() else { return nil }
         return data.doubleValue.isFinite ? data.doubleValue : nil
+    }
+
+    private static func planLabel(_ value: Any?) -> String? {
+        guard let raw = (value as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty else { return nil }
+        let lower = raw.lowercased()
+        let name = lower.hasPrefix("unified_") ? String(lower.dropFirst("unified_".count)) : lower
+        switch name {
+        case "free", "free_tier": return "Free"
+        case "plus": return "Plus"
+        case "pro": return "Pro"
+        case "prolite", "pro_lite": return "Pro Lite"
+        case "pro+", "pro_plus": return "Pro+"
+        case "team", "teams": return "Teams"
+        case "edu": return "Edu"
+        default: return name.replacingOccurrences(of: "_", with: " ").capitalized
+        }
     }
 
     private static func openCodeGoKey(home: URL, environment: [String: String]) -> String? {
@@ -474,11 +571,9 @@ enum AccountProbe {
         return try JSONFields.object(data)
     }
 
-    private static func missingMessage(_ provider: Provider, installed: Bool, environment: [String: String]) -> String {
+    private static func missingMessage(_ provider: Provider, installed: Bool) -> String {
         switch provider {
-        case .cursor:
-            environment["CURSOR_USAGE_COOKIE"]?.contains("=") == true
-                ? "The provider returned no quota windows." : "Set CURSOR_USAGE_COOKIE to read Cursor quota from the dashboard."
+        case .cursor: "The provider returned no quota windows."
         case .grok: "Grok account quota is available through /usage in Grok Build."
         case .claude: "Claude Code quota requires a readable sign-in or a status-line snapshot."
         case .opencode: "OpenCode Go quota requires a Go API key."
@@ -492,7 +587,7 @@ enum AccountProbe {
 
     private static func run(
         _ executable: URL, arguments: [String], environment: [String: String],
-        input: String? = nil, requestAfterInitialize: String? = nil
+        input: String? = nil, requestAfterInitialize: String? = nil, responseIDs: Set<Int64> = [2]
     ) async throws -> Data {
         try await withCheckedThrowingContinuation { continuation in
             DispatchQueue.global(qos: .utility).async {
@@ -528,13 +623,15 @@ enum AccountProbe {
                     var readiness = pollfd(fd: descriptor, events: Int16(POLLIN), revents: 0)
                     var buffer = [UInt8](repeating: 0, count: 4096)
                     var collected = Data()
+                    var replies = Data()
+                    var remainingIDs = responseIDs
                     while true {
                         let now = DispatchTime.now().uptimeNanoseconds
-                        guard deadline.uptimeNanoseconds > now else { throw ProbeFailure.response }
+                        guard deadline.uptimeNanoseconds > now else { break }
                         let timeout = Int32((deadline.uptimeNanoseconds - now) / 1_000_000 + 1)
                         let ready = poll(&readiness, 1, timeout)
                         if ready < 0, errno == EINTR { continue }
-                        guard ready > 0 else { throw ProbeFailure.response }
+                        guard ready > 0 else { break }
                         let count = buffer.withUnsafeMutableBytes { read(descriptor, $0.baseAddress, $0.count) }
                         if count < 0, errno == EINTR { continue }
                         guard count >= 0 else { throw ProbeFailure.response }
@@ -546,20 +643,26 @@ enum AccountProbe {
                                 let line = Data(collected[..<end])
                                 collected.removeSubrange(...end)
                                 guard let object = try? JSONFields.object(line) else { continue }
-                                switch JSONFields.integer(object["id"]) {
-                                case 1:
+                                guard let id = JSONFields.integer(object["id"]) else { continue }
+                                if id == 1 {
                                     guard object["error"] == nil else { throw ProbeFailure.response }
                                     try stdin?.fileHandleForWriting.write(contentsOf: Data(requestAfterInitialize.utf8))
-                                case 2:
-                                    continuation.resume(returning: line)
-                                    return
-                                default:
-                                    break
+                                } else if remainingIDs.remove(id) != nil {
+                                    replies.append(line)
+                                    replies.append(10)
+                                    if remainingIDs.isEmpty {
+                                        continuation.resume(returning: replies)
+                                        return
+                                    }
                                 }
                             }
                         }
                     }
-                    guard requestAfterInitialize == nil else { throw ProbeFailure.response }
+                    if requestAfterInitialize != nil {
+                        guard !replies.isEmpty else { throw ProbeFailure.response }
+                        continuation.resume(returning: replies)
+                        return
+                    }
                     if process.isRunning, exited.wait(timeout: deadline) == .timedOut { throw ProbeFailure.response }
                     guard process.terminationStatus == 0 else { throw ProbeFailure.response }
                     continuation.resume(returning: collected)

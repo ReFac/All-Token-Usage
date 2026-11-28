@@ -6,7 +6,7 @@ import UsageCore
 struct TokenUsageCLI {
     static func main() async {
         let engine = UsageEngine()
-        var language = AppLanguage.system
+        var language = AppLanguage.english
         do {
             language = try await engine.load().settings.language
             let arguments = Array(CommandLine.arguments.dropFirst())
@@ -127,7 +127,7 @@ private struct Terminal {
                 case "--every":
                     let raw = try value(argument)
                     guard let seconds = Int(raw), (1...60).contains(seconds) else {
-                        throw UsageError.invalidData(language.text("Watch interval must be 1–60 seconds.", "监视间隔必须为 1 至 60 秒。"))
+                        throw UsageError.invalidData(language.text("Watch display interval must be 1–60 seconds.", "监视显示间隔必须为 1 至 60 秒。"))
                     }
                     watchEvery = seconds
                 case "--json":
@@ -324,7 +324,8 @@ private struct Terminal {
 
     private func printAccounts(_ entries: [AccountStatus]) {
         for account in entries {
-            print(account.provider.name + " · " + (account.executablePath == nil
+            let name = [account.provider.name, account.planName.map(Self.safe)].compactMap { $0 }.joined(separator: " · ")
+            print(name + " · " + (account.executablePath == nil
                 ? language.text("CLI unavailable", "未找到 CLI")
                 : language.text("CLI available", "已安装 CLI")))
             if let path = account.executablePath { print("  " + Self.safe(path)) }
@@ -379,14 +380,16 @@ private struct Terminal {
         guard let setting = arguments.first else {
             let settings = try await engine.load().settings
             print(language.text("Language", "语言") + " · " + settings.language.rawValue)
+            print(language.text("Theme", "主题") + " · " + (settings.theme ?? .system).rawValue)
             print(language.text("Menu bar", "菜单栏") + " · " + status(settings.showMenuBar))
             print("Dock · " + status(settings.showDock))
             print(language.text("Automatic pricing refresh", "自动刷新价格") + " · " + status(settings.refreshPricesAutomatically))
-            print(language.text("Update feed", "更新源") + " · " + (settings.updateManifestURL?.absoluteString ?? status(false)))
+            print(language.text("Automatic app updates", "自动应用更新") + " · " + status(settings.automaticUpdatesEnabled))
+            print(language.text("Update feed", "更新源") + " · " + (settings.updateManifestURL?.absoluteString ?? "GitHub Releases"))
             for provider in Provider.allCases {
                 let value = settings.polling(for: provider)
-                let usage = value.usageSeconds.map { "\($0)s" } ?? status(false)
-                let quota = value.quotaSeconds.map { "\($0)s" } ?? status(false)
+                let usage = intervalLabel(value.usageSeconds)
+                let quota = intervalLabel(value.quotaSeconds)
                 print(provider.name + " · " + language.text("Usage", "用量") + " " + usage
                     + " · " + language.text("Quota", "配额") + " " + quota)
             }
@@ -407,13 +410,19 @@ private struct Terminal {
             default: throw failure("Language must be system, en, or zh-CN.", "语言必须为 system、en 或 zh-CN。")
             }
             update = { $0.language = selected }
-        case "menu-bar", "dock", "price-auto":
+        case "theme":
+            guard arguments.count == 2, let theme = DisplayTheme(rawValue: arguments[1].lowercased()) else {
+                throw failure("Theme must be system, light, or dark.", "主题必须为 system、light 或 dark。")
+            }
+            update = { $0.theme = theme }
+        case "menu-bar", "dock", "price-auto", "update-auto":
             guard arguments.count == 2 else { throw settingsUsage() }
             let enabled = try toggle(arguments[1])
             update = {
                 switch setting {
                 case "menu-bar": $0.showMenuBar = enabled
                 case "dock": $0.showDock = enabled
+                case "update-auto": $0.installUpdatesAutomatically = enabled
                 default: $0.refreshPricesAutomatically = enabled
                 }
             }
@@ -431,9 +440,9 @@ private struct Terminal {
             let kind = arguments[2]
             guard kind == "usage" || kind == "quota" else { throw settingsUsage() }
             let value = arguments[3].lowercased()
-            let seconds = value == "off" ? nil : Int(value)
-            guard value == "off" || seconds.map(PollingSettings.allowedSeconds.contains) == true else {
-                throw failure("The polling interval must be 15–86400 seconds, or off.", "轮询间隔必须为 15 至 86400 秒，或 off。")
+            let seconds = value == "off" ? nil : PollingInterval.parse(minutes: value)
+            guard value == "off" || seconds != nil else {
+                throw UsageError.invalidData(PollingInterval.inputHint(language))
             }
             update = {
                 var polling = $0.polling(for: provider)
@@ -460,6 +469,11 @@ private struct Terminal {
         value ? language.text("On", "开启") : language.text("Off", "关闭")
     }
 
+    private func intervalLabel(_ seconds: Int?) -> String {
+        guard let seconds else { return status(false) }
+        return PollingInterval.format(minutesFrom: seconds) + " " + language.text("min", "分钟")
+    }
+
     private func settingsUsage() -> UsageError {
         failure("Run token-usage help for setting names and values.", "请运行 token-usage help 查看设置项与参数。")
     }
@@ -479,8 +493,25 @@ private struct Terminal {
     }
 
     private func updates(_ arguments: [String]) async throws {
+        if arguments == ["install"] {
+            let paths = AppPaths()
+            let destination = GitHubUpdates.installedDesktop(in: paths)
+            let current = try destination.map(GitHubUpdates.desktopVersion) ?? UpdateFeed.version
+            guard let release = try await GitHubUpdates.check(currentVersion: current) else {
+                print(language.text("You're using the latest version.", "当前已是最新版本。"))
+                return
+            }
+            if let destination {
+                try await GitHubUpdates.installDesktop(release, at: destination, paths: paths)
+            } else {
+                let executable = URL(filePath: CommandLine.arguments[0])
+                try await GitHubUpdates.installTerminal(release, paths: paths, current: executable)
+            }
+            print(language.text("Installed version", "已安装版本") + " " + release.version)
+            return
+        }
         guard arguments.isEmpty || arguments == ["check"] else {
-            throw failure("Run token-usage updates check.", "请运行 token-usage updates check。")
+            throw failure("Run token-usage updates check or install.", "请运行 token-usage updates check 或 install。")
         }
         guard let update = try await engine.checkForUpdate() else {
             print(language.text("You're using the latest version.", "当前已是最新版本。"))
@@ -629,18 +660,21 @@ private struct Terminal {
           token-usage [overview|sessions|models] [--provider ID] [--days N] [--model NAME]
                 [--session ID] [--search TEXT] [--json] [--cached]
           token-usage scan [--provider ID] [--json]
-          token-usage watch [--provider ID] [--every N] [--json]
+          token-usage watch [--provider ID] [--every DISPLAY_SECONDS] [--json]
           token-usage sources [--provider ID] [--json]
           token-usage accounts [--provider ID] [--json]
 
         \(language.text("Shared settings", "共享设置"))
           token-usage settings [--json]
           token-usage settings language system|en|zh-CN
-          token-usage settings polling PROVIDER usage|quota SECONDS|off
+          token-usage settings theme system|light|dark
+          token-usage settings polling PROVIDER usage|quota MINUTES|off
+            \(PollingInterval.inputHint(language))
           token-usage settings menu-bar|dock|price-auto on|off
           token-usage settings update-feed HTTPS_URL|off
           token-usage pricing [sources|refresh] [--json]
-          token-usage updates check
+          token-usage settings update-auto on|off
+          token-usage updates check|install
 
         \(language.text("Remote hosts and data", "远程主机与数据"))
           token-usage remote list

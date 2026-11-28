@@ -175,12 +175,29 @@ public enum GrokAdapter {
 
 public enum CursorAdapter {
     static func scan(_ context: ScanContext) -> SourceScan {
-        let native = context.files(in: context.directory(".cursor/projects")) { url in
-            url.deletingLastPathComponent().lastPathComponent == "agent-tools" && url.pathExtension == "txt"
+        let defaultHome = context.directory(".cursor")
+        let configuredHome = context.directory(".cursor", environment: "CURSOR_CONFIG_DIR")
+        let homes = configuredHome.standardizedFileURL == defaultHome.standardizedFileURL
+            ? [defaultHome] : [configuredHome, defaultHome]
+        let native = homes.flatMap { home in
+            let root = home.appending(path: "projects")
+            return context.files(in: root) { url in
+                let components = url.pathComponents.dropFirst(root.pathComponents.count)
+                guard components.count >= 3 else { return false }
+                let category = components[components.index(after: components.startIndex)]
+                return (category == "agent-tools" && components.count == 3 && url.pathExtension == "txt")
+                    || (category == "agent-transcripts" && url.pathExtension == "jsonl")
+            }
         }
         let captures = context.files(in: context.directory("\(captureRoot)/Cursor"), matching: isCaptureFile)
         var result = context.collect(native + captures, parse: parseCapture)
-        result.note = "Reads Cursor CLI structured results. Interactive history does not expose token counts. Auto-routed usage can lack a resolved model."
+        if !result.records.isEmpty {
+            result.note = "Reads Cursor CLI structured results. Interactive history does not expose token counts. Auto-routed usage can lack a resolved model."
+        } else if native.isEmpty && captures.isEmpty {
+            result.note = "No Cursor usage files were found. Capture a headless CLI run or import a recorded file."
+        } else {
+            result.note = "Cursor files were found without recorded token counts. Capture a headless CLI run or import a recorded file."
+        }
         return result
     }
 
@@ -195,6 +212,10 @@ public enum CursorAdapter {
         var rows: [UsageRecord] = []
         let captureDate = try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
         try readCapture(url) { line in
+            if let resources = line["resourceLogs"] as? [JSONObject] {
+                rows += CursorTelemetry.records(in: resources)
+                return
+            }
             guard let id = sessionID(line), let kind = line["type"] as? String else { return }
             if kind == "system", line["subtype"] as? String == "init" {
                 sessions[id] = Session(model: line["model"] as? String, project: line["cwd"] as? String)

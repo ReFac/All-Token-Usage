@@ -33,6 +33,7 @@ struct DashboardView: View {
     @State private var origin: UsageOrigin = .all
     @State private var search = ""
     @State private var selectedConversation: ConversationKey?
+    @State private var expandedModelCosts: Set<Provider?> = []
 
     private var l: AppLanguage { model.language }
 
@@ -164,62 +165,218 @@ struct DashboardView: View {
     }
 
     private var dashboard: some View {
-        let summary = UsageSummary(records, pricing: model.snapshot.pricing)
+        let visibleRecords = records
+        let summary = UsageSummary(visibleRecords, pricing: model.snapshot.pricing)
+        let heading = provider.map { l.text("\($0.name) overview", "\($0.name) 概览") }
+            ?? l.text("Usage overview", "用量概览")
         return ScrollView {
-            VStack(alignment: .leading, spacing: 22) {
-                pageHeading(l.text("Usage overview", "用量概览"),
-                            subtitle: l.text("Token consumption across your coding sessions.", "查看编程对话中的 Token 消耗。"))
-                metrics(summary)
-                TrendPanel(records: records, language: l)
-                HStack(alignment: .top, spacing: 14) {
-                    providersPanel
-                    recentPanel
+            VStack(alignment: .leading, spacing: 18) {
+                Text(heading).font(.system(size: 29, weight: .semibold))
+                if let provider {
+                    providerOverview(provider, records: visibleRecords, summary: summary)
+                } else {
+                    overallOverview(visibleRecords, summary: summary)
                 }
+                ModelCostPanel(model: model, records: visibleRecords, expanded: modelCostExpansion)
+                recentPanel
             }
             .padding(28)
             .frame(maxWidth: 1280)
             .frame(maxWidth: .infinity)
         }
+        .id(provider)
     }
 
-    private var providersPanel: some View {
-        let groups = Dictionary(grouping: records, by: \.provider)
-        let rows = groups.map { provider, events in
-            (provider, UsageSummary(events, pricing: model.snapshot.pricing))
-        }.sorted { $0.1.total.sum > $1.1.total.sum }
-        let maximum = rows.first?.1.total.sum ?? 0
-        return VStack(alignment: .leading, spacing: 15) {
-            Text(l.text("Usage by CLI", "各 CLI 用量")).font(.headline)
-            if rows.isEmpty {
-                Text(l.text("No activity for this period.", "此时段暂无活动。")).foregroundStyle(.secondary)
-            }
-            ForEach(rows, id: \.0) { cli, summary in
-                Button {
-                    provider = cli
-                    model.page = .conversations
-                } label: {
-                    VStack(alignment: .leading, spacing: 7) {
-                        HStack {
-                            ProviderMark(provider: cli)
-                            Text(cli.name).fontWeight(.medium)
-                            Spacer(minLength: 4)
-                            Text(summary.total.displayText(l.locale)).foregroundStyle(.secondary).monospacedDigit()
-                        }
-                        GeometryReader { geometry in
-                            ZStack(alignment: .leading) {
-                                Capsule().fill(.quaternary)
-                                Capsule().fill(providerColor(cli))
-                                    .frame(width: maximum > 0 ? geometry.size.width * Double(summary.total.sum) / Double(maximum) : 0)
-                            }
-                        }
-                        .frame(height: 4)
-                    }
-                    .contentShape(Rectangle())
+    private var modelCostExpansion: Binding<Bool> {
+        let scope = provider
+        return Binding(
+            get: { expandedModelCosts.contains(scope) },
+            set: { expanded in
+                if expanded {
+                    expandedModelCosts.insert(scope)
+                } else {
+                    expandedModelCosts.remove(scope)
                 }
-                .buttonStyle(.plain)
+            }
+        )
+    }
+
+    private func overallOverview(_ events: [UsageRecord], summary: UsageSummary) -> some View {
+        let conversations = Set(events.map(\.conversation)).count
+        let models = Set(events.compactMap(\.model)).count
+        let days = Set(events.compactMap(\.timestamp).map { Calendar.current.startOfDay(for: $0) }).count
+        let ratio = cacheHitRatio(events)
+        return VStack(alignment: .leading, spacing: 16) {
+            LazyVGrid(columns: metricColumns(3), spacing: 10) {
+                metric(l.text("Conversations", "对话"), number(conversations), "bubble.left.and.bubble.right", .indigo)
+                metric(l.text("Models", "模型"), number(models), "cpu", .purple)
+                metric(l.text("Usage events", "用量事件"), number(events.count), "waveform.path", .teal)
+            }
+
+            VStack(alignment: .leading, spacing: 14) {
+                analyticsHeader(l.text("Usage summary", "用量概要"))
+                LazyVGrid(columns: metricColumns(2), spacing: 10) {
+                    metric(l.text("Total tokens", "Token 总量"), summary.total.displayText(l.locale), "number", .indigo)
+                    metric(l.text("Est. API cost", "预估 API 成本"), model.costText(summary.cost), "dollarsign", .teal)
+                    metric(l.text("Active days", "活跃天数"), number(days), "calendar", .blue)
+                    metric(l.text("Cache hit rate", "缓存命中率"), ratio, "archivebox", .purple)
+                        .help(l.text("Cache reads as a share of measured input.", "缓存读取量占已记录输入量的比重。"))
+                }
+
+                HStack(alignment: .top, spacing: 12) {
+                    DailyHeatmap(records: events, language: l)
+                    TokenDistribution(records: events, language: l)
+                }
+            }
+            .dashboardPanel()
+
+            providerCards(events)
+        }
+    }
+
+    private func providerOverview(_ cli: Provider, records: [UsageRecord], summary: UsageSummary) -> some View {
+        let conversations = Set(records.map(\.conversation)).count
+        return VStack(alignment: .leading, spacing: 14) {
+            VStack(alignment: .leading, spacing: 14) {
+                analyticsHeader(l.text("Usage summary", "用量概要"), provider: cli)
+                LazyVGrid(columns: metricColumns(3), spacing: 10) {
+                    metric(l.text("Input tokens", "输入 Token"), summary.input.displayText(l.locale), "arrow.down.left", .blue)
+                    metric(l.text("Output tokens", "输出 Token"), summary.output.displayText(l.locale), "arrow.up.right", .teal)
+                    metric(l.text("Cache tokens", "缓存 Token"), summary.cacheTokens.displayText(l.locale), "archivebox", .orange)
+                    metric(l.text("Reasoning tokens", "推理 Token"), summary.reasoning.displayText(l.locale), "sparkle", .purple)
+                    metric(l.text("Conversations / events", "对话 / 事件"), number(conversations) + " / " + number(records.count), "bubble.left.and.bubble.right", .indigo)
+                    metric(l.text("Est. API cost", "预估 API 成本"), model.costText(summary.cost), "dollarsign", .teal)
+                }
+                ProviderDailyChart(records: records, language: l)
+            }
+            .dashboardPanel()
+
+            HStack(alignment: .top, spacing: 12) {
+                UsageBreakdownPanel(title: l.text("By model", "按模型"), rows: modelBreakdown(records), language: l)
+                UsageBreakdownPanel(title: l.text("By project", "按项目"), rows: projectBreakdown(records), language: l)
             }
         }
-        .dashboardPanel()
+    }
+
+    private func analyticsHeader(_ title: String, provider cli: Provider? = nil) -> some View {
+        HStack(spacing: 9) {
+            if let cli { ProviderMark(provider: cli) }
+            VStack(alignment: .leading, spacing: 4) {
+                Text(title).font(.headline)
+                if let date = model.snapshot.scannedAt {
+                    HStack(spacing: 4) {
+                        Text(l.text("Updated", "更新于"))
+                        Text(date, format: .dateTime.month(.abbreviated).day().hour().minute())
+                    }
+                    .font(.caption).foregroundStyle(.secondary)
+                }
+            }
+            Spacer()
+            Button {
+                model.refresh(cli)
+            } label: {
+                Label(l.text("Refresh usage", "刷新用量"), systemImage: "arrow.clockwise").labelStyle(.iconOnly)
+            }
+            .buttonStyle(.borderless)
+            .disabled(model.isRefreshing)
+        }
+    }
+
+    private func providerCards(_ events: [UsageRecord]) -> some View {
+        let grouped = Dictionary(grouping: events, by: \.provider)
+        let sources = Provider.allCases.map { cli in
+            ProviderCardData(provider: cli, records: grouped[cli, default: []], pricing: model.snapshot.pricing)
+        }
+        let maximum = sources.map(\.summary.total.sum).max() ?? 0
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .firstTextBaseline) {
+                Text(l.text("CLI providers", "CLI 提供方")).font(.headline)
+                Spacer()
+                let available = sources.filter { !$0.records.isEmpty }.count
+                Text(l.text("\(number(available)) with data", "\(number(available)) 个有数据"))
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            LazyVGrid(columns: metricColumns(2), spacing: 10) {
+                ForEach(sources) { source in
+                    Button {
+                        provider = source.provider
+                    } label: {
+                        providerCard(source, maximum: maximum)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityHint(l.text("Opens the CLI overview", "打开该 CLI 的概览"))
+                }
+            }
+        }
+    }
+
+    private func providerCard(_ source: ProviderCardData, maximum: Int64) -> some View {
+        let cli = source.provider
+        let tint = providerColor(cli)
+        let hasData = !source.records.isEmpty
+        let isPolling = model.settings.polling(for: cli).usageSeconds != nil
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                ProviderMark(provider: cli)
+                Text(cli.name).font(.headline)
+                Spacer(minLength: 4)
+                Image(systemName: "chevron.right").font(.caption2.weight(.semibold)).foregroundStyle(.tertiary)
+            }
+            HStack(spacing: 7) {
+                Circle().fill(hasData ? tint : Color.secondary.opacity(0.45)).frame(width: 6, height: 6)
+                Text(hasData ? l.text("Data available", "有用量数据") : l.text("No usage data", "暂无用量"))
+                Text("·").accessibilityHidden(true)
+                Text(isPolling ? l.text("Polling on", "已启用检测") : l.text("Polling off", "已关闭检测"))
+            }
+            .font(.caption).foregroundStyle(.secondary)
+
+            LabeledContent(l.text("Tokens", "Token 数"), value: source.summary.total.displayText(l.locale))
+            LabeledContent(l.text("Est. API cost", "预估 API 成本"), value: model.costText(source.summary.cost))
+            Capsule().fill(.quaternary)
+                .overlay(alignment: .leading) {
+                    GeometryReader { geometry in
+                        let share = maximum > 0 ? Double(source.summary.total.sum) / Double(maximum) : 0
+                        Capsule().fill(tint).frame(width: geometry.size.width * share)
+                    }
+                }
+                .frame(height: 4)
+                .accessibilityHidden(true)
+        }
+        .font(.caption.monospacedDigit())
+        .dashboardPanel(inset: 12)
+        .contentShape(RoundedRectangle(cornerRadius: 12))
+    }
+
+    private func modelBreakdown(_ records: [UsageRecord]) -> [UsageBreakdown] {
+        Dictionary(grouping: records, by: \.model).map { modelName, events in
+            let name = modelName ?? l.text("Unknown model", "未知模型")
+            return UsageBreakdown(id: modelName.map { "model:\($0)" } ?? "unknown", title: name, events: events)
+        }
+    }
+
+    private func projectBreakdown(_ records: [UsageRecord]) -> [UsageBreakdown] {
+        Dictionary(grouping: records, by: \.project).map { path, events in
+            let name = path?.split { $0 == "/" || $0 == "\\" }.last.map(String.init) ?? l.text("Unknown project", "未知项目")
+            return UsageBreakdown(id: path.map { "project:\($0)" } ?? "unknown", title: name, detail: path, events: events)
+        }
+    }
+
+    private func number(_ value: Int) -> String { value.formatted(.number.locale(l.locale)) }
+
+    private func metricColumns(_ count: Int) -> [GridItem] {
+        Array(repeating: GridItem(.flexible(), spacing: 10, alignment: .top), count: count)
+    }
+
+    private func cacheHitRatio(_ records: [UsageRecord]) -> String {
+        var input = 0.0
+        var cached = 0.0
+        for record in records {
+            guard let measured = record.tokens.input, let hits = record.tokens.cachedInput else { continue }
+            input += Double(measured)
+            cached += Double(hits)
+        }
+        guard input > 0 else { return "—" }
+        return (cached / input).formatted(.percent.precision(.fractionLength(0...1)).locale(l.locale))
     }
 
     private var recentPanel: some View {
@@ -431,32 +588,21 @@ struct DashboardView: View {
         }
     }
 
-    private func metrics(_ summary: UsageSummary) -> some View {
-        LazyVGrid(columns: [GridItem(.adaptive(minimum: 170), spacing: 12)], spacing: 12) {
-            metric(l.text("Total tokens", "Token 总量"), summary.total.displayText(l.locale), "number", .indigo)
-            metric(l.text("Input tokens", "输入 Token"), summary.input.displayText(l.locale), "arrow.down.left", .blue)
-            metric(l.text("Output tokens", "输出 Token"), summary.output.displayText(l.locale), "arrow.up.right", .teal)
-            metric(l.text("Est. API cost", "预估 API 成本"), model.costText(summary.cost), "dollarsign", .mint)
-            metric(l.text("Cache hit", "缓存命中"), summary.cacheHit.displayText(l.locale), "tray.and.arrow.down", .purple)
-            metric(l.text("Cache miss", "缓存未命中"), summary.cacheMiss.displayText(l.locale), "tray", .orange)
-            metric(l.text("Cache write", "缓存写入"), summary.cacheWrite.displayText(l.locale), "tray.and.arrow.up", .pink)
-            metric(l.text("Cache tokens", "缓存 Token"), summary.cacheTokens.displayText(l.locale), "archivebox", .purple)
-            metric(l.text("Reasoning", "推理"), summary.reasoning.displayText(l.locale), "sparkle", .cyan)
-        }
-    }
-
     private func metric(_ label: String, _ value: String, _ icon: String, _ tint: Color) -> some View {
-        VStack(alignment: .leading, spacing: 13) {
-            HStack(spacing: 7) {
-                Image(systemName: icon).font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(tint).frame(width: 25, height: 25)
-                    .background(tint.opacity(0.13), in: RoundedRectangle(cornerRadius: 6))
+        HStack(spacing: 10) {
+            Image(systemName: icon).font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(tint).frame(width: 31, height: 31)
+                .background(tint.opacity(0.13), in: RoundedRectangle(cornerRadius: 8))
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(value).font(.system(size: 18, weight: .semibold, design: .monospaced))
+                    .lineLimit(1).minimumScaleFactor(0.62).textSelection(.enabled).help(value)
                 Text(label).font(.caption.weight(.medium)).foregroundStyle(.secondary)
+                    .lineLimit(1).minimumScaleFactor(0.78)
             }
-            Text(value).font(.system(size: 25, weight: .semibold, design: .monospaced))
-                .lineLimit(1).minimumScaleFactor(0.53).textSelection(.enabled)
         }
-        .dashboardPanel(inset: 13)
+        .dashboardPanel(inset: 11)
+        .accessibilityElement(children: .combine)
     }
 }
 
@@ -524,64 +670,445 @@ private struct ModelRow: Identifiable {
     }
 }
 
-private struct TrendPanel: View {
+private struct ModelCostPanel: View {
+    let model: UsageAppModel
     let records: [UsageRecord]
-    let language: AppLanguage
+    @Binding var expanded: Bool
 
-    private struct DayUsage: Identifiable {
-        let date: Date
-        let provider: Provider
-        let tokens: Double
-        var id: String { "\(provider.rawValue):\(date.timeIntervalSinceReferenceDate)" }
+    private let initialCount = 3
+    private var l: AppLanguage { model.language }
+
+    private struct Spend: Identifiable {
+        struct Key: Hashable {
+            let name: String?
+            let vendor: String?
+        }
+
+        let id: Key
+        let latest: Date?
+        let providers: String
+        let cost: CostSummary
+
+        static func isMoreRecent(_ left: Self, _ right: Self) -> Bool {
+            if left.latest != right.latest { return (left.latest ?? .distantPast) > (right.latest ?? .distantPast) }
+            return [left.id.name ?? "", left.id.vendor ?? ""].lexicographicallyPrecedes(
+                [right.id.name ?? "", right.id.vendor ?? ""]
+            )
+        }
     }
 
-    private var days: [DayUsage] {
-        let calendar = Calendar.current
-        var usage: [Date: [Provider: Double]] = [:]
-        for record in records {
-            guard let timestamp = record.timestamp, let tokens = record.tokens.resolvedTotal else { continue }
-            let date = calendar.startOfDay(for: timestamp)
-            usage[date, default: [:]][record.provider, default: 0] += Double(tokens)
-        }
-        let values = usage.flatMap { date, byProvider in
-            byProvider.map { provider, tokens in DayUsage(date: date, provider: provider, tokens: tokens) }
-        }
-        return values.sorted { first, second in
-            if first.date == second.date { return first.provider.rawValue < second.provider.rawValue }
-            return first.date < second.date
-        }
+    private var spending: [Spend] {
+        let grouped = Dictionary(grouping: records) { Spend.Key(name: $0.model, vendor: $0.modelVendor) }
+        return grouped.map { key, events in
+            Spend(
+                id: key, latest: events.compactMap(\.timestamp).max(),
+                providers: Set(events.map { $0.provider.name }).sorted().joined(separator: " · "),
+                cost: UsageSummary(events, pricing: model.snapshot.pricing).cost
+            )
+        }.sorted(by: Spend.isMoreRecent)
     }
 
     var body: some View {
-        let values = days
-        let observed = Set(values.map(\.provider))
-        let providers = Provider.allCases.filter { observed.contains($0) }
+        let all = spending
+        let remaining = all.count - initialCount
         VStack(alignment: .leading, spacing: 12) {
-            Text(language.text("Daily token activity", "每日 Token 用量")).font(.headline)
-            if values.isEmpty {
-                ContentUnavailableView(language.text("No daily token activity", "暂无每日用量"), systemImage: "chart.bar.xaxis")
-                    .frame(height: 175)
+            Text(l.text("Estimated cost by model", "各模型预估成本")).font(.headline)
+            if all.isEmpty {
+                Text(l.text("No model usage for this period.", "此时段暂无模型用量。"))
+                    .foregroundStyle(.secondary)
             } else {
-                Chart(values) { day in
-                    BarMark(x: .value(language.text("Day", "日期"), day.date, unit: .day),
-                            y: .value(language.text("Tokens", "Token 数"), day.tokens))
-                        .foregroundStyle(by: .value("CLI", day.provider.name))
+                HStack {
+                    Text(l.text("Model", "模型")).frame(maxWidth: .infinity, alignment: .leading)
+                    Text(l.text("Last used", "最近使用")).frame(width: 128, alignment: .trailing)
+                    Text(l.text("Est. API cost", "预估 API 成本")).frame(width: 120, alignment: .trailing)
                 }
-                .chartForegroundStyleScale(domain: providers.map(\.name), range: providers.map(providerColor))
-                .chartLegend(.hidden)
-                .chartYAxis { AxisMarks(position: .leading) }
-                .frame(height: 195)
-                HStack(spacing: 12) {
-                    ForEach(providers) { item in
-                        HStack(spacing: 4) {
-                            Circle().fill(providerColor(item)).frame(width: 6, height: 6)
-                            Text(item.name).font(.caption2).foregroundStyle(.secondary)
-                        }
+                .font(.caption.weight(.medium))
+                .foregroundStyle(.secondary)
+
+                ForEach(all.prefix(expanded ? all.count : initialCount)) { item in
+                    Divider()
+                    spendRow(item)
+                }
+
+                if remaining > 0 {
+                    Button {
+                        expanded.toggle()
+                    } label: {
+                        Label(expansionTitle(remaining), systemImage: expanded ? "chevron.up" : "chevron.down")
                     }
+                    .buttonStyle(.link)
                 }
             }
         }
         .dashboardPanel()
+    }
+
+    private func spendRow(_ item: Spend) -> some View {
+        HStack {
+            VStack(alignment: .leading, spacing: 3) {
+                Text(item.id.name ?? l.text("Unknown model", "未知模型")).fontWeight(.medium)
+                Text([item.providers, item.id.vendor].compactMap { $0 }.joined(separator: " · "))
+                    .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+
+            Group {
+                if let lastUsed = item.latest {
+                    Text(lastUsed, format: .dateTime.month(.abbreviated).day().hour().minute())
+                } else {
+                    Text("—")
+                }
+            }
+            .foregroundStyle(.secondary)
+            .frame(width: 128, alignment: .trailing)
+
+            Text(model.costText(item.cost))
+                .fontWeight(.medium).monospacedDigit()
+                .frame(width: 120, alignment: .trailing)
+                .textSelection(.enabled)
+        }
+    }
+
+    private func expansionTitle(_ remaining: Int) -> String {
+        if expanded { return l.text("Show fewer models", "收起模型") }
+        if remaining == 1 { return l.text("Show 1 more model", "展开另 1 个模型") }
+        let count = remaining.formatted(.number.locale(l.locale))
+        return l.text("Show \(count) more models", "展开另 \(count) 个模型")
+    }
+}
+
+private struct ProviderCardData: Identifiable {
+    let provider: Provider
+    let records: [UsageRecord]
+    let summary: UsageSummary
+
+    var id: Provider { provider }
+
+    init(provider: Provider, records: [UsageRecord], pricing: PricingCatalog) {
+        self.provider = provider
+        self.records = records
+        summary = UsageSummary(records, pricing: pricing)
+    }
+}
+
+private enum TokenSeries: String, CaseIterable, Identifiable {
+    case input, output, cache, reasoning
+
+    var id: Self { self }
+
+    var color: Color {
+        switch self {
+        case .input: .blue
+        case .output: .teal
+        case .cache: .orange
+        case .reasoning: .purple
+        }
+    }
+
+    func title(_ l: AppLanguage) -> String {
+        switch self {
+        case .input: l.text("Input", "输入")
+        case .output: l.text("Output", "输出")
+        case .cache: l.text("Cache", "缓存")
+        case .reasoning: l.text("Reasoning", "推理")
+        }
+    }
+
+    func explanation(_ l: AppLanguage) -> String {
+        switch self {
+        case .input: l.text("Input excluding reported cache tokens", "扣除已报告缓存量的输入 Token")
+        case .output: l.text("Output excluding reported reasoning tokens", "扣除已报告推理量的输出 Token")
+        case .cache: l.text("Reported cache reads and writes", "已报告的缓存读取与写入量")
+        case .reasoning: l.text("Reported reasoning output", "已报告的推理输出量")
+        }
+    }
+
+    func count(_ tokens: TokenCounts) -> Double? {
+        let cache = tokens.cachedInput != nil || tokens.cacheWrite != nil
+            ? Double(tokens.cachedInput ?? 0) + Double(tokens.cacheWrite ?? 0) : nil
+        let reasoning = tokens.reasoning.map(Double.init)
+        switch self {
+        case .input: return tokens.input.map { max(0, Double($0) - (cache ?? 0)) }
+        case .output: return tokens.output.map { max(0, Double($0) - (reasoning ?? 0)) }
+        case .cache: return cache
+        case .reasoning: return reasoning
+        }
+    }
+}
+
+private struct ProviderDailyChart: View {
+    let records: [UsageRecord]
+    let language: AppLanguage
+    @State private var visible: Set<TokenSeries> = Set(TokenSeries.allCases)
+
+    private struct Segment: Identifiable {
+        let date: Date
+        let series: TokenSeries
+        let tokens: Double
+        var id: String { "\(date.timeIntervalSinceReferenceDate):\(series.rawValue)" }
+    }
+
+    private var segments: [Segment] {
+        let calendar = Calendar.current
+        let selectedSeries = TokenSeries.allCases.filter { visible.contains($0) }
+        var usage: [Date: [TokenSeries: Double]] = [:]
+        for record in records {
+            guard let timestamp = record.timestamp else { continue }
+            let date = calendar.startOfDay(for: timestamp)
+            for series in selectedSeries {
+                if let count = series.count(record.tokens), count > 0 {
+                    usage[date, default: [:]][series, default: 0] += count
+                }
+            }
+        }
+        return usage.keys.sorted().flatMap { date in
+            selectedSeries.compactMap { series in
+                usage[date]?[series].map { Segment(date: date, series: series, tokens: $0) }
+            }
+        }
+    }
+
+    var body: some View {
+        let values = segments
+        VStack(alignment: .leading, spacing: 12) {
+            Text(language.text("Daily token usage", "每日 Token 用量")).font(.headline)
+            if values.isEmpty {
+                let label = visible.isEmpty ? language.text("Select a token series", "选择 Token 类别")
+                    : language.text("No daily token activity", "暂无每日用量")
+                ContentUnavailableView(label, systemImage: "chart.bar.xaxis").frame(height: 185)
+            } else {
+                Chart(values) { segment in
+                    BarMark(x: .value(language.text("Day", "日期"), segment.date, unit: .day),
+                            y: .value(language.text("Tokens", "Token 数"), segment.tokens))
+                        .foregroundStyle(by: .value(language.text("Token category", "Token 类别"), segment.series.rawValue))
+                        .accessibilityLabel(segment.series.title(language))
+                        .accessibilityValue(segment.tokens.formatted(.number.locale(language.locale)))
+                }
+                .chartForegroundStyleScale(domain: TokenSeries.allCases.map(\.rawValue), range: TokenSeries.allCases.map(\.color))
+                .chartLegend(.hidden)
+                .chartYAxis { AxisMarks(position: .leading) }
+                .frame(height: 210)
+            }
+            HStack(spacing: 7) {
+                ForEach(TokenSeries.allCases) { series in
+                    seriesToggle(series)
+                }
+            }
+        }
+        .dashboardPanel()
+    }
+
+    private func seriesToggle(_ series: TokenSeries) -> some View {
+        let selected = visible.contains(series)
+        return Button {
+            if selected { visible.remove(series) }
+            else { visible.insert(series) }
+        } label: {
+            HStack(spacing: 6) {
+                Circle().fill(selected ? series.color : .clear)
+                    .overlay { Circle().strokeBorder(series.color, lineWidth: 1.2) }
+                    .frame(width: 7, height: 7)
+                Text(series.title(language)).font(.caption.weight(.medium))
+            }
+            .foregroundStyle(selected ? Color.primary : Color.secondary)
+            .padding(.vertical, 6).padding(.horizontal, 9)
+            .background(series.color.opacity(selected ? 0.16 : 0.04), in: Capsule())
+            .overlay { Capsule().strokeBorder(series.color.opacity(selected ? 0.25 : 0.12), lineWidth: 1) }
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+        .accessibilityValue(selected ? language.text("Visible", "显示") : language.text("Hidden", "隐藏"))
+        .help(series.explanation(language))
+    }
+}
+
+private struct DailyHeatmap: View {
+    let records: [UsageRecord]
+    let language: AppLanguage
+
+    private struct Day: Identifiable {
+        let date: Date
+        let tokens: Double
+        var id: Date { date }
+    }
+
+    private var days: [Day] {
+        let calendar = Calendar.current
+        var activity: [Date: Double] = [:]
+        for record in records {
+            guard let date = record.timestamp, let tokens = record.tokens.resolvedTotal else { continue }
+            activity[calendar.startOfDay(for: date), default: 0] += Double(tokens)
+        }
+        let latest = activity.keys.max() ?? calendar.startOfDay(for: Date())
+        return (-41...0).compactMap { offset in
+            guard let date = calendar.date(byAdding: .day, value: offset, to: latest) else { return nil }
+            return Day(date: date, tokens: activity[date, default: 0])
+        }
+    }
+
+    var body: some View {
+        let days = days
+        let maximum = days.map(\.tokens).max() ?? 0
+        VStack(alignment: .leading, spacing: 10) {
+            Text(language.text("Daily activity", "每日活动")).font(.headline)
+            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 3), count: 14), spacing: 3) {
+                ForEach(days) { day in
+                    let intensity = maximum > 0 ? sqrt(day.tokens / maximum) : 0
+                    RoundedRectangle(cornerRadius: 3)
+                        .fill(day.tokens > 0 ? Color.indigo.opacity(0.22 + 0.72 * intensity) : Color.secondary.opacity(0.12))
+                        .frame(height: 15)
+                        .accessibilityLabel(tooltip(day))
+                        .help(tooltip(day))
+                }
+            }
+            HStack {
+                if let first = days.first { Text(first.date, format: .dateTime.month(.abbreviated).day()) }
+                Spacer()
+                if let last = days.last { Text(last.date, format: .dateTime.month(.abbreviated).day()) }
+            }
+            .font(.caption2).foregroundStyle(.secondary)
+        }
+        .frame(minHeight: 111, alignment: .topLeading)
+        .dashboardPanel(inset: 12)
+    }
+
+    private func tooltip(_ day: Day) -> String {
+        let date = day.date.formatted(.dateTime.year().month().day().locale(language.locale))
+        let count = day.tokens.formatted(.number.locale(language.locale))
+        return date + " · " + language.text("\(count) tokens recorded", "已记录 \(count) 个 Token")
+    }
+}
+
+private struct TokenDistribution: View {
+    let records: [UsageRecord]
+    let language: AppLanguage
+
+    var body: some View {
+        let series = TokenSeries.allCases
+        let totals = records.reduce(into: [TokenSeries: Double]()) { totals, record in
+            for kind in series {
+                if let count = kind.count(record.tokens) { totals[kind, default: 0] += count }
+            }
+        }
+        let total = totals.values.reduce(0, +)
+        VStack(alignment: .leading, spacing: 10) {
+            Text(language.text("Token distribution", "Token 分布")).font(.headline)
+            GeometryReader { geometry in
+                HStack(spacing: 0) {
+                    ForEach(series) { item in
+                        if total > 0, let amount = totals[item], amount > 0 {
+                            Rectangle().fill(item.color).frame(width: amount / total * geometry.size.width)
+                        }
+                    }
+                }
+            }
+            .frame(height: 8)
+            .background(Color.secondary.opacity(0.14), in: Capsule())
+            .clipShape(Capsule())
+            .accessibilityHidden(true)
+
+            LazyVGrid(columns: [GridItem(.flexible(), alignment: .leading), GridItem(.flexible(), alignment: .leading)], spacing: 9) {
+                ForEach(series) { item in
+                    distributionLabel(item, tokens: totals[item])
+                }
+            }
+        }
+        .frame(minHeight: 111, alignment: .topLeading)
+        .dashboardPanel(inset: 12)
+    }
+
+    private func distributionLabel(_ series: TokenSeries, tokens: Double?) -> some View {
+        let display = tokens?.formatted(.number.notation(.compactName).locale(language.locale)) ?? "—"
+        let exact = tokens.map { " · " + $0.formatted(.number.locale(language.locale)) } ?? ""
+        return HStack(alignment: .firstTextBaseline, spacing: 4) {
+            Circle().fill(series.color).frame(width: 6, height: 6).accessibilityHidden(true)
+            Text(series.title(language)).foregroundStyle(.secondary)
+            Text(display).monospacedDigit()
+        }
+        .font(.caption2).lineLimit(1).minimumScaleFactor(0.7)
+        .accessibilityElement(children: .combine)
+        .help(series.explanation(language) + exact)
+    }
+}
+
+private struct UsageBreakdown: Identifiable {
+    let id: String
+    let title: String
+    var detail: String?
+    let tokens: Int64?
+    let partialTokens: Bool
+    let conversations: Int
+    let eventCount: Int
+
+    init(id: String, title: String, detail: String? = nil, events: [UsageRecord]) {
+        self.id = id
+        self.title = title
+        self.detail = detail
+        let measured = events.compactMap(\.tokens.resolvedTotal)
+        partialTokens = measured.count < events.count
+        tokens = measured.isEmpty ? nil : measured.reduce(Int64?(0)) { total, count in
+            guard let total else { return nil }
+            let (sum, overflow) = total.addingReportingOverflow(count)
+            return overflow ? nil : sum
+        }
+        conversations = Set(events.map(\.conversation)).count
+        eventCount = events.count
+    }
+}
+
+private struct UsageBreakdownPanel: View {
+    let title: String
+    let rows: [UsageBreakdown]
+    let language: AppLanguage
+    @State private var expanded = false
+
+    var body: some View {
+        let sorted = rows.sorted {
+            if $0.tokens != $1.tokens { return ($0.tokens ?? -1) > ($1.tokens ?? -1) }
+            let order = $0.title.localizedStandardCompare($1.title)
+            return order == .orderedSame ? $0.id < $1.id : order == .orderedAscending
+        }
+        VStack(alignment: .leading, spacing: 10) {
+            Text(title).font(.headline)
+            if sorted.isEmpty {
+                Text(language.text("No usage for this period.", "此时段暂无用量。")).font(.caption).foregroundStyle(.secondary)
+            }
+            ForEach(sorted.prefix(expanded ? sorted.count : 5)) { row in
+                Divider()
+                HStack(alignment: .top, spacing: 6) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(row.title).fontWeight(.medium).lineLimit(1).help(row.detail ?? row.title)
+                        Text(eventDescription(row)).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+                    }
+                    Spacer(minLength: 3)
+                    Text(tokenText(row, compact: true))
+                        .monospacedDigit().foregroundStyle(.secondary)
+                        .help(tokenText(row, compact: false))
+                }
+            }
+            if sorted.count > 5 {
+                Button(expanded ? language.text("Show fewer", "收起") : language.text("Show all", "显示全部")) {
+                    expanded.toggle()
+                }
+                .buttonStyle(.link)
+            }
+        }
+        .dashboardPanel()
+    }
+
+    private func tokenText(_ row: UsageBreakdown, compact: Bool) -> String {
+        guard let tokens = row.tokens else { return "—" }
+        let style = IntegerFormatStyle<Int64>.number.locale(language.locale)
+        return tokens.formatted(compact ? style.notation(.compactName) : style) + (row.partialTokens ? " +" : "")
+    }
+
+    private func eventDescription(_ row: UsageBreakdown) -> String {
+        let sessions = row.conversations.formatted(.number.locale(language.locale))
+        let events = row.eventCount.formatted(.number.locale(language.locale))
+        let conversationWord = row.conversations == 1 ? "conversation" : "conversations"
+        let eventWord = row.eventCount == 1 ? "event" : "events"
+        return language.text("\(sessions) \(conversationWord) · \(events) \(eventWord)", "\(sessions) 个对话 · \(events) 个事件")
     }
 }
 

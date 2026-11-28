@@ -7,6 +7,27 @@ if [[ "$(uname -m)" != arm64 ]]; then
     exit 1
 fi
 
+release_key="${RELEASE_SIGNING_KEY_PATH:-$HOME/Library/Application Support/Clis-Token-Usage Release Signing/ed25519.key}"
+if [[ "$release_key" == '~/'* ]]; then
+    release_key="$HOME/${release_key:2}"
+fi
+export RELEASE_SIGNING_KEY_PATH="$release_key"
+if [[ -e "$release_key" || -L "$release_key" ]]; then
+    expected_signing_key="$(sed -nE 's/.*(^|[[:space:]])signingPublicKey([[:space:]]*:[[:space:]]*String)?[[:space:]]*=[[:space:]]*"([A-Za-z0-9+\/=]+)".*/\3/p' Sources/UsageCore/GitHubUpdates.swift)"
+    if [[ -z "$expected_signing_key" ]]; then
+        echo 'The app source does not declare a release signing public key.' >&2
+        exit 1
+    fi
+    actual_signing_key="$(swift Scripts/sign-release.swift public-key)"
+    if [[ "$actual_signing_key" != "$expected_signing_key" ]]; then
+        echo 'The release key does not match the public key in the app source.' >&2
+        exit 1
+    fi
+elif [[ "${RELEASE_REQUIRE_SIGNATURE:-0}" == 1 ]]; then
+    echo 'A release signature is required. Create or restore the private key before packaging.' >&2
+    exit 1
+fi
+
 swift build --configuration release --arch arm64
 products="$(swift build --configuration release --arch arm64 --show-bin-path)"
 output="$PWD/dist"
@@ -50,11 +71,18 @@ cat > "$staging/update.json" <<MANIFEST
   "url": "https://github.com/$repo/releases/tag/$tag"
 }
 MANIFEST
-for asset in Clis-Token-Usage-macOS-arm64.zip Clis-Token-Usage-terminal-macOS-arm64.zip Clis-Token-Usage-server.zip update.json; do
+assets=(Clis-Token-Usage-macOS-arm64.zip Clis-Token-Usage-terminal-macOS-arm64.zip Clis-Token-Usage-server.zip update.json)
+if [[ -n "${expected_signing_key:-}" ]]; then
+    swift Scripts/sign-release.swift sign "$expected_signing_key" "$staging/${assets[0]}" "$staging/${assets[1]}"
+    assets+=("${assets[0]}.sig" "${assets[1]}.sig")
+else
+    rm -f -- "$output/${assets[0]}.sig" "$output/${assets[1]}.sig"
+fi
+(
+    cd "$staging"
+    shasum -a 256 "${assets[@]}" > SHA256SUMS.txt
+)
+for asset in "${assets[@]}" SHA256SUMS.txt; do
     mv -f "$staging/$asset" "$output/$asset"
 done
-(
-    cd "$output"
-    shasum -a 256 Clis-Token-Usage-*.zip update.json > SHA256SUMS.txt
-)
 printf '%s\n' "$output"

@@ -39,7 +39,8 @@ public actor UsageEngine {
             return AccountStatus(
                 provider: provider, executablePath: executable?.path, windows: prior?.windows ?? [],
                 checkedAt: prior?.checkedAt,
-                message: prior == nil ? "Account quota has not been checked." : prior?.message
+                message: prior == nil ? "Account quota has not been checked." : prior?.message,
+                planName: prior?.planName
             )
         }
         snapshot.remoteStatus = observed.remoteStatus.filter { key, _ in
@@ -61,7 +62,10 @@ public actor UsageEngine {
         }
     }
 
-    public func tick(force: Bool = false, provider: Provider? = nil, fetch: CheckKind = .all) async throws -> UsageSnapshot {
+    public func tick(
+        force: Bool = false, provider: Provider? = nil, fetch: CheckKind = .all,
+        allowCursorKeychainPrompt: Bool = false
+    ) async throws -> UsageSnapshot {
         let settings = try store.read("settings.json", default: AppSettings())
         let now = Date()
         let all = provider.map { [$0] } ?? Provider.allCases
@@ -77,7 +81,9 @@ public actor UsageEngine {
         let hosts = settings.remoteHosts
         let home = paths.home
         let environment = context.environment
-        async let accountResults = Self.checkAccounts(quotas, home: home, environment: environment)
+        async let accountResults = Self.checkAccounts(
+            quotas, home: home, environment: environment, allowCursorKeychainPrompt: allowCursorKeychainPrompt
+        )
         async let remoteResults = Self.readRemote(
             hosts, providers: usage, sshConfig: environment["TOKEN_USAGE_SSH_CONFIG"]
         )
@@ -122,7 +128,17 @@ public actor UsageEngine {
                 for status in fetched {
                     let prior = observations.accounts[status.provider.rawValue]
                     if (status.checkedAt ?? .distantPast) >= (prior?.checkedAt ?? .distantPast) {
-                        observations.accounts[status.provider.rawValue] = status
+                        let canKeepLastReading = status.message == "Allow Cursor sign-in access to load account quota."
+                            || status.message == "The provider did not return account quota. Check your sign-in or API key."
+                        if let prior, !prior.windows.isEmpty, status.windows.isEmpty, canKeepLastReading {
+                            observations.accounts[status.provider.rawValue] = AccountStatus(
+                                provider: status.provider, executablePath: status.executablePath,
+                                windows: prior.windows, checkedAt: prior.checkedAt,
+                                message: status.message, planName: status.planName ?? prior.planName
+                            )
+                        } else {
+                            observations.accounts[status.provider.rawValue] = status
+                        }
                     }
                 }
                 for host in Set(remote.map(\.host)) {
@@ -151,11 +167,16 @@ public actor UsageEngine {
     }
 
     private static func checkAccounts(
-        _ providers: [Provider], home: URL, environment: [String: String]
+        _ providers: [Provider], home: URL, environment: [String: String], allowCursorKeychainPrompt: Bool
     ) async -> [AccountStatus] {
         await withTaskGroup(of: AccountStatus.self, returning: [AccountStatus].self) { group in
             for provider in providers {
-                group.addTask { await AccountProbe.scan(provider: provider, home: home, environment: environment) }
+                group.addTask {
+                    await AccountProbe.scan(
+                        provider: provider, home: home, environment: environment,
+                        allowCursorKeychainPrompt: provider == .cursor && allowCursorKeychainPrompt
+                    )
+                }
             }
             var results: [AccountStatus] = []
             for await status in group { results.append(status) }
@@ -257,10 +278,11 @@ public actor UsageEngine {
 
     public func checkForUpdate() async throws -> AppUpdate? {
         let settings = try store.read("settings.json", default: AppSettings())
-        guard let feed = settings.updateManifestURL else {
-            throw UsageError.operation("Set an HTTPS update manifest URL in Settings.")
+        if let feed = settings.updateManifestURL,
+           let custom = try await UpdateFeed.check(feed) {
+            return custom
         }
-        return try await UpdateFeed.check(feed)
+        return try await GitHubUpdates.check()
     }
 }
 

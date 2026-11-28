@@ -47,6 +47,9 @@ private struct SourceCard: View {
     private var l: AppLanguage { model.language }
     private var source: SourceStatus? { model.snapshot.sources.first { $0.provider == provider } }
     private var account: AccountStatus? { model.snapshot.accounts.first { $0.provider == provider } }
+    private var savedCursorEvents: Int {
+        provider == .cursor ? model.snapshot.records.count { $0.provider == .cursor } : 0
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -75,14 +78,18 @@ private struct SourceCard: View {
                 Text(usageStatus)
                     .foregroundStyle(source?.failures ?? 0 > 0 ? Color.orange : Color.secondary)
                 Spacer()
-                if let source {
-                    Text(source.events.formatted(.number.locale(l.locale)) + (l.isChinese ? " 个事件" : " events"))
+                if source != nil || savedCursorEvents > 0 {
+                    let eventCount = max(source?.events ?? 0, savedCursorEvents)
+                    Text(eventCount.formatted(.number.locale(l.locale)) + (l.isChinese ? " 个事件" : " events"))
                         .monospacedDigit().foregroundStyle(.secondary)
                 }
             }
             .font(.caption)
             if let note = source?.note {
                 Text(l.sourceNote(note)).font(.caption).foregroundStyle(.secondary)
+            }
+            if provider == .cursor {
+                CursorCaptureGuide(model: model, executablePath: account?.executablePath, installationChecked: account != nil)
             }
             Divider()
             Text(l.text("Account quota", "账户配额")).font(.subheadline.weight(.medium))
@@ -91,6 +98,13 @@ private struct SourceCard: View {
             } else {
                 Text(account?.message.map(l.accountNote) ?? l.text("Waiting for first check", "等待首次检测"))
                     .foregroundStyle(.secondary).font(.caption)
+            }
+            if provider == .cursor, account?.message == "Allow Cursor sign-in access to load account quota." {
+                Button(l.text("Use Cursor sign-in…", "使用 Cursor 登录状态…")) {
+                    model.requestCursorQuotaAccess()
+                }
+                .font(.caption)
+                .disabled(model.isRefreshing)
             }
             if let date = account?.checkedAt {
                 HStack(spacing: 4) {
@@ -110,6 +124,9 @@ private struct SourceCard: View {
     }
 
     private var usageStatus: String {
+        if savedCursorEvents > 0 && (source?.events ?? 0) == 0 {
+            return l.text("Saved usage available", "已保存用量")
+        }
         guard let source else { return l.text("Waiting for first scan", "等待首次扫描") }
         if source.failures > 0 { return l.text("Some files could not be read", "部分文件无法读取") }
         if source.events > 0 { return l.text("Usage available", "已读取用量") }

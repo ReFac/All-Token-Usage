@@ -11,6 +11,7 @@ struct TokenUsageApp: App {
     var body: some Scene {
         Window(model.language.text("Token Usage", "Token 用量"), id: "dashboard") {
             DashboardHost(model: model, lifecycle: lifecycle)
+                .preferredColorScheme(model.colorScheme)
                 .task { model.start() }
                 .fileImporter(
                     isPresented: $model.showImporter, allowedContentTypes: [.json, .plainText, .data]
@@ -39,11 +40,12 @@ struct TokenUsageApp: App {
             get: { model.settings.showMenuBar },
             set: { enabled in model.modifySettings { $0.showMenuBar = enabled } }
         )) {
-            StatusMenu(model: model)
+            QuotaMenu(model: model).preferredColorScheme(model.colorScheme)
         } label: {
             Label(model.language.text("Token Usage", "Token 用量"), systemImage: "chart.bar.xaxis")
                 .task { model.start() }
         }
+        .menuBarExtraStyle(.window)
     }
 }
 
@@ -77,33 +79,6 @@ private struct DashboardHost: View {
     }
 }
 
-private struct StatusMenu: View {
-    @Environment(\.openWindow) private var openWindow
-    let model: UsageAppModel
-
-    private var l: AppLanguage { model.language }
-
-    var body: some View {
-        let calendar = Calendar.current
-        let today = model.snapshot.records.filter { $0.timestamp.map(calendar.isDateInToday) == true }
-        let summary = UsageSummary(today, pricing: model.snapshot.pricing)
-        Text(l.text("Tokens today", "今日 Token") + " · " + summary.total.displayText(l.locale))
-        Button(l.text("Open dashboard", "打开用量面板")) { open(.overview) }
-        Button(l.text("Sources and quota", "数据源与配额")) { open(.sources) }
-        Button(l.text("Refresh usage", "刷新用量")) { model.refresh() }.disabled(model.isRefreshing)
-        Divider()
-        Button(l.text("Settings…", "设置…")) { open(.settings) }
-        Button(l.text("Quit Token Usage", "退出 Token 用量")) { NSApp.terminate(nil) }
-            .keyboardShortcut("q")
-    }
-
-    private func open(_ page: DashboardPage) {
-        model.page = page
-        openWindow(id: "dashboard")
-        NSApp.activate()
-    }
-}
-
 @MainActor
 @Observable
 final class UsageAppModel {
@@ -111,6 +86,7 @@ final class UsageAppModel {
     @ObservationIgnored private var pollTask: Task<Void, Never>?
     @ObservationIgnored private var automaticScan: Task<Void, Never>?
     @ObservationIgnored private var settingsWrite: Task<Void, Never>?
+    @ObservationIgnored private var lastAutomaticUpdate = Date.distantPast
     @ObservationIgnored private var settingsRevision = 0
     @ObservationIgnored private var savedSettingsRevision = 0
     var page: DashboardPage = .overview
@@ -119,6 +95,7 @@ final class UsageAppModel {
     var isRefreshing = false
     var isRefreshingPrices = false
     var isCheckingUpdate = false
+    var isInstallingUpdate = false
     var showImporter = false
     var showExporter = false
     var exportDocument: UsageFile?
@@ -129,6 +106,13 @@ final class UsageAppModel {
     var availableUpdate: AppUpdate?
 
     var language: AppLanguage { settings.language }
+    var colorScheme: ColorScheme? {
+        switch settings.theme ?? .system {
+        case .system: nil
+        case .light: .light
+        case .dark: .dark
+        }
+    }
 
     func start() {
         guard pollTask == nil else { return }
@@ -142,6 +126,12 @@ final class UsageAppModel {
             }
 
             while !Task.isCancelled {
+                if settings.automaticUpdatesEnabled, !isCheckingUpdate, !isInstallingUpdate,
+                   !showImporter, !showExporter, Bundle.main.bundleURL.pathExtension == "app",
+                   Date().timeIntervalSince(lastAutomaticUpdate) >= 12 * 60 * 60 {
+                    lastAutomaticUpdate = Date()
+                    checkForUpdate(automatically: true)
+                }
                 if !isRefreshing {
                     let scan = Task { await performRefresh() }
                     automaticScan = scan
@@ -161,6 +151,22 @@ final class UsageAppModel {
             await automaticScan?.value
             await settingsWrite?.value
             await performRefresh(force: true, provider: provider)
+        }
+    }
+
+    func requestCursorQuotaAccess() {
+        guard !isRefreshing else { return }
+        isRefreshing = true
+        Task {
+            defer { isRefreshing = false }
+            await automaticScan?.value
+            do {
+                accept(try await engine.tick(
+                    force: true, provider: .cursor, fetch: .quota, allowCursorKeychainPrompt: true
+                ))
+            } catch {
+                actionMessage = language.text("Could not refresh Cursor quota.", "无法刷新 Cursor 配额。")
+            }
         }
     }
 
@@ -219,6 +225,14 @@ final class UsageAppModel {
     func updateDock() {
         let desired: NSApplication.ActivationPolicy = settings.showDock ? .regular : .accessory
         if NSApp.activationPolicy() != desired { NSApp.setActivationPolicy(desired) }
+        let appearance: NSAppearance.Name? = switch settings.theme ?? .system {
+        case .system: nil
+        case .light: .aqua
+        case .dark: .darkAqua
+        }
+        if NSApp.appearance?.name != appearance {
+            NSApp.appearance = appearance.flatMap { NSAppearance(named: $0) }
+        }
     }
 
     func installTerminal(automatically: Bool = false) {
@@ -281,8 +295,8 @@ final class UsageAppModel {
         }
     }
 
-    func checkForUpdate() {
-        guard !isCheckingUpdate else { return }
+    func checkForUpdate(automatically: Bool = false) {
+        guard !isCheckingUpdate, !isInstallingUpdate else { return }
         isCheckingUpdate = true
         updateMessage = nil
         availableUpdate = nil
@@ -290,12 +304,34 @@ final class UsageAppModel {
             defer { isCheckingUpdate = false }
             do {
                 await settingsWrite?.value
-                availableUpdate = try await engine.checkForUpdate()
-                if availableUpdate == nil {
+                availableUpdate = try await (automatically ? GitHubUpdates.check() : engine.checkForUpdate())
+                if automatically, let release = availableUpdate,
+                   settings.automaticUpdatesEnabled, release.canInstallDesktop {
+                    installUpdate(release, activate: false)
+                } else if availableUpdate == nil && !automatically {
                     updateMessage = language.text("You're using the latest version.", "当前已是最新版本。")
                 }
             } catch {
-                updateMessage = language.text("Could not check for updates.", "无法检查更新。")
+                if !automatically {
+                    updateMessage = language.text("Could not check for updates.", "无法检查更新。")
+                }
+            }
+        }
+    }
+
+    func installUpdate(_ release: AppUpdate, activate: Bool = true) {
+        guard !isInstallingUpdate else { return }
+        isInstallingUpdate = true
+        updateMessage = language.text("Downloading and verifying the update…", "正在下载和验证更新…")
+        Task {
+            defer { isInstallingUpdate = false }
+            do {
+                await settingsWrite?.value
+                try await GitHubUpdates.installDesktop(release, at: Bundle.main.bundleURL, activate: activate)
+                NSApp.terminate(nil)
+            } catch {
+                updateMessage = language.text("Could not install the update.", "无法安装更新。")
+                if !language.isChinese { updateMessage = error.localizedDescription }
             }
         }
     }
@@ -329,12 +365,16 @@ private struct SettingsDelta: Sendable {
 
     func apply(to current: inout AppSettings) {
         if previous.language != next.language { current.language = next.language }
+        if previous.theme != next.theme { current.theme = next.theme }
         if previous.showMenuBar != next.showMenuBar { current.showMenuBar = next.showMenuBar }
         if previous.showDock != next.showDock { current.showDock = next.showDock }
         if previous.refreshPricesAutomatically != next.refreshPricesAutomatically {
             current.refreshPricesAutomatically = next.refreshPricesAutomatically
         }
         if previous.updateManifestURL != next.updateManifestURL { current.updateManifestURL = next.updateManifestURL }
+        if previous.installUpdatesAutomatically != next.installUpdatesAutomatically {
+            current.installUpdatesAutomatically = next.installUpdatesAutomatically
+        }
 
         for key in Set(previous.polling.keys).union(next.polling.keys) where previous.polling[key] != next.polling[key] {
             current.polling[key] = next.polling[key]

@@ -3,6 +3,10 @@ import Foundation
 
 public enum TerminalInstaller {
     public static func install(bundled: URL, paths: AppPaths = AppPaths()) throws -> URL {
+        try install(bundled: bundled, paths: paths, replacingExecutable: nil)
+    }
+
+    static func install(bundled: URL, paths: AppPaths, replacingExecutable: URL?) throws -> URL {
         let destination = paths.terminalExecutable
         let marker = destination.deletingLastPathComponent().appending(path: ".token-usage-installed")
         let manager = FileManager.default
@@ -20,7 +24,8 @@ public enum TerminalInstaller {
                 }
                 return destination
             }
-            guard (try? String(contentsOf: marker, encoding: .utf8)) == oldDigest else {
+            guard (try? String(contentsOf: marker, encoding: .utf8)) == oldDigest
+                || replacingExecutable?.standardizedFileURL.path == destination.standardizedFileURL.path else {
                 throw UsageError.operation("An unmanaged token-usage executable already exists at ~/.local/bin.")
             }
         }
@@ -44,10 +49,15 @@ public struct AppUpdate: Codable, Sendable {
     public let version: String
     public let url: URL
     public let notes: String?
+    var githubAssets: [GitHubUpdates.Asset]?
+
+    public var canInstallDesktop: Bool {
+        GitHubUpdates.hasSignedAsset("Clis-Token-Usage-macOS-arm64.zip", in: githubAssets)
+    }
 }
 
 public enum UpdateFeed {
-    public static let version = "1.0.0"
+    public static let version = "1.1.0"
 
     public static func check(_ url: URL) async throws -> AppUpdate? {
         guard url.isHTTPS else { throw UsageError.operation("The update feed must use HTTPS.") }
@@ -59,15 +69,25 @@ public enum UpdateFeed {
             throw UsageError.operation("The update feed could not be read.")
         }
         let release = try JSONDecoder().decode(AppUpdate.self, from: data)
-        guard release.url.isHTTPS, let incoming = parts(release.version), let current = parts(version) else {
+        guard release.url.isHTTPS, let newer = isNewer(release.version, than: version) else {
             throw UsageError.invalidData("Invalid version or download URL in the update feed.")
         }
-        return current.lexicographicallyPrecedes(incoming) ? release : nil
+        return newer ? AppUpdate(version: release.version, url: release.url, notes: release.notes) : nil
+    }
+
+    static func isNewer(_ candidate: String, than installed: String) -> Bool? {
+        guard let incoming = parts(candidate), let current = parts(installed) else { return nil }
+        return current.lexicographicallyPrecedes(incoming)
     }
 
     private static func parts(_ version: String) -> [Int]? {
-        let parts = version.split(separator: ".", omittingEmptySubsequences: false).compactMap { Int($0) }
-        guard parts.count == 3, parts.allSatisfy({ $0 >= 0 }) else { return nil }
+        let pieces = version.split(separator: ".", omittingEmptySubsequences: false)
+        guard pieces.count == 3, pieces.allSatisfy({ piece in
+            !piece.isEmpty && piece.utf8.allSatisfy { (48...57).contains($0) }
+                && (piece.count == 1 || piece.first != "0")
+        }) else { return nil }
+        let parts = pieces.compactMap { Int($0) }
+        guard parts.count == 3 else { return nil }
         return parts
     }
 }

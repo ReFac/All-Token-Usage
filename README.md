@@ -1,6 +1,8 @@
 # Clis-Token-Usage
 
-A local macOS dashboard and Terminal tool for tracking AI CLI token usage by conversation and model. The desktop and Terminal editions share the same usage history, settings, prices, and SSH hosts. The interface supports English and Simplified Chinese. Other system languages fall back to English.
+[简体中文](README.zh-CN.md)
+
+A local macOS dashboard and Terminal tool for tracking AI CLI token usage by conversation and model. The desktop and Terminal editions share the same usage history, settings, prices, and SSH hosts. The interface defaults to English and also supports Simplified Chinese. Choose Light, Dark, or Match macOS in Appearance.
 
 ## Install
 
@@ -31,14 +33,14 @@ token-usage overview --days 7
 token-usage sessions --provider codex --json
 token-usage models --provider claude
 token-usage accounts
-token-usage settings polling codex usage 30
-token-usage settings polling codex quota 300
+token-usage settings polling codex usage 0.5
+token-usage settings polling codex quota '4"30'
 token-usage settings language zh-CN
 token-usage pricing refresh
 token-usage watch
 ```
 
-In **Settings → Polling** or with the `settings polling` command, set independent token and account-quota intervals for each CLI. The defaults are 60 seconds for tokens and 300 seconds for quotas. Intervals may be set from 15 to 86,400 seconds or disabled with `off`. Use the desktop refresh button or `token-usage scan` for an immediate check. Use `token-usage watch` for continuous checks in the Terminal edition.
+In **Settings → Polling** or with the `settings polling` command, set independent token and account-quota intervals for each CLI. The defaults are 1 minute for tokens and 5 minutes for quotas. Enter 0.25–1,440 minutes or disable either interval with `off`. Both `4.5` and `4"30` mean 4 minutes and 30 seconds. Use the desktop refresh button or `token-usage scan` for an immediate check. Use `token-usage watch` for continuous checks in the Terminal edition.
 
 ### SSH server
 
@@ -60,9 +62,9 @@ You can also add an existing SSH alias or a `user@host` destination in **Setting
 ## Usage sources
 
 - **Codex** reads session rollouts and archived transcripts, including Zstandard archives. **Claude Code** reads project transcripts and deduplicates repeated assistant message usage.
-- **Grok** reads Grok Build CLI usage ledgers and legacy CLI session updates. **Antigravity** reads local `agy` conversation databases. Legacy Antigravity files without readable usage metadata have no counts.
+- **Grok** reads Grok Build CLI usage ledgers and legacy CLI session updates. **Antigravity** reads conversation databases and transcripts from the desktop app, CLI, and IDE. Legacy encrypted conversations without a transcript do not expose token counts.
 - **OpenCode** reads the local SQLite session database or legacy message storage. **ZCode** reads local SQLite usage and retained request logs. **Kimi CLI** reads session wire logs. Older Kimi versions may report counts without a model ID.
-- **Cursor** supports structured Cursor CLI results. Ordinary interactive history lacks token counts. Use a captured headless session for request-level metering.
+- **Cursor** supports structured Cursor CLI results. Ordinary interactive history lacks token counts. Capture a headless session or import compatible Cursor Enterprise telemetry for request-level metering. [Cursor usage guide](docs/cursor-usage.md)
 
 ```sh
 agent -p --output-format stream-json "Summarize this repository" |
@@ -71,7 +73,11 @@ agent -p --output-format stream-json "Summarize this repository" |
 
 You can import structured Cursor or Grok reports from the app or with `token-usage import FILE --provider cursor`. Both editions can import and export canonical JSON. Each exported usage record has `provider`, `conversationID`, `eventID`, `tokens`, and any available model, timestamp, project, or host metadata. Canonical JSON Lines is accepted as an import format.
 
-## Token counts, estimates, and account quotas
+## Dashboard and account quotas
+
+Overall shows token activity, composition, provider cards, and costs by model. The model list starts with the three most recently used models. Expand it to see the rest. Select a CLI in the Overview toolbar to get daily usage and costs for that CLI. Click the Input, Output, Cache, or Reasoning legend buttons to show or hide those series.
+
+The menu bar shows account usage in compact or detailed views, with used or remaining percentages and reset times. Expand a provider to see every reported window, such as a five-hour window, a weekly allowance, or the available Cursor plan buckets.
 
 Counts use reported request telemetry. **Input** includes ordinary input, cache hits, and cache writes. **Cache miss** is input minus cache hits, so it includes any newly written cache tokens. **Cache tokens** combines reported cache reads and writes. **Cache write** and **Reasoning** are component counts. A dash means unavailable and `+` indicates an aggregate with incomplete telemetry.
 
@@ -83,7 +89,11 @@ Local history and settings are stored in `~/Library/Application Support/CLI Toke
 
 ## Updates and building
 
-Both editions can check an HTTPS release manifest that contains `version`, `url`, and optional `notes`. Set it in **Settings → Updates** or with `token-usage settings update-feed URL`, then use **Check for Updates** or `token-usage updates check`. The release provides an example `update.json` manifest.
+The desktop app checks public GitHub Releases at launch and every 12 hours. **Settings → App updates** lets you disable automatic installation or select **Check for updates** and **Install and relaunch**. The updater verifies the signed archive and replaces the installed bundle before relaunching. The refreshed app also updates its installed Terminal command.
+
+Use `token-usage updates check` or `token-usage updates install` in Terminal. The install command updates the desktop app when present, or updates the standalone command at `~/.local/bin/token-usage`. The GitHub updater was introduced in v1.1.0. An installation of v1.0.0 needs a one-time upgrade to v1.1.0.
+
+An optional HTTPS manifest containing `version`, `url`, and optional `notes` can also provide custom release notices.
 
 On Apple silicon with Xcode 26 or later:
 
@@ -92,4 +102,6 @@ swift test
 ./Scripts/package.sh
 ```
 
-The release archives, manifest, and SHA-256 checksums are generated in `dist/`. The CLI integration and polling settings were informed by [Orca's open-source usage tracking](https://orca.dev/docs/agents/usage-tracking).
+The release archives, manifest, and SHA-256 checksums are generated in `dist/`. For a distributable automatic update, run `RELEASE_REQUIRE_SIGNATURE=1 ./Scripts/package.sh` with the release key. Publish both macOS archives together with their `.zip.sig` sidecars. [Release signing instructions](docs/release-signing.md)
+
+The CLI integration and polling settings were informed by [Orca's open-source usage tracking](https://orca.dev/docs/agents/usage-tracking).

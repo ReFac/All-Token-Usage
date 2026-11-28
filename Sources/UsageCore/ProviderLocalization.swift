@@ -6,6 +6,8 @@ public extension AppLanguage {
         let names = [
             "Five-hour limit": "5 小时上限", "Weekly limit": "每周上限", "Monthly limit": "每月上限",
             "Daily limit": "每日上限", "Primary limit": "主要上限", "Secondary limit": "次要上限",
+            "Cursor Models": "Cursor 模型", "Other Models": "其他模型", "Plan": "套餐",
+            "On-demand limit": "按需用量上限",
         ]
         return name.components(separatedBy: " · ").map { names[$0] ?? $0 }.joined(separator: " · ")
     }
@@ -29,6 +31,16 @@ public extension AppLanguage {
             return "获取 ZCode 配额需要 Z.ai Coding Plan API 密钥。"
         case "The provider returned no quota windows.":
             return "服务商未返回任何配额周期。"
+        case "Set CURSOR_USAGE_COOKIE to read Cursor quota from the dashboard.":
+            return "设置 CURSOR_USAGE_COOKIE 后可从 Cursor 账户面板读取配额。"
+        case "Allow Cursor sign-in access to load account quota.":
+            return "允许访问 Cursor 登录状态后可读取账户配额。"
+        case "Sign in to Cursor to load account quota.":
+            return "登录 Cursor 后可读取账户配额。"
+        case "The Cursor sign-in expired. Sign in again in Cursor.":
+            return "Cursor 登录已过期，请在 Cursor 中重新登录。"
+        case "Cursor reports unlimited account quota.":
+            return "Cursor 报告此账户的配额不限量。"
         case "CLI executable not found.":
             return "未找到 CLI 可执行文件。"
         default:
@@ -42,6 +54,8 @@ public extension AppLanguage {
         case "Account quota has not been checked.": return "尚未检测账户配额。"
         case "Reads local agy conversation databases. Usage is unavailable for legacy encrypted .pb files and requests without recorded counts.":
             return "读取本机 agy 会话数据库。旧版加密 .pb 文件及未记录用量的请求无法统计。"
+        case "Reads Antigravity app, CLI, and IDE conversation databases and transcripts. Legacy encrypted .pb files without a transcript do not expose token counts.":
+            return "读取 Antigravity 桌面版、CLI 和 IDE 的会话数据库及日志。没有会话日志的旧版加密 .pb 文件无法提供 Token 计数。"
         case "Reads the local usage database and falls back to retained request logs for conversations without database usage.":
             return "读取本机用量数据库。没有数据库用量的会话可从仍保留的请求日志回溯。"
         case "OpenCode is using an in-memory database. Its usage is unavailable from local storage.":
@@ -52,6 +66,10 @@ public extension AppLanguage {
             return "读取 Grok Build 保存的用量及已完成轮次。部分旧版本未保存模型用量。"
         case "Reads Cursor CLI structured results. Interactive history does not expose token counts. Auto-routed usage can lack a resolved model.":
             return "读取 Cursor CLI 的结构化结果。交互式历史不包含 Token 计数，自动路由记录可能缺少实际模型。"
+        case "No Cursor usage files were found. Capture a headless CLI run or import a recorded file.":
+            return "未找到 Cursor 用量文件。可捕获非交互式 CLI 运行，或导入已记录的文件。"
+        case "Cursor files were found without recorded token counts. Capture a headless CLI run or import a recorded file.":
+            return "已找到 Cursor 文件，但其中没有记录 Token 计数。可捕获非交互式 CLI 运行，或导入已记录的文件。"
         default:
             return message
         }

@@ -6,15 +6,89 @@ enum AntigravityAdapter {
         let roots = [
             context.directory(".gemini/antigravity-cli", environment: "ANTIGRAVITY_CLI_DIR"),
             context.directory(".gemini/antigravity"),
+            context.directory(".gemini/antigravity-ide"),
         ]
-        let files = Set(roots.flatMap { root in
-            context.files(in: root.appendingPathComponent("conversations")) { file in
+        let databases = Set(roots.flatMap { root in
+            let conversations = root.appendingPathComponent("conversations").resolvingSymlinksInPath()
+            return context.files(in: conversations) { file in
                 file.pathExtension == "db"
             }
         })
-        var result = context.collect(files.sorted { $0.path < $1.path }, sqlite: true, parse: readConversation)
-        result.note = "Reads local agy conversation databases. Usage is unavailable for legacy encrypted .pb files and requests without recorded counts."
+        var result = context.collect(databases.sorted { $0.path < $1.path }, sqlite: true, parse: readConversation)
+        let transcripts = Set(roots.flatMap(transcriptFiles))
+        result.merge(context.collect(transcripts.sorted { $0.path < $1.path }, parse: readTranscript))
+
+        // SQLite retains the exact reasoning counter and the underlying model ID.
+        // The transcript uses the same conversation and step IDs and can fill gaps.
+        var records: [String: UsageRecord] = [:]
+        for record in result.records where record.isValid && (record.tokens.resolvedTotal ?? 0) > 0 {
+            if let existing = records[record.id] {
+                let model = existing.model ?? record.model
+                records[record.id] = UsageRecord(
+                    provider: existing.provider, conversationID: existing.conversationID, eventID: existing.eventID,
+                    model: model, timestamp: existing.timestamp ?? record.timestamp,
+                    tokens: existing.tokens, title: existing.title ?? record.title, project: existing.project ?? record.project,
+                    modelVendor: existing.modelVendor ?? vendor(for: model)
+                )
+            } else {
+                records[record.id] = record
+            }
+        }
+        result.records = records.values.sorted(by: UsageRecord.isNewer)
+        result.note = "Reads Antigravity app, CLI, and IDE conversation databases and transcripts. Legacy encrypted .pb files without a transcript do not expose token counts."
         return result
+    }
+
+    private static func transcriptFiles(_ root: URL) -> [URL] {
+        let brain = root.appendingPathComponent("brain", isDirectory: true).resolvingSymlinksInPath()
+        let manager = FileManager.default
+        let conversations = (try? manager.contentsOfDirectory(
+            at: brain, includingPropertiesForKeys: [], options: [.skipsHiddenFiles]
+        )) ?? []
+        return conversations.flatMap { conversation in
+            let logs = conversation.appendingPathComponent(".system_generated/logs", isDirectory: true)
+            return ["transcript.jsonl", "transcript_full.jsonl"].compactMap { name in
+                let url = logs.appendingPathComponent(name)
+                return (try? url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true ? url : nil
+            }
+        }
+    }
+
+    private static func readTranscript(_ url: URL) throws -> [UsageRecord] {
+        let conversation = url.deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent().lastPathComponent
+        var records: [UsageRecord] = []
+        try JSONLines.read(url) { line in
+            guard line["type"] as? String == "PLANNER_RESPONSE",
+                  let index = JSONFields.integer(line["step_index"]), index >= 0,
+                  let uncached = JSONFields.integer(line["input_tokens"]), uncached >= 0,
+                  let output = JSONFields.integer(line["output_tokens"]), output >= 0
+            else { return }
+            let cache = JSONFields.integer(line["cache_read_tokens"])
+            // Transcript input excludes cached tokens. Its output already includes reasoning.
+            guard cache.map({ $0 >= 0 }) != false, let input = added(uncached, cache) else { return }
+            let model = transcriptModel(line["model"] as? String)
+            records.append(UsageRecord(
+                provider: .antigravity, conversationID: conversation, eventID: String(index),
+                model: model, timestamp: JSONFields.date(line["created_at"]),
+                tokens: TokenCounts(
+                    input: input, output: output, total: adding(input, output), cachedInput: cache,
+                    reasoning: JSONFields.integer(line["reasoning_tokens"] ?? line["thinking_tokens"])
+                ),
+                modelVendor: vendor(for: model)
+            ))
+        }
+        return records
+    }
+
+    private static func transcriptModel(_ value: String?) -> String? {
+        guard let name = value?.nilIfEmpty, !name.hasPrefix("MODEL_PLACEHOLDER_"),
+              !name.allSatisfy({ $0.isNumber || $0 == "M" || $0 == "m" }) else { return nil }
+        if name.hasPrefix("gemini-"), let effort = name.split(separator: "-").last,
+           ["minimal", "low", "medium", "high", "xhigh", "max"].contains(effort) {
+            return String(name.dropLast(effort.count + 1))
+        }
+        return name
     }
 
     private static func readConversation(_ url: URL) throws -> [UsageRecord] {

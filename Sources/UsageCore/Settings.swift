@@ -19,6 +19,12 @@ public enum AppLanguage: String, CaseIterable, Codable, Sendable, Identifiable {
     public func text(_ english: String, _ chinese: String) -> String { isChinese ? chinese : english }
 }
 
+public enum DisplayTheme: String, CaseIterable, Codable, Sendable, Identifiable {
+    case system, light, dark
+
+    public var id: String { rawValue }
+}
+
 public struct PollingSettings: Codable, Equatable, Sendable {
     public static let allowedSeconds = 15...86_400
     public var usageSeconds: Int?
@@ -44,15 +50,19 @@ public struct RemoteHost: Codable, Hashable, Identifiable, Sendable {
 }
 
 public struct AppSettings: Codable, Equatable, Sendable {
-    public var language: AppLanguage = .system
+    public var language: AppLanguage = .english
+    public var theme: DisplayTheme?
     public var showMenuBar = true
     public var showDock = true
     public var refreshPricesAutomatically = true
     public var updateManifestURL: URL?
+    public var installUpdatesAutomatically: Bool?
     public var polling: [String: PollingSettings] = [:]
     public var remoteHosts: [RemoteHost] = []
 
     public init() {}
+
+    public var automaticUpdatesEnabled: Bool { installUpdatesAutomatically ?? true }
 
     public func polling(for provider: Provider) -> PollingSettings {
         polling[provider.rawValue] ?? PollingSettings()
@@ -66,7 +76,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
         for settings in polling.values {
             for interval in [settings.usageSeconds, settings.quotaSeconds].compactMap({ $0 }) {
                 guard PollingSettings.allowedSeconds.contains(interval) else {
-                    throw UsageError.invalidData("The interval must be 15–86400 seconds, or off.")
+                    throw UsageError.invalidData(PollingInterval.inputHint(.english))
                 }
             }
         }

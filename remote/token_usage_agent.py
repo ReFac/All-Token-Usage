@@ -574,10 +574,19 @@ def grok_metadata(path):
             project = (path.parent.parent / ".cwd").read_text(encoding="utf-8").strip()
         except (OSError, UnicodeError):
             pass
-    return title, project
+    return title, project, timestamp(summary.get("forked_at"))
 
 
-def grok_turns(report, session, title=None, project=None):
+def grok_owns(time, forked_at):
+    stamp = timestamp(time)
+    if not stamp or not forked_at:
+        return True
+    return datetime.datetime.fromisoformat(stamp.replace("Z", "+00:00")) >= (
+        datetime.datetime.fromisoformat(forked_at.replace("Z", "+00:00"))
+    )
+
+
+def grok_turns(report, session, title=None, project=None, forked_at=None):
     session = report.get("sessionId") or session
     turns = report.get("turns")
     if not isinstance(turns, list):
@@ -585,8 +594,9 @@ def grok_turns(report, session, title=None, project=None):
     for turn in turns:
         turn = obj(turn)
         number = integer(turn.get("turnNumber"))
-        if number:
-            yield from grok_result(turn, session, f"native-turn:{number}", turn.get("endedAt"), title, project)
+        time = turn.get("endedAt")
+        if number and grok_owns(time, forked_at):
+            yield from grok_result(turn, session, f"native-turn:{number}", time, title, project)
 
 
 def grok_ledger(path):
@@ -594,7 +604,7 @@ def grok_ledger(path):
 
 
 def grok_updates(path):
-    title, project = grok_metadata(path)
+    title, project, forked_at = grok_metadata(path)
     session = path.parent.name
     turn = 0
     for _, line in json_lines(path):
@@ -609,7 +619,8 @@ def grok_updates(path):
         meta = obj(params.get("_meta"))
         event = update.get("prompt_id") or meta.get("eventId") or f"completed-{turn}"
         time = meta.get("agentTimestampMs", line.get("timestamp"))
-        yield from grok_result(usage, session, f"native-update:{event}", time, title, project)
+        if grok_owns(time, forked_at):
+            yield from grok_result(usage, session, f"native-update:{event}", time, title, project)
 
 
 def grok_capture(path):
@@ -812,6 +823,39 @@ def unique(values):
     return next(iter(values)) if values and len(values) == 1 else None
 
 
+def antigravity_vendor(model):
+    if isinstance(model, str):
+        for prefix, vendor in (("gemini-", "google"), ("claude-", "anthropic"), ("gpt-", "openai")):
+            if model.lower().startswith(prefix):
+                return vendor
+    return None
+
+
+def antigravity_transcript(path):
+    conversation = path.parents[2].name
+    for _, line in json_lines(path):
+        if line.get("type") != "PLANNER_RESPONSE":
+            continue
+        step = integer(line.get("step_index"))
+        uncached = integer(line.get("input_tokens"))
+        output = integer(line.get("output_tokens"))
+        cache = integer(line.get("cache_read_tokens"))
+        if step is None or uncached is None or output is None:
+            continue
+        inp = token_sum(uncached, cache)
+        model = explicit_model(line.get("model"))
+        if model and (model.startswith("MODEL_PLACEHOLDER_") or model.strip("mM").isdecimal()):
+            model = None
+        if model and model.startswith("gemini-"):
+            base, _, suffix = model.rpartition("-")
+            if suffix in ("minimal", "low", "medium", "high", "xhigh", "max"):
+                model = base
+        yield record("antigravity", conversation, str(step), {
+            "input": inp, "output": output, "total": token_sum(inp, output), "cachedInput": cache,
+            "reasoning": integer(first(line, "reasoning_tokens", "thinking_tokens")),
+        }, model=model, time=line.get("created_at"), vendor=antigravity_vendor(model))
+
+
 def antigravity_file(path):
     with database(path) as db:
         db.execute("BEGIN")
@@ -834,12 +878,6 @@ def antigravity_file(path):
             exact = unique(step_names.get(step))
             by_enum = unique(enum_names.get(proto_value(usage, 1)))
             model = None if exact and by_enum and exact != by_enum else exact or by_enum
-            vendor = None
-            if model:
-                for prefix, vendor_name in (("gemini-", "google"), ("claude-", "anthropic"), ("gpt-", "openai")):
-                    if model.lower().startswith(prefix):
-                        vendor = vendor_name
-                        break
             time = None
             for field in (1, 6, 7, 8, 32):
                 stamp = proto(proto_value(metadata, field))
@@ -851,15 +889,26 @@ def antigravity_file(path):
             yield record("antigravity", conversation, str(step), {
                 "input": inp, "output": output, "total": token_sum(inp, output),
                 "cachedInput": cache or 0, "reasoning": reasoning or 0,
-            }, model=model, time=time, vendor=vendor)
+            }, model=model, time=time, vendor=antigravity_vendor(model))
 
 
 def antigravity_sources():
-    roots = {directory(".gemini/antigravity-cli", "ANTIGRAVITY_CLI_DIR"), Path.home() / ".gemini" / "antigravity"}
-    for root in sorted(roots):
+    roots = sorted({
+        directory(".gemini/antigravity-cli", "ANTIGRAVITY_CLI_DIR"),
+        Path.home() / ".gemini" / "antigravity",
+        Path.home() / ".gemini" / "antigravity-ide",
+    })
+    for root in roots:
         for path in sorted((root / "conversations").rglob("*.db")):
             if path.is_file():
                 yield path, antigravity_file
+    for root in roots:
+        for session in sorted((root / "brain").glob("*")):
+            logs = session / ".system_generated" / "logs"
+            for name in ("transcript.jsonl", "transcript_full.jsonl"):
+                path = logs / name
+                if path.is_file():
+                    yield path, antigravity_transcript
 
 
 SOURCES = {
@@ -904,6 +953,10 @@ def scan(provider):
                         row["tokens"].get("output", 0) > old["tokens"].get("output", 0)
                     )):
                         result[key] = row
+                    elif name == "antigravity":
+                        for field in ("model", "modelVendor", "timestamp", "title", "project"):
+                            if field not in old and field in row:
+                                old[field] = row[field]
         if failures:
             print(f"{name}: could not read {failures} usage source(s)", file=sys.stderr)
             if provider and not succeeded:
