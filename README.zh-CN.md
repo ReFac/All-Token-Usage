@@ -1,60 +1,366 @@
+<div align="center">
+
+<img src="desktop/icons/icon.png" alt="All Token Usage" width="96" />
+
 # All-Token-Usage
 
-[English](README.md)
+[English](./README.md) · **简体中文**
 
-在 macOS 上按 CLI、对话和模型追踪 Token 用量与 API 估算费用。完整版和 Terminal 版共用历史、设置、官方价格与 SSH 主机。默认英文，可切换简体中文。外观支持深色、浅色和液态玻璃。
+### 跨所有 CLI 与主机，清晰追踪 AI Token 用量、API 估算费用与账户配额
 
-## 安装
+本地优先的桌面看板、菜单栏监视器、**5 款 macOS 原生桌面小组件**，以及与桌面端共享数据的终端 / SSH 采集器 —— 开箱覆盖 **51 项 AI 编程工具与套餐目录**，支持 macOS、Windows 与 Ubuntu。
 
-从 [GitHub Releases](https://github.com/ReFac/All-Token-Usage/releases/latest) 下载对应版本。
+</div>
 
-- **Windows 和 Ubuntu 桌面版**使用一套 Electron 代码，支持 x64 与 ARM64。Ubuntu 支持 24.04 及以上。安装包自带采集器，和终端版共享用量及设置。[安装指南](desktop/README.zh-CN.md)
-- **macOS 完整版**支持 macOS 26 及以上、Apple Silicon。解压 `All-Token-Usage-macOS-arm64.zip`，将 **All Token Usage.app** 放入「应用程序」并打开。首次启动会安装 `~/.local/bin/token-usage`。
-- **Terminal 版**也支持 macOS 26 及以上、Apple Silicon。解压 `Clis-Token-Usage-terminal-macOS-arm64.zip`，将 `token-usage` 安装到 `~/.local/bin`，可用 `token-usage help` 查看命令。
-- **便携 Terminal 版（原服务端）**支持 Linux、Windows 的 x64 与 ARM64，需要对应架构的 Python 3.9 及以上。Apple Silicon 上使用原生 Terminal 版。解压 `Clis-Token-Usage-server.zip` 后，在 macOS 或 Linux 执行 `./install.sh`，在 Windows PowerShell 执行 `.\install.ps1`。完整帮助可用 `token-usage help` 或 `token-usage help 命令` 查看。 [服务端安装指引](remote/README.md)
+---
 
-发行页提供 `SHA256SUMS.txt`。如果 macOS 要求手动批准应用，请先校验下载，再到「系统设置 → 隐私与安全性」选择「仍要打开」。
+## ⚡ 快速开始
 
-## 查看用量
+从 [GitHub Releases](https://github.com/ReFac/All-Token-Usage/releases/latest) 下载对应平台的版本（发布页均提供 `SHA256SUMS.txt` 与 `.zip.sig` 签名文件）。
 
-总览和各 CLI 的用量页可查看缓存命中率、按模型估算的费用，以及已追踪的本机套餐剩余额度。费用列表默认展示最近用过的三个模型，展开后可查看其余模型。模型页支持按 Token、费用、缓存命中率、名称或最近使用时间升序和降序排列。Terminal 示例为 `token-usage models --sort cost --descending`。
+| 版本 | 平台与要求 | 安装包 / 归档 | 说明文档 |
+|---|---|---|---|
+| **macOS 完整版** | macOS 26+（Apple Silicon），含菜单栏与 5 款桌面小组件 | `All-Token-Usage-macOS-arm64.zip` | [macOS 安装步骤](#macos-完整版) |
+| **Windows 桌面版** | Windows x64 / ARM64（Electron + 内置采集器） | `All-Token-Usage-windows-{x64,arm64}.exe` | [desktop/README.zh-CN.md](desktop/README.zh-CN.md) |
+| **Ubuntu 桌面版** | Ubuntu 24.04+ x64 / ARM64（`.deb` 或便携 `.AppImage`） | `All-Token-Usage-ubuntu-{x64,arm64}.{deb,AppImage}` | [desktop/README.zh-CN.md](desktop/README.zh-CN.md) |
+| **macOS 原生终端版** | macOS 26+（Apple Silicon），与桌面端共享历史与设置 | `Clis-Token-Usage-terminal-macOS-arm64.zip` | [终端安装步骤](#macos-原生终端版) |
+| **便携终端与 SSH 版** | Linux / Windows x64 & ARM64（需 Python 3.9+） | `Clis-Token-Usage-server.zip` | [remote/README.md](remote/README.md) |
 
-用量图默认按天汇总。切换为「小时」或点击活动日历中的日期，可查看当天逐小时的分布。输入、输出、缓存和推理图例可单独开关。点击项目可打开该主机上该项目所有日期的对话。子代理归在主对话标题下，仅显示有正数 Token 记录的成员。如果只有子代理产生用量，仍保留主标题；整组没有用量时隐藏。打开对话可查看成员 ID、各模型费用和缓存命中率。Terminal 可用 `sessions --json` 或 `sessions --session ID` 查看同一份分组。
+### macOS 完整版
 
-深色主题采用 VS Code Dark Modern 配色。「设置 → 外观」可切换官方标志的原色或单色样式，Terminal 对应指令为 `token-usage settings logo-style official|monochrome`。
+1. 解压 `All-Token-Usage-macOS-arm64.zip`。
+2. 将 **All Token Usage.app** 拖入「应用程序」并打开。
+3. 首次启动会自动安装 `~/.local/bin/token-usage`（可直接运行或将 `~/.local/bin` 加入 `PATH`）。
 
-从概览工具栏打开「自定义布局」，或进入「设置 → 布局」。启用后可显示、隐藏和排序模块，并选择栏数与间距。总体概览和单个 CLI 的概览各有独立布局。关闭自定义会恢复标准视图，保存的布局仍可重新启用。
+完整版和终端版共用同一份用量历史、设置、官方价格与 SSH 主机配置。关闭主窗口后后台仍会继续轮询，「设置」提供独立的菜单栏图标和程序坞图标开关，从「应用程序」再次打开即可唤回主窗口。
 
-菜单栏的精简和详细视图仅列出已启用配额追踪且已有读数的账户。选择提供商可在左侧查看各配额周期、剩余额度和重置时间。菜单栏高亮已用比例。若账户提供有效的 5 小时额度，默认显示该周期。可在「设置 → 菜单栏 → 优先显示的配额周期」改为优先显示其他周期，或运行 `token-usage settings quota-window other`。使用 `fiveHour` 可恢复默认值。在主窗口的「编程套餐配额」卡片可切换高亮已用或剩余，同一选择也用于数据源。「设置 → 菜单栏」可调整套餐列表开关、提供商顺序、可见项及状态栏文字。Terminal 可用 `token-usage settings menu-quota on|off` 开关套餐列表。图标沿用外观中的原色或单色设置。缓存命中率仅统计同时报告输入和命中计数的请求。 [Cursor 采集指南](docs/cursor-usage.md) · [配额配置说明](docs/account-quotas.md)
+> [!NOTE]
+> 当前 macOS 发布包使用临时签名（ad-hoc）。请先核对 `SHA256SUMS.txt` 校验和，若系统拦截，前往「系统设置 → 隐私与安全性」点击 **仍要打开**。
 
-在「设置 → 检测频率」中，Token 用量和账户配额的默认检测间隔均为 15 分钟。可单独设置每个 CLI，也可一键应用到全部。`4.5`、`4"30` 和 `4'30"` 都表示 4 分 30 秒。关闭自动检测后仍可点击「立即更新」。Terminal 版可用 `token-usage refresh` 立即检测，也可用 `token-usage settings polling all both default` 将两项间隔恢复为 15 分钟。
+### macOS 原生终端版
 
-## 菜单栏、小组件和模型
+解压 `Clis-Token-Usage-terminal-macOS-arm64.zip` 后在解压目录执行：
 
-菜单栏图标旁可以显示今日或累计的估算成本。菜单栏上方可以切换「套餐」与「用量」。「套餐」显示已跟踪账户的额度和重置时间，「用量」显示可自定义的统计卡片、活动日历、趋势曲线和模型占比。将指针停在日历方格上即可看到日期和当天的 Token 用量。「自定义排序」支持拖拽。菜单栏单独排序，数据源与概览共用另一套顺序。
+```sh
+mkdir -p ~/.local/bin
+install -m 755 ./token-usage ~/.local/bin/token-usage
+ditto ./RemoteAgent ~/.local/bin/RemoteAgent
+~/.local/bin/token-usage help
+```
 
-在「模型 → 列」选择需要查看的计数、缓存命中率、费用或活动指标。点击列标题依次按降序、升序和原有顺序排列。报表中的「时段 → 自定义」可指定起止日期和时间。
+### 便携终端与 SSH 版
 
-「设置 → 布局 → 活动日历范围」可选择 3–12 个月，默认 5 个月。此设置适用于菜单栏和概览「全部时间」的活动日历。选择「全部时间」时，概览的每日 Token 图表显示最近 30 天。
+在 Linux 或 Windows 下载 `Clis-Token-Usage-server.zip`（需要对应架构的 Python 3.9+；读取 Codex 压缩归档需 Python 3.14 或 `zstd` 命令）：
 
-「设置 → 通用 → 外观」可为主窗口、菜单栏和小组件分别选择跟随系统、浅色或深色主题。每处也可以独立选择标准材质或液态玻璃。在 Mac 桌面右键选择「编辑小组件」，搜索 All Token Usage，可以添加 Token 总量、活动日历、用量概览、模型排行或账户配额。右键小组件可更改当前小组件的主题和材质。小组件显示本机最后一次同步的数据。
+- **Linux**：运行 `./install.sh`
+- **Windows（PowerShell）**：运行 `.\install.ps1`
 
-当前 macOS 发布包使用临时签名。测试中系统已注册小组件扩展，五种布局在桌面图库中的可见性仍待验证。如果图库中找不到应用，仍需使用 Developer ID 签名的构建验证。
+安装器会部署 `token-usage` 及兼容旧客户端的 `token-usage-agent` 启动器。详见 [remote/README.md](remote/README.md)。
 
-数据源默认列出已检测和手动添加的工具，打开完整目录后可搜索全部 51 项。手动添加支持指定路径，移除后可恢复。已登录且有重置卡的 Codex 账户可在套餐菜单或 `token-usage account reset codex default` 中重置，两处都需要两次确认。[工具目录与采集限制](remote/SOURCE_FORMATS.md)
+### 常用终端指令
 
-## 账户和 SSH
+```sh
+token-usage overview --days 7
+token-usage sessions --provider codex --json
+token-usage models --from 2026-10-01 --until 2026-11-01 --sort cacheHitRate --descending
+token-usage accounts
+token-usage account quotas codex --cached
+token-usage refresh
+token-usage watch
+token-usage settings language zh-CN
+token-usage pricing refresh
+```
 
-Kimi 会员配额支持 Kimi Code 登录和对应的控制台密钥，可显示官方接口返回的五小时窗口、共享月度额度及旧套餐的周额度。开放平台 API 另行计费。[Kimi 会员套餐](https://www.kimi.ai/membership/pricing)
+---
 
-在「设置 → 账户」添加并切换各 CLI 的配置。支持两种认证的 CLI 可选择账户登录或 API 密钥。切换会影响接下来的配额检查及用 `token-usage account run` 启动的新会话。Antigravity 还可使用 Gemini API 密钥或 gcloud。设置也可保存 Kimi 会员、GLM Coding Plan、OpenCode Go/Black 和 MiniMax 所需凭据。 [套餐与凭据说明](docs/account-quotas.md)
+## ✨ 核心特性
 
-在「设置 → 远程主机」选择本机 OpenSSH 配置中的主机。成功验证主机和登录后，应用会通过 SSH 传输便携运行环境并开始采集。目标主机需要 Python 3.9 及以上。终端也可以通过 `token-usage remote discover` 和 `token-usage remote deploy 主机` 使用同样的功能。
+- 🔌 **开箱覆盖 51 项工具与套餐目录** —— 包含 50 个本机用量数据源与 MiniMax 套餐配额，支持自动探测、完整目录搜索、隐藏/恢复以及自定义路径覆盖
+- 🖥️ **跨平台桌面端与终端** —— macOS 26+ 原生 SwiftUI 应用与 5 款 WidgetKit 桌面小组件、Windows / Ubuntu 24.04+ 统一 Electron 桌面端，以及共享数据的 `token-usage` 终端命令
+- 🎨 **独立外观主题与材质** —— 主窗口、菜单栏和 macOS 小组件可各自选择跟随系统、浅色或深色主题（深色采用 VS Code Dark Modern 配色），并独立切换标准材质或液态玻璃（Liquid Glass）
+- 📊 **多维图表与子代理归因** —— 支持按天 / 按小时柱状图（可单独开关输入、输出、缓存、推理系列）、3–12 个月活动日历、项目全历史对话，并在主对话下归集产生用量的子代理与协调器
+- 📐 **可自定义概览布局** —— 总体概览与单个 CLI 页面均支持自定义显示、隐藏、模块排序与栏数间距
+- 📈 **实时账户配额与编程套餐** —— 追踪 **12 家配额提供商** 的限额与重置时间，支持优先展示 5 小时或长周期窗口、逐 CLI 独立轮询间隔（0.25–1,440 分钟）、多套账号配置切换（`account run`）及 Codex 重置卡兑换
+- 💰 **官方 API 美元成本引擎** —— 自动从 OpenAI、Anthropic、xAI、Google Gemini、Cursor、Z.ai、MiniMax、Moonshot AI 8 家官方定价页拉取标准费率（支持输入阶梯价与缓存读写费率），并保留离线兜底缓存
+- 🌐 **SSH 远程主机多机聚合** —— 读取本机 OpenSSH 配置（含 `Include` 文件）自动发现主机、一键部署便携采集器，支持按单机或去重合并后的 **全部主机** 视图查看用量、配额与检测频率
+- 🔄 **标准 JSON / JSONL 导入导出与捕获** —— 支持通过 `token-usage capture cursor` 捕获 Cursor CLI 结构化输出、导入 Cursor / Grok / OTLP 报告，以及标准 JSON / JSONL 导入导出
+- 🔒 **本地优先与隐私保护** —— 只读解析本地日志与数据库，绝不修改工具原始日志，也不保存或上传提示词、回复正文与代码；凭据隔离存放且不随导出或 SSH 传输外泄
+- 🔏 **Ed25519 验签自动更新** —— 桌面端与终端版均支持从 GitHub Releases 检查并验签更新（`token-usage updates check|install`），并支持从旧版 **CLIs Token Usage.app** 无缝升级
 
-## 自动更新
+---
 
-完整版默认从公开 GitHub Releases 自动检查并安装新版本。也可在「设置 → 应用更新」中立即检查，选择「安装并重新启动」。应用下载并验签后替换原应用，重启后同步更新已安装的 Terminal 命令。
+## 🔌 已支持的 AI 工具（51 项目录）
 
-已安装 **CLIs Token Usage.app** 的用户可通过同一个更新器升级到 **All Token Usage.app**，继续使用原有的用量历史和设置。
+在应用侧边栏打开 **数据源** 或运行 `token-usage sources --all` 即可搜索全部 51 项、添加、隐藏、恢复或指定自定义本地路径。各来源精确路径与采集限制见 [remote/SOURCE_FORMATS.md](remote/SOURCE_FORMATS.md)。
 
-终端支持 `token-usage updates check` 和 `token-usage updates install`。v1.0.0 需先升级到 v1.1.0，后续版本即可通过更新器安装。
+| 分类 | 工具与来源 ID | 采集方式 |
+|---|---|---|
+| **会话日志** | **Codex** (`codex`)、**AStudio** (`acode`)、**Every Code** (`every-code`) | 读取 `~/.codex`、`~/.acode`、`~/.code` 下的 rollout JSONL（含 Codex `.zst` 归档） |
+| | **Claude Code** (`claude`)、**CodeBuddy** (`codebuddy`)、**WorkBuddy** (`workbuddy`)、**WorkBuddy AI** (`workbuddy-ai`) | 读取 `projects/**/*.jsonl` 对话历史并按消息去重 |
+| | **Grok** (`grok`)、**Gemini CLI** (`gemini`) | 读取 Grok Build 账本 / `updates.jsonl` / `signals.json`；Gemini `chats/session-*.json` 或 JSONL |
+| | **KIMI** (`kimi`)、**Command Code** (`command-code`)、**Muse Code** (`muse`) | 读取 Kimi `wire.jsonl`（`~/.kimi-code/sessions` / `~/.kimi/sessions`）、Command Code 与 Muse 会话事件 |
+| | **OpenClaw** (`openclaw`)、**pi** (`pi`)、**Dots** (`dots`)、**oh-my-pi** (`omp`)、**OmO** (`omo`)、**Prime Agent** (`prime-agent`)、**DeepAI Code** (`deepai`)、**MiniMax Code** (`minimax-code`) | 读取逐轮 JSONL 会话日志（`Dots` 通过供应商标记从 `pi` 目录拆分） |
+| | **Craft Agents** (`craft`)、**Droid** (`droid`)、**Reasonix** (`reasonix`)、**Cline CLI v3** (`cline`)、**DeepSeek Harness** (`dsh`)、**LM Studio** (`lmstudio`) | 读取工作区会话、`.settings.json`、遥测辅助文件、`messages.json`、`.jsonl[.zst]` 及本地服务完成日志 |
+| **数据库与编辑器** | **OpenCode** (`opencode`)、**Kilo CLI** (`kilo-cli`)、**Mimo Code** (`mimo`)、**DuMate** (`dumate`) | 读取 OpenCode V1/V2 SQLite 与旧版 JSON，以及 OpenCode 系列 SQLite 数据库 |
+| | **Antigravity** (`antigravity`)、**ZCode** (`zcode`)、**Kiro** (`kiro`) | 读取会话数据库与转录日志（`~/.gemini/antigravity*`、`~/.zcode`、`~/.kiro`） |
+| | **Cursor** (`cursor`) | 索引本地 IDE 对话、桌面端采集 Hook、`token-usage capture cursor`、CSV / OTLP 导入与授权账户统计（[设置指南](docs/cursor-usage.md)） |
+| | **GitHub Copilot App / CLI** (`copilot`)、**GitHub Copilot Chat / Legacy CLI** (`copilot-chat`) | 读取 `session-store.db` / `data.db`，以及本地 OpenTelemetry 导出文件（`COPILOT_OTEL_FILE_EXPORTER_PATH`） |
+| | **Kilo Code** (`kilocode`)、**Roo Code** (`roocode`) | 读取编辑器 `globalStorage/.../tasks/*/ui_messages.json` |
+| | **OpenSquilla** (`opensquilla`)、**Hermes Agent** (`hermes`)、**Goose** (`goose`)、**Devin** (`devin`)、**Claude Science** (`claude-science`) | 读取各自的本地 SQLite 会话或运行帧数据库 |
+| | **Qoder** (`qoder`)、**Qoder CN** (`qoder-cn`)、**Zed Agent** (`zed`)、**Unsloth Studio** (`unsloth`)、**AnythingLLM Desktop** (`anythingllm`) | 读取本地 SQLite 缓存与线程表（Qoder 桌面日志同时可读取套餐与附加额度） |
+| **授权导出 / 选配** | **TRAE 国际版** (`trae`)、**TRAE Work CN** (`trae-cn`) | 读取用户选择的授权 JSON/JSONL 导出；可选 SQLCipher 密钥（`trae`）或企业旗舰版接口（`trae-cn`） |
+| **仅套餐配额** | **MiniMax** (`minimax`) | 展示 MiniMax 编程套餐额度与重置周期（CLI 对话用量由 `minimax-code` 采集） |
+
+### 主动启用 Hook 与配额提供商
+
+- **支持主动 Hook 的工具（12 项）**：`claude`、`codex`、`acode`、`gemini`、`opencode`、`openclaw`、`every-code`、`codebuddy`、`workbuddy`、`workbuddy-ai`、`grok`、`omp`。可通过 `token-usage sources hooks <id> status|enable|disable` 管理，Hook 仅用于提醒采集器尽快扫描，真实 Token 计数仍源自本地日志文件（[docs/source-integrations.md](docs/source-integrations.md)）。
+- **支持配额与套餐查询的提供商（12 项）**：`codex`、`claude`、`antigravity`、`grok`、`cursor`、`opencode`、`zcode`、`kimi`、`devin`、`minimax`、`qoder`、`qoder-cn`（[docs/account-quotas.md](docs/account-quotas.md)）。
+
+---
+
+## 🏗️ 工作原理
+
+```mermaid
+flowchart LR
+    A["51 项本地 AI 工具与套餐<br/>会话日志 · SQLite · 本地遥测"] -->|只读扫描<br/>可选 Hook 唤醒| B["本地采集器<br/>原生 Swift / 便携 Python"]
+    R["远程 SSH 主机<br/>读取 OpenSSH 配置发现"] -->|SSH 采集器| B
+    P["8 家官方定价页<br/>本地缓存 USD 费率"] --> B
+    B --> C[("共享本地存储<br/>历史用量 · 设置 · 价格")]
+    C --> D["macOS 桌面端与菜单栏<br/>5 款 WidgetKit 小组件"]
+    C --> E["Windows & Ubuntu<br/>Electron 桌面端"]
+    C --> F["终端命令<br/>token-usage"]
+```
+
+1. **本机与 SSH 采集**：macOS 原生采集器与便携 Python 运行时以只读方式解析会话日志、SQLite 与遥测文件，不改动源工具数据。
+2. **Token 与缓存口径**：**输入**包含普通输入、缓存命中与缓存写入；**缓存未命中** = `输入 − 缓存命中`；**缓存 Token** 合并已报告的缓存读取与写入；**缓存命中率** = 同时报告输入与命中计数的请求之 `sum(缓存命中) / sum(输入)`。短横线 `—` 表示缺少该字段，`+` 表示汇总中包含不完整遥测的记录。
+3. **USD 估算成本**：按 OpenAI、Anthropic、xAI、Google Gemini、Cursor、Z.ai、MiniMax、Moonshot AI 官方标准每百万 Token 美元定价（含输入阶梯价与缓存读写价）计算；若定价页暂时不可用则保留上次成功获取的费率。估算不含订阅月费、税费、工具费及缺少价格输入的用量。
+4. **多端共享数据**：桌面端、菜单栏、小组件与终端共用同一份本地存储（macOS 位于 `~/Library/Application Support/CLI Token Usage`，Windows 位于 `%LOCALAPPDATA%\CLI Token Usage`）。
+
+---
+
+## 🖥️ 桌面端、菜单栏、小组件与账户
+
+<details>
+<summary><b>菜单栏与 5 款 macOS 原生桌面小组件</b></summary>
+
+<br/>
+
+- **套餐与用量切换**：菜单栏顶部可切换 **套餐**（已跟踪账户的额度进度与重置时间）与 **用量**（可自定义的统计卡片、3–12 个月活动日历、趋势曲线与模型占比）。
+- **状态栏文字**：可在菜单栏图标旁显示今日或累计估算费用。
+- **自定义排序**：支持拖拽排序——菜单栏拥有独立排序，「数据源」与「概览」共用另一套排序。
+- **5 款 WidgetKit 小组件**：在 Mac 桌面右键选择 **编辑小组件 → All Token Usage**，可添加 **Token 总量**、**活动日历**、**用量概览**、**模型排行** 与 **账户配额**。右键已添加的小组件可单独更改主机、周期、主题及标准 / 液态玻璃材质。
+
+</details>
+
+<details>
+<summary><b>看板图表、模型明细与自定义布局</b></summary>
+
+<br/>
+
+- **日 / 时用量图表**：默认按天汇总（「全部时间」下展示最近 30 天），切换为 **小时** 或点击活动日历任意日期即可查看逐小时分布。输入、输出、缓存与推理图例均可独立开关。
+- **对话树与子代理归因**：点击项目可打开该主机上该项目的跨日期完整对话历史。每组对话以根会话展示一次，并归集产生正数 Token 的子代理（若仅子代理产生用量，仍保留协调器主标题）。
+- **模型列表与排序**：在 **模型 → 列** 自选指标列（`name`、`input`、`cacheHitRate`、`cost` 等），通过 **时段 → 自定义** 指定精确起止时间，连续点击列标题可循环切换降序、升序与默认顺序。
+- **自定义布局与图标样式**：打开 **自定义布局** 可分别为总体概览和单 CLI 页面编排模块与栏数；在 **设置 → 外观** 可切换官方标志原色或单色样式（`token-usage settings logo-style official|monochrome`）。
+
+</details>
+
+<details>
+<summary><b>多账户配置、编程套餐、检测频率与 SSH 主机</b></summary>
+
+<br/>
+
+- **多账户配置**：在 **设置 → 账户** 为支持的 CLI（`codex`、`claude`、`grok`、`opencode`、`kimi`，以及 Antigravity 的 Gemini / gcloud 凭据）添加并切换账户登录或 API Key 配置，可通过 `token-usage account run <provider> -- ...` 启动新会话。
+- **Codex 重置卡兑换**：符合条件的 Codex 账户可通过菜单栏「套餐」或 `token-usage account reset codex default` 兑换备用重置额度（均需二次确认）。
+- **编程套餐卡片**：支持 **OpenCode Go / Black**、**Kimi 会员**（5 小时滚动窗口、共享月度额度及旧套餐周额度）、**GLM Coding Plan** 与 **MiniMax**（`token-usage plan configure ...`）。
+- **检测频率**：Token 用量与账户配额默认每 15 分钟轮询一次，支持 `0.25–1,440` 分钟（如 `4.5` 或 `4"30`）。可逐 CLI 设置或批量恢复默认（`token-usage settings polling all both default`），也可随时运行 `token-usage refresh` 立即检测。
+- **SSH 远程主机**：使用 `token-usage remote discover` 从 OpenSSH 配置发现主机，并通过 `remote add` / `remote deploy` 部署。可在设置页按本机、单台 SSH 主机或去重后的 **全部主机** 查看数据源、账户与轮询状态。
+
+</details>
+
+---
+
+## 🛡️ 隐私与安全
+
+| 保护机制 | 说明 |
+|---|---|
+| **只读解析本地日志** | 仅读取各 AI 工具已写入的会话文件、SQLite 数据库与遥测记录，绝不修改原始文件。 |
+| **不存储正文与代码** | 本地历史仅保存 Token 计数、时间戳、模型名与关联元数据，不保留提示词、模型回复与代码正文。 |
+| **凭据隔离存放** | API 密钥与可选控制台 Cookie 存储在私有本地目录，不包含在用量导出文件或 SSH 传输包内。 |
+| **无需云端账号** | 所有采集、定价计算与多机聚合均在你的本地设备和自有 SSH 主机上完成。 |
+| **Ed25519 签名校验** | 桌面端与终端更新器在替换应用或二进制文件前，均会使用内置公钥校验 `.zip.sig` 签名。 |
+
+---
+
+## 📦 配置项与命令速查
+
+### 常用环境变量
+
+| 变量名 | 用途 | 适用范围 |
+|---|---|---|
+| `TOKEN_USAGE_DATA_DIR` | 覆盖共享历史与配置存储目录 | 桌面端 / 终端 |
+| `TOKEN_USAGE_SSH_CONFIG` | 指定自定义 OpenSSH 配置文件（绝对路径） | SSH 客户端 |
+| `TOKEN_USAGE_WSL_DISTRO` / `TOKEN_USAGE_WSL_USER` / `TOKEN_USAGE_WSL_HOME` | 发现并采集 Windows WSL 发行版中的工具 | Windows |
+| `CODEX_HOME` / `CLAUDE_CONFIG_DIR` / `GEMINI_HOME` / `GROK_HOME` | 覆盖 Codex、Claude Code、Gemini、Grok 默认目录 | 采集器 / Hook |
+| `CURSOR_USAGE_COOKIE` | 显式提供 `WorkosCursorSessionToken` 以读取 Cursor 配额 | Cursor 配额 |
+| `KIMI_CODE_API_KEY` | 提供 Kimi Code Console 密钥以查询 Kimi 会员额度 | Kimi 配额 |
+| `ZAI_CODING_PLAN_API_KEY` / `ZAI_CODING_PLAN_REGION` | 配置 GLM Coding Plan 密钥与区域（BigModel 使用 `cn`） | GLM 配额 |
+| `TOKENTRACKER_TRAE_SQLCIPHER_KEY` / `TOKENTRACKER_TRAE_DB` / `TOKENTRACKER_TRAE_HOME` | 提供 TRAE 国际版授权 64 位十六进制 SQLCipher 密钥或路径 | TRAE 国际版 |
+| `TOKEN_USAGE_TRAE_CN_ACCESS_TOKEN` / `TOKEN_USAGE_TRAE_CN_MEMBER_ID` | 可选 TRAE Work CN 企业旗舰版查询令牌（`statistics:read`）与成员 ID | TRAE Work CN |
+
+<details>
+<summary><b>更多终端命令（数据源、外观、轮询、SSH、账户、套餐、导入导出）</b></summary>
+
+```sh
+# 数据源与目录管理
+token-usage sources --all --search kiro --cached
+token-usage sources add hermes /absolute/path/to/state.db
+token-usage sources remove hermes
+token-usage sources restore hermes
+token-usage sources hooks codex enable
+
+# 外观、布局与菜单栏
+token-usage settings model-columns name,input,cacheHitRate,cost
+token-usage settings activity-calendar 5
+token-usage settings surface-theme menu dark
+token-usage settings surface menu glass
+token-usage settings menu-tab tokens
+token-usage settings menu-token-sections cards,heatmap,trend,models
+token-usage settings menu-quota on
+token-usage settings quota-window fiveHour   # 或: other
+token-usage settings logo-style official     # 或: monochrome
+
+# 检测频率
+token-usage settings polling codex usage 0.5
+token-usage settings polling codex quota '4"30'
+token-usage settings polling all both default
+
+# 账户与编程套餐
+token-usage account add codex Work
+token-usage account login codex Work
+token-usage account use codex Work
+token-usage account run codex -- resume
+token-usage plan configure glm --region global --key
+token-usage plan check kimi
+
+# SSH 远程主机
+token-usage remote discover
+token-usage remote add build-host
+token-usage remote deploy build-host
+token-usage remote scan
+
+# 捕获、导入导出与更新
+agent -p --output-format stream-json "Summarize this repository" | token-usage capture cursor
+token-usage import FILE --provider cursor
+token-usage export --format json
+token-usage updates check
+token-usage updates install
+```
+
+</details>
+
+---
+
+## 🛠️ 本地开发与构建
+
+### macOS 原生应用与终端版（Apple Silicon，Xcode 26+）
+
+```sh
+swift test
+./Scripts/package.sh
+```
+
+构建产物、更新清单 `update.json` 与 `SHA256SUMS.txt` 会生成在 `dist/`。如需生成可分发的 Ed25519 签名包或配合 Apple Developer ID 公证，请运行 `RELEASE_REQUIRE_SIGNATURE=1 ./Scripts/package.sh`（详见 [docs/release-signing.md](docs/release-signing.md)）。
+
+### Windows 与 Ubuntu 桌面端（Node.js 22.12+，Python 3.14）
+
+```sh
+python -m pip install pyinstaller==6.22.3
+python desktop/scripts/freeze.py
+cd desktop
+npm ci
+npm run dist
+```
+
+安装包输出在 `desktop/dist/`（详见 [desktop/README.zh-CN.md](desktop/README.zh-CN.md)）。
+
+### 便携采集器烟雾测试
+
+```sh
+python3 Tests/portable_smoke.py
+python3 Tests/extended_sqlite_smoke.py
+python3 Tests/extended_logs_smoke.py
+python3 Tests/extended_hooks_smoke.py
+python3 Tests/portable_codex_accounts_smoke.py
+python3 Tests/desktop_bridge_smoke.py
+```
+
+---
+
+## 🔧 排障与常见问题
+
+<details>
+<summary><b>macOS 提示未识别开发者或无法打开应用</b></summary>
+
+<br/>
+
+当前公开发布包使用临时签名（ad-hoc）。请先用发布页的 `SHA256SUMS.txt` 校验压缩包，随后在「系统设置 → 隐私与安全性」点击 **仍要打开**。
+
+</details>
+
+<details>
+<summary><b>macOS 桌面小组件图库中未显示 All Token Usage</b></summary>
+
+<br/>
+
+在临时签名构建的测试中，系统已注册小组件扩展，但五种布局在桌面图库中的可见性尚未在所有设备上得到验证。如果图库中未列出扩展，需使用 Developer ID 签名的构建进行验证（详见 [docs/release-signing.md](docs/release-signing.md)）。
+
+</details>
+
+<details>
+<summary><b>从旧版 CLIs Token Usage.app 或 v1.0.0 升级</b></summary>
+
+<br/>
+
+- 已安装 **CLIs Token Usage.app** 的用户可直接在「设置 → 应用更新」升级到 **All Token Usage.app**，原有历史记录与设置会自动保留。
+- GitHub 自动更新功能自 `v1.1.0` 起引入；`v1.0.0` 用户需先手动升级至 `v1.1.0` 及以上版本。
+
+</details>
+
+<details>
+<summary><b>Cursor 用量缺失或 macOS 访问授权提示</b></summary>
+
+<br/>
+
+- 若 macOS 限制访问 Cursor 登录状态或本地数据，可在「数据源与配额 → Cursor」点击 **使用 Cursor 登录…** 授权，或配置 `CURSOR_USAGE_COOKIE`。
+- 如需精确的 CLI 逐条用量，可启用 **Cursor 桌面端采集**（`token-usage cursor-hooks enable`）、通过 `token-usage capture cursor` 管道捕获无头 CLI 输出，或导入 Cursor CSV / 企业 OTLP 遥测。详见 [docs/cursor-usage.md](docs/cursor-usage.md)。
+
+</details>
+
+<details>
+<summary><b>SSH 远程采集或 Windows WSL 发现异常</b></summary>
+
+<br/>
+
+- **SSH 主机**：请先确认能通过系统常规 `ssh <host>` 正常登录并建立主机信任。目标主机需要 Python 3.9+（读取 Codex 压缩归档需要 Python 3.14 或 `zstd`）、对 CLI 日志的读取权限，且非交互式 SSH `PATH` 中包含启动器目录。详见 [remote/README.md](remote/README.md)。
+- **Windows WSL**：配置 `TOKEN_USAGE_WSL_DISTRO`、`TOKEN_USAGE_WSL_USER` 或 `TOKEN_USAGE_WSL_HOME` 以发现运行中的 WSL 发行版工具。若 Windows 无法通过 `\\wsl$` 读取活跃的 SQLite 数据库，请在 WSL 内部直接运行便携终端版。详见 [docs/source-integrations.md](docs/source-integrations.md)。
+
+</details>
+
+---
+
+## 📚 相关文档与致谢
+
+- [Cursor 用量指南](docs/cursor-usage.md) · [账户与套餐配额设置](docs/account-quotas.md) · [Hook 与 WSL 集成指南](docs/source-integrations.md)
+- [支持的工具目录、格式与限制](remote/SOURCE_FORMATS.md) · [便携终端与 SSH 部署](remote/README.md) · [Windows / Ubuntu 桌面版指南](desktop/README.zh-CN.md) · [发布签名说明](docs/release-signing.md)
+- CLI 集成与轮询设置参考了 [Orca 开源用量追踪方案](https://orca.dev/docs/agents/usage-tracking)。
+- 数据源格式参考：[TokenTracker（MIT，`c638d187`）](https://github.com/xiufengsun/TokenTracker/tree/c638d187a3774754bcac824fcaee28bd9de86cb1)。
+
+---
+
+<div align="center">
+
+**All-Token-Usage** —— 跨本机工具与远程主机，精确追踪每一份 AI Token 消耗。
+
+<a href="https://github.com/ReFac/All-Token-Usage">GitHub</a> · <a href="https://github.com/ReFac/All-Token-Usage/releases/latest">Releases</a> · <a href="https://github.com/ReFac/All-Token-Usage/issues">Issues</a>
+
+</div>

@@ -1,28 +1,45 @@
+<div align="center">
+
+<img src="desktop/icons/icon.png" alt="All Token Usage" width="96" />
+
 # All-Token-Usage
 
-[简体中文](README.zh-CN.md)
+**English** · [简体中文](./README.zh-CN.md)
 
-All Token Usage is a local macOS dashboard and Terminal tool for tracking AI tool token usage by conversation and model. The desktop and Terminal editions share the same usage history, settings, prices, and SSH hosts. The interface defaults to English and also supports Simplified Chinese.
+### Track AI coding token usage, API costs, and account quotas across every CLI and machine
 
-## Install
+A local-first desktop dashboard, menu bar monitor, **5 native macOS widgets**, and shared Terminal / SSH collector covering **51 AI coding tool & plan entries** across macOS, Windows, and Ubuntu.
 
-Download the installer or archive for your platform from [GitHub Releases](https://github.com/ReFac/All-Token-Usage/releases/latest).
+</div>
 
-- **Windows and Ubuntu desktop**. One Electron application for x64 and ARM64 on Windows and Ubuntu 24.04 or later. The installer includes the shared Terminal collector. [Installation guide](desktop/README.md).
-- **Native macOS desktop and Terminal**. Apple silicon with macOS 26 or later. The desktop app includes WidgetKit widgets.
-- **Portable Terminal and SSH collector**. [Install on Windows, Linux, or macOS](remote/README.md).
+---
 
-### Desktop
+## ⚡ Quick Start
+
+Download the edition for your platform from [GitHub Releases](https://github.com/ReFac/All-Token-Usage/releases/latest) (all release archives include `SHA256SUMS.txt` and `.zip.sig` signatures).
+
+| Edition | Platform & Requirements | Archive / Installer | Guide |
+|---|---|---|---|
+| **macOS Desktop** | macOS 26+ (Apple silicon), includes Menu Bar & 5 WidgetKit widgets | `All-Token-Usage-macOS-arm64.zip` | [Desktop steps](#macos-desktop) |
+| **Windows Desktop** | Windows x64 / ARM64 (Electron + bundled collector) | `All-Token-Usage-windows-{x64,arm64}.exe` | [desktop/README.md](desktop/README.md) |
+| **Ubuntu Desktop** | Ubuntu 24.04+ x64 / ARM64 (`.deb` or portable `.AppImage`) | `All-Token-Usage-ubuntu-{x64,arm64}.{deb,AppImage}` | [desktop/README.md](desktop/README.md) |
+| **macOS Native Terminal** | macOS 26+ (Apple silicon), shares desktop history & settings | `Clis-Token-Usage-terminal-macOS-arm64.zip` | [Terminal steps](#macos-native-terminal) |
+| **Portable Terminal & SSH** | Linux / Windows x64 & ARM64 with Python 3.9+ | `Clis-Token-Usage-server.zip` | [remote/README.md](remote/README.md) |
+
+### macOS Desktop
 
 1. Extract `All-Token-Usage-macOS-arm64.zip`.
 2. Move **All Token Usage.app** to **Applications** and open it.
-3. On first launch, the app installs `token-usage` in `~/.local/bin`. Invoke it as `~/.local/bin/token-usage` or add `~/.local/bin` to your shell's PATH.
+3. On first launch, the app installs `token-usage` into `~/.local/bin` (invoke as `~/.local/bin/token-usage` or add `~/.local/bin` to your `PATH`).
 
-The desktop app continues polling after its window closes. Settings has independent switches for the menu bar and Dock icons. Open the app from Applications to bring back its window. The release uses ad hoc signing. If macOS asks you to approve the app, use **System Settings → Privacy & Security → Open Anyway** after verifying the archive against the release checksum.
+The desktop app shares the same usage history, settings, official prices, and SSH hosts with the native Terminal CLI, and keeps polling after its window closes. **Settings** provides independent switches for the menu bar and Dock icons; reopen **All Token Usage.app** from Applications anytime to bring back the main window.
 
-### Terminal
+> [!NOTE]
+> The current macOS release uses ad-hoc signing. After verifying the archive against `SHA256SUMS.txt`, approve first launch via **System Settings → Privacy & Security → Open Anyway**.
 
-Extract `Clis-Token-Usage-terminal-macOS-arm64.zip` and run these commands from the extracted file's directory.
+### macOS Native Terminal
+
+Extract `Clis-Token-Usage-terminal-macOS-arm64.zip` and install the shared binary and remote runtime:
 
 ```sh
 mkdir -p ~/.local/bin
@@ -31,141 +48,319 @@ ditto ./RemoteAgent ~/.local/bin/RemoteAgent
 ~/.local/bin/token-usage help
 ```
 
-Examples when `~/.local/bin` is on your PATH:
+### Portable Terminal & SSH
+
+Download `Clis-Token-Usage-server.zip` on Linux or Windows (Python 3.9+ required; Codex Zstandard archives use Python 3.14 or the `zstd` command):
+
+- **Linux**: run `./install.sh`
+- **Windows (PowerShell)**: run `.\install.ps1`
+
+Both installers set up `token-usage` and a compatibility `token-usage-agent` launcher. See [remote/README.md](remote/README.md) for details.
+
+### Essential CLI Commands
 
 ```sh
 token-usage overview --days 7
 token-usage sessions --provider codex --json
-token-usage models --provider claude
+token-usage models --from 2026-10-01 --until 2026-11-01 --sort cacheHitRate --descending
 token-usage accounts
-token-usage settings polling codex usage 0.5
-token-usage settings polling codex quota '4"30'
-token-usage settings polling all both default
+token-usage account quotas codex --cached
 token-usage refresh
+token-usage watch
 token-usage settings language zh-CN
 token-usage pricing refresh
-token-usage watch
 ```
 
-In **Settings → Polling**, both token usage and account quota default to 15 minutes. Set intervals per CLI or apply both intervals to all CLIs at once. Enter 0.25–1,440 minutes. Both `4.5` and `4"30` mean 4 minutes and 30 seconds. Use the refresh buttons for an immediate check, even when automatic polling is off. In Terminal, use `settings polling` with `all` and `usage`, `quota`, or `both` to change intervals in bulk, `refresh` to run both checks immediately, and `watch` to run continuous checks.
+---
 
-### Portable Terminal and SSH
+## ✨ Features
 
-Download `Clis-Token-Usage-server.zip` on Linux or Windows. The portable edition supports x64 and ARM64 with Python 3.9+ available for the target architecture. On Apple silicon macOS 26 or later, use the native Terminal archive for the shared desktop data store.
+- 🔌 **51 catalog entries out of the box** — 50 local usage sources plus MiniMax coding plan quota, with automatic discovery, full-catalog search, hide/restore, and custom path overrides
+- 🖥️ **Cross-platform desktop & Terminal** — native SwiftUI app + 5 WidgetKit widgets on macOS 26+, unified Electron app on Windows and Ubuntu 24.04+, and a shared `token-usage` CLI
+- 🎨 **Independent surface themes & materials** — follow System, Light, or Dark separately for the main window, menu bar, and macOS widgets, each with Standard or Liquid Glass material (dark theme uses the VS Code Dark Modern palette)
+- 📊 **Interactive charts & conversation tree** — daily/hourly token charts (toggle Input, Output, Cache, Reasoning), 3–12 month activity calendar, project history, and root conversations with nested subagent/coordinator attribution
+- 📐 **Customizable overview layout** — show, hide, reorder sections, and adjust column layout & spacing separately for the All-CLI overview and individual CLI views
+- 📈 **Real-time account quotas & coding plans** — tracks quota windows and reset times across **12 quota providers**, with 5-hour vs. other window prioritization, per-CLI polling intervals (0.25–1,440 min), named account profiles (`account run`), and Codex banked reset redemption
+- 💰 **Official USD cost engine** — pulls standard per-million-token rates from 8 official vendor pricing pages (OpenAI, Anthropic, xAI, Google Gemini, Cursor, Z.ai, MiniMax, Moonshot AI) with cached fallback, tiered input pricing, and cache read/write rates
+- 🌐 **Remote SSH multi-host tracking** — discover aliases from OpenSSH config (including `Include` files), deploy the portable collector over SSH, and view per-host or unified **All hosts** reports with deduplicated account identities
+- 🔄 **Canonical JSON / JSONL & capture** — pipe Cursor CLI `stream-json` via `token-usage capture cursor`, import Cursor/Grok/OTLP telemetry, and import/export canonical usage records
+- 🔒 **Local-first & privacy-focused** — reads local CLI files without modifying them; never collects or uploads prompts, completions, or code; keeps credentials out of usage exports and SSH transfers
+- 🔏 **Ed25519-signed self-updates** — automatic or manual GitHub Release updates for desktop and Terminal (`token-usage updates check|install`), including seamless migration from `CLIs Token Usage.app`
 
-- Linux runs `./install.sh`.
-- Windows runs `.\install.ps1` in PowerShell.
+---
 
-Both installers provide `token-usage` and a compatibility `token-usage-agent` launcher. Run `token-usage help` or `token-usage help COMMAND` for reports, accounts, plans, settings, import/export, pricing, updates, and SSH management.
+## 🔌 Supported AI Tools (51 Catalog Entries)
 
-The macOS app reads aliases and included files from your OpenSSH config. In **Settings → Remote Hosts**, select a host and install, or use the native Terminal commands below. On a verified SSH connection, the client transfers the included portable runtime and runs it in the SSH user's home. The remote user needs Python 3.9+ and read access to the CLI logs. Use your operating system's normal OpenSSH host verification and sign-in before adding a host.
+Enable the full catalog in **Sources** or run `token-usage sources --all` to inspect, add, hide, restore, or override paths for all 51 entries. See [remote/SOURCE_FORMATS.md](remote/SOURCE_FORMATS.md) for exact file paths, collection rules, and limitations.
 
-```sh
-token-usage remote discover
-token-usage remote add build-host
-token-usage remote deploy build-host
-token-usage remote scan
+| Category | Tools & Source IDs | Collection Method |
+|---|---|---|
+| **Session Logs** | **Codex** (`codex`), **AStudio** (`acode`), **Every Code** (`every-code`) | Rollout JSONL under `~/.codex`, `~/.acode`, `~/.code` (including Codex `.zst` archives) |
+| | **Claude Code** (`claude`), **CodeBuddy** (`codebuddy`), **WorkBuddy** (`workbuddy`), **WorkBuddy AI** (`workbuddy-ai`) | `projects/**/*.jsonl` transcripts with assistant message deduplication |
+| | **Grok** (`grok`), **Gemini CLI** (`gemini`) | Grok Build ledgers / `updates.jsonl` / `signals.json`; Gemini `chats/session-*.json` or JSONL |
+| | **KIMI** (`kimi`), **Command Code** (`command-code`), **Muse Code** (`muse`) | Kimi `wire.jsonl` (`~/.kimi-code/sessions` / `~/.kimi/sessions`); Command Code & Muse session logs |
+| | **OpenClaw** (`openclaw`), **pi** (`pi`), **Dots** (`dots`), **oh-my-pi** (`omp`), **OmO** (`omo`), **Prime Agent** (`prime-agent`), **DeepAI Code** (`deepai`), **MiniMax Code** (`minimax-code`) | Per-turn JSONL session histories (`Dots` split from `pi` via provider marker) |
+| | **Craft Agents** (`craft`), **Droid** (`droid`), **Reasonix** (`reasonix`), **Cline CLI v3** (`cline`), **DeepSeek Harness** (`dsh`), **LM Studio** (`lmstudio`) | Workspace sessions, `.settings.json`, telemetry sidecars, `messages.json`, `.jsonl[.zst]`, finalized server logs |
+| **Databases & Editors** | **OpenCode** (`opencode`), **Kilo CLI** (`kilo-cli`), **Mimo Code** (`mimo`), **DuMate** (`dumate`) | OpenCode V1/V2 SQLite & legacy JSON; OpenCode-family SQLite stores |
+| | **Antigravity** (`antigravity`), **ZCode** (`zcode`), **Kiro** (`kiro`) | Conversation DBs & transcripts (`~/.gemini/antigravity*`, `~/.zcode`, `~/.kiro`) |
+| | **Cursor** (`cursor`) | Local IDE chat index, desktop capture hooks, `token-usage capture cursor`, CSV/OTLP import, & authorized account breakdown ([guide](docs/cursor-usage.md)) |
+| | **GitHub Copilot App / CLI** (`copilot`), **GitHub Copilot Chat / Legacy CLI** (`copilot-chat`) | `session-store.db` / `data.db`; local OpenTelemetry file exports (`COPILOT_OTEL_FILE_EXPORTER_PATH`) |
+| | **Kilo Code** (`kilocode`), **Roo Code** (`roocode`) | Editor `globalStorage/.../tasks/*/ui_messages.json` |
+| | **OpenSquilla** (`opensquilla`), **Hermes Agent** (`hermes`), **Goose** (`goose`), **Devin** (`devin`), **Claude Science** (`claude-science`) | Local SQLite session/frame stores |
+| | **Qoder** (`qoder`), **Qoder CN** (`qoder-cn`), **Zed Agent** (`zed`), **Unsloth Studio** (`unsloth`), **AnythingLLM Desktop** (`anythingllm`) | Local SQLite caches & thread stores (Qoder desktop logs also report plan/add-on credits) |
+| **Authorized Exports / Opt-In** | **TRAE International** (`trae`), **TRAE Work CN** (`trae-cn`) | Authorized JSON/JSONL exports; optional SQLCipher key (`trae`) or Enterprise Flagship query (`trae-cn`) |
+| **Plan Quota Only** | **MiniMax** (`minimax`) | Coding plan quota & reset windows (CLI conversations tracked under `minimax-code`) |
+
+### Opt-in Lifecycle Hooks & Quota Providers
+
+- **Opt-in lifecycle hooks (12)** — `claude`, `codex`, `acode`, `gemini`, `opencode`, `openclaw`, `every-code`, `codebuddy`, `workbuddy`, `workbuddy-ai`, `grok`, `omp`. Manage with `token-usage sources hooks <id> status|enable|disable`; hooks notify the running collector sooner while token counts always come from local logs ([docs/source-integrations.md](docs/source-integrations.md)).
+- **Quota & coding plan providers (12)** — `codex`, `claude`, `antigravity`, `grok`, `cursor`, `opencode`, `zcode`, `kimi`, `devin`, `minimax`, `qoder`, `qoder-cn` ([docs/account-quotas.md](docs/account-quotas.md)).
+
+---
+
+## 🏗️ How It Works
+
+```mermaid
+flowchart LR
+    A["51 Local AI Tools & Plans<br/>Session Logs · SQLite · Telemetry"] -->|read-only scan<br/>optional hooks| B["Local Collector<br/>Native Swift / Portable Python"]
+    R["Remote SSH Hosts<br/>OpenSSH Config Discovery"] -->|SSH worker| B
+    P["8 Official Pricing Pages<br/>Cached USD Rates"] --> B
+    B --> C[("Shared Local Store<br/>History · Settings · Prices")]
+    C --> D["macOS Desktop & Menu Bar<br/>5 WidgetKit Widgets"]
+    C --> E["Windows & Ubuntu<br/>Electron Desktop App"]
+    C --> F["Terminal CLI<br/>token-usage"]
 ```
 
-Remote records keep their machine identity. [Portable and SSH installation](remote/README.md)
+1. **Local & SSH collection** — The native macOS collector and portable Python runtime read session files, SQLite databases, and telemetry read-only without modifying source logs.
+2. **Token & cache accounting** — **Input** includes ordinary input, cache hits, and cache writes; **Cache miss** = `input − cache hits`; **Cache tokens** combines reported cache reads and writes; **Cache hit rate** = `sum(cache hits) / sum(inputs)` across requests reporting both counts. A dash (`—`) means unavailable, and `+` marks an aggregate with incomplete telemetry.
+3. **USD cost estimation** — Estimates apply official standard USD per-million-token rates (with input tiers and cache read/write rates) for OpenAI, Anthropic, xAI, Google Gemini, Cursor, Z.ai, MiniMax, and Moonshot AI, retaining prior successful rates if a pricing page is temporarily unreachable. Subscription fees, taxes, tool fees, and unpriced tokens are excluded.
+4. **Unified surfaces** — Desktop apps, menu bar, widgets, and Terminal CLI all read and write the same shared store (`~/Library/Application Support/CLI Token Usage` on macOS; `%LOCALAPPDATA%\CLI Token Usage` on Windows).
 
-Use the **Host** selector in **Data Sources**, **Accounts**, or **Polling Frequency** to view this computer, an SSH host, or all hosts. Those settings pages share a saved selection. Remote rows show the settings reported by their collector. In **All hosts**, an account with a matching provider identity appears once, using the local report first when available. Choose another reporting host on the account row to save that preference.
+---
 
-## Menu, widgets and models
+## 🖥️ Desktop, Menu Bar, Widgets & Accounts
 
-Choose **Plans** or **Tokens** at the top of the menu. Plans shows tracked accounts and reset times. The status label can show today's or lifetime estimated cost. Tokens displays configurable summaries, a calendar, a trend curve and the model breakdown. Hover over a calendar cell to see the date and exact reported tokens. **Settings → Layout → Activity calendar span** sets the menu calendar and the All Time activity calendar in Overview to 3–12 months, with 5 months by default. Under All Time, the Overview daily token chart displays the last 30 days. Drag to reorder providers in the menu under Custom order. Sources and Overview share a separate order.
+<details>
+<summary><b>Menu Bar & 5 Native macOS Widgets</b></summary>
 
-In **Models → Columns**, choose any of the available token, cache, cost and activity columns. Click the same heading three times to cycle through descending, ascending and the original order. Use **Period → Custom** to set an exact interval.
+<br/>
 
-In **Settings → General → Appearance**, choose Follow System, Light or Dark separately for the main window, menu and widgets. Each also has an independent Standard or Liquid Glass material. Right-click the Mac desktop and select **Edit Widgets → All Token Usage** to add Token Totals, Activity Calendar, Usage Overview, Top Models or Account Quota. Right-click an added widget to change its host, theme and material. WidgetKit uses the app’s last reading for its selected host. The menu bar has its own remembered host choices for Plans and Tokens.
+- **Plans & Tokens tabs**: Switch between **Plans** (tracked accounts, used/remaining quota bars, and reset times) and **Tokens** (configurable summary cards, 3–12 month activity calendar, trend curve, and model breakdown).
+- **Status bar label**: Display today's or lifetime estimated USD cost next to the menu bar icon.
+- **Custom ordering**: Drag to reorder providers separately in the Menu Bar vs. Sources/Overview.
+- **5 WidgetKit desktop widgets**: Right-click the macOS desktop → **Edit Widgets → All Token Usage** to add **Token Totals**, **Activity Calendar**, **Usage Overview**, **Top Models**, or **Account Quota**. Right-click any placed widget to choose its host, period, theme, and Standard / Liquid Glass material.
 
-The current macOS release uses ad hoc signing. The system registered the widget extension during testing, but its five layouts have not been verified in the desktop gallery. On systems that omit the extension from the gallery, a Developer ID–signed build is needed for further verification.
+</details>
 
-**Sources** shows detected tools and manual additions. Enable the full catalog to search all 51 entries. Remove and restore actions remember your choice. Use a path override to read a supported alternate installation. [Supported tools, input formats and limits](remote/SOURCE_FORMATS.md)
+<details>
+<summary><b>Dashboard, Models & Custom Layouts</b></summary>
+
+<br/>
+
+- **Daily & hourly charts**: Overview defaults to daily totals (last 30 days under All Time); switch to **Hour** or click any date on the activity calendar to inspect hourly activity. Toggle Input, Output, Cache, and Reasoning series individually.
+- **Conversation & subagent tree**: Select a project to open its full conversation history on that host across all dates. Each root conversation appears once and nests agents with positive token usage (keeping coordinator titles when only child agents logged tokens).
+- **Models table**: Choose displayed columns in **Models → Columns** (`name`, `input`, `cacheHitRate`, `cost`, etc.), set custom date ranges via **Period → Custom**, and click any header three times to cycle descending → ascending → default order.
+- **Custom layouts & branding**: Toggle **Customize layout** to reorder or hide sections separately for All-CLI and single-CLI views; switch provider logos between original color and monochrome in **Settings → Appearance** (`token-usage settings logo-style official|monochrome`).
+
+</details>
+
+<details>
+<summary><b>Account Profiles, Coding Plans, Polling & SSH Hosts</b></summary>
+
+<br/>
+
+- **Named profiles**: Create multiple Account or API Key profiles under **Settings → Accounts** for supported CLIs (`codex`, `claude`, `grok`, `opencode`, `kimi`, plus Antigravity Gemini/gcloud credentials) and launch sessions with `token-usage account run <provider> -- ...`.
+- **Codex banked reset**: Eligible Codex accounts can redeem a banked reset from the **Plans** menu or `token-usage account reset codex default` (both require two confirmations).
+- **Coding plan cards**: Configure credentials and regions for **OpenCode Go / Black**, **Kimi Membership** (5-hour rolling window, shared monthly credits, legacy weekly quota), **GLM Coding Plan**, and **MiniMax** (`token-usage plan configure ...`).
+- **Polling intervals**: Both token usage and account quota default to 15 minutes (`0.25–1,440` minutes; formats like `4.5` and `4"30` are accepted). Adjust per CLI or in bulk (`token-usage settings polling all both default`), or trigger immediate checks with `token-usage refresh`.
+- **Remote SSH hosts**: Discover aliases from OpenSSH config (`token-usage remote discover`), add and deploy (`token-usage remote add <host>` / `token-usage remote deploy <host>`), and switch between local, single-host, or deduplicated **All hosts** views.
+
+</details>
+
+---
+
+## 🛡️ Privacy & Security
+
+| Protection | How All-Token-Usage Handles It |
+|---|---|
+| **Read-only local parsing** | Reads CLI session logs, SQLite databases, and telemetry without modifying existing tool logs. |
+| **No prompts or code stored** | Usage history stores token counts, timestamps, model names, and identifying metadata — not prompt/completion bodies. |
+| **Isolated credentials** | API keys and optional console cookies stay in a private local credential directory and are excluded from usage exports and SSH transfers. |
+| **No forced cloud account** | All tracking, cost calculation, and dashboard analytics run locally on your machine and your own SSH hosts. |
+| **Signed release updates** | Desktop and Terminal updates verify Ed25519 signatures (`.zip.sig`) against the embedded publisher public key before replacing binaries. |
+
+---
+
+## 📦 Configuration & CLI Reference
+
+### Common Environment Variables
+
+| Variable | Purpose | Scope |
+|---|---|---|
+| `TOKEN_USAGE_DATA_DIR` | Override shared history and settings directory | Desktop / CLI |
+| `TOKEN_USAGE_SSH_CONFIG` | Use a custom OpenSSH config file (absolute path) | SSH client |
+| `TOKEN_USAGE_WSL_DISTRO` / `TOKEN_USAGE_WSL_USER` / `TOKEN_USAGE_WSL_HOME` | Discover and scan AI tools inside a Windows WSL distribution | Windows |
+| `CODEX_HOME` / `CLAUDE_CONFIG_DIR` / `GEMINI_HOME` / `GROK_HOME` | Override default home directories for Codex, Claude Code, Gemini, Grok | Collector / Hooks |
+| `CURSOR_USAGE_COOKIE` | Explicit `WorkosCursorSessionToken` override for Cursor quota | Cursor quota |
+| `KIMI_CODE_API_KEY` | Kimi Code Console key for Kimi Membership quota | Kimi quota |
+| `ZAI_CODING_PLAN_API_KEY` / `ZAI_CODING_PLAN_REGION` | GLM Coding Plan key and region (`cn` for BigModel) | GLM quota |
+| `TOKENTRACKER_TRAE_SQLCIPHER_KEY` / `TOKENTRACKER_TRAE_DB` / `TOKENTRACKER_TRAE_HOME` | Authorized 64-hex SQLCipher key or path override for TRAE International | TRAE |
+| `TOKEN_USAGE_TRAE_CN_ACCESS_TOKEN` / `TOKEN_USAGE_TRAE_CN_MEMBER_ID` | Optional Enterprise Flagship credentials (`statistics:read`) for TRAE Work CN | TRAE Work CN |
+
+<details>
+<summary><b>More CLI commands (Sources, Appearance, Polling, Remote, Accounts, Plans, Import/Export)</b></summary>
 
 ```sh
+# Sources & catalog
 token-usage sources --all --search kiro --cached
 token-usage sources add hermes /absolute/path/to/state.db
 token-usage sources remove hermes
 token-usage sources restore hermes
-token-usage models --from 2026-10-01 --until 2026-11-01 --sort cacheHitRate --descending
+token-usage sources hooks codex enable
+
+# Appearance, layout & menu bar
 token-usage settings model-columns name,input,cacheHitRate,cost
 token-usage settings activity-calendar 5
 token-usage settings surface-theme menu dark
 token-usage settings surface menu glass
 token-usage settings menu-tab tokens
 token-usage settings menu-token-sections cards,heatmap,trend,models
-token-usage account quotas codex --cached
-```
+token-usage settings menu-quota on
+token-usage settings quota-window fiveHour   # or: other
+token-usage settings logo-style official     # or: monochrome
 
-An eligible Codex account can redeem a banked reset with `token-usage account reset codex default` or the Plans menu. Both interfaces ask for two confirmations. The official CLI reports eligibility and the current number of credits. [Codex reset details](https://help.openai.com/en/articles/20001498-how-resets-work-in-codex)
+# Polling
+token-usage settings polling codex usage 0.5
+token-usage settings polling codex quota '4"30'
+token-usage settings polling all both default
 
-## Usage sources
-
-- **Codex** reads session rollouts and archived transcripts, including Zstandard archives. **Claude Code** reads project transcripts and deduplicates repeated assistant message usage.
-- **Grok** reads Grok Build CLI usage ledgers and legacy CLI session updates. **Antigravity** reads conversation databases and transcripts from the desktop app, CLI, and IDE. Legacy encrypted conversations without a transcript do not expose token counts.
-- **OpenCode** reads V1 and V2 SQLite and legacy JSON history, with message deduplication across format migrations. **ZCode** reads local SQLite usage and retained request logs. **KIMI** reads session wire logs. Older Kimi versions may report counts without a model ID.
-- **Cursor** indexes locally saved IDE conversations, including archived conversations, and reads desktop and CLI token telemetry when Cursor reports it. Cursor account usage is also available as a day/model breakdown after authorization. Capture headless CLI results or import Cursor Enterprise telemetry for exact per-conversation usage when native history lacks counts. [Cursor usage guide](docs/cursor-usage.md)
-
-```sh
-agent -p --output-format stream-json "Summarize this repository" |
-  token-usage capture cursor
-```
-
-You can import structured Cursor or Grok reports from the app or with `token-usage import FILE --provider cursor`. Both editions can import and export canonical JSON. Each exported usage record has `provider`, `conversationID`, `eventID`, `tokens`, and any available model, timestamp, project, or host metadata. Canonical JSON Lines is accepted as an import format.
-
-## Dashboard and account quotas
-
-Overall and individual CLI overviews show token activity, cache hit rate, estimated costs by model, and the remaining allowance for tracked local plans. Model costs start with the three most recently used models. Expand the list to see the rest. In Models, sort by tokens, cost, cache hit rate, name, or last use in either direction. In Terminal, use `token-usage models --sort cost --descending`.
-
-Token charts start with daily totals. Switch to Hour or click a date in the activity calendar to inspect its hourly distribution. Click Input, Output, Cache, or Reasoning to toggle a series. Select a project to open its full conversation history on that host across all dates. Each root conversation appears once and includes the agents with measured token usage. A coordinator can provide the title even when only its children recorded tokens. Open a conversation for agent IDs, model costs, and cache hit rate. Terminal provides the same groups with `sessions --json` and `sessions --session ID`.
-
-The dark theme uses the VS Code Dark Modern palette. **Settings → Appearance** switches the bundled provider logos between original colors and monochrome. The Terminal equivalent is `token-usage settings logo-style official|monochrome`.
-
-Open **Customize layout** in the Overview toolbar or **Settings → Layout**. Turn on the custom layout to show, hide, or reorder sections and choose the column layout and spacing. The all-CLI view and individual CLI views have separate layouts. Turning off customization restores the standard view and keeps your saved layouts.
-
-The compact and detailed menu bar views show tracked accounts with a reported quota. Select a provider to open its quota windows on the left and inspect remaining allowance and reset times. The menu highlights the used percentage. By default it shows the active five-hour limit when the provider reports one. Choose **Settings → Menu Bar → Preferred quota window** to prioritize other limits, or run `token-usage settings quota-window other`. Use `fiveHour` to restore the default. In the dashboard’s Coding plan quota card, choose Used or Remaining to change the emphasis in both the dashboard and Sources. **Settings → Menu Bar** controls plan visibility, providers, order, and the status label. To toggle the plan list in Terminal use `token-usage settings menu-quota on|off`. The menu follows the logo style in Appearance. Cache hit rate is the sum of cache hits divided by the sum of inputs for requests reporting both counts.
-
-Counts use reported request telemetry. **Input** includes ordinary input, cache hits, and cache writes. **Cache miss** is input minus cache hits, so it includes any newly written cache tokens. **Cache tokens** combines reported cache reads and writes. **Cache write** and **Reasoning** are component counts. A dash means unavailable and `+` indicates an aggregate with incomplete telemetry.
-
-Estimates use current standard USD API prices per million tokens from the official pricing pages for OpenAI, Anthropic, xAI, Google Gemini, Cursor, Z.ai, MiniMax, and Moonshot AI. The app tracks which rates were successfully retrieved and retains prior successful results if a page becomes unavailable. Each request uses its model and applicable input tier, and cache read/write prices where the source publishes them. Estimates omit subscription charges, taxes, tool fees, storage fees, and usage missing price inputs. Where a cache-write lifetime is unspecified, the estimate uses the standard shorter write tier.
-
-**Sources & Quota** shows detected executables and available quota windows and reset times. The app uses existing signed-in CLI sessions for supported native probes. Some providers require a usage credential in the process environment. See [Account quota setup](docs/account-quotas.md) for the exact variables and the supported fallbacks.
-
-## Account profiles and coding plans
-
-Open **Settings → Accounts** to use the system login or create a managed profile for supported CLIs. Select Account or API Key when the CLI offers both methods. Choose an active profile for quota checks and new sessions started with `token-usage account run`. Existing sessions retain their original login. Antigravity also supports a Gemini API key or Google Cloud Application Default Credentials.
-
-Use the plan cards for OpenCode Go or Black, Kimi Membership, GLM Coding Plan, and MiniMax. Kimi reports its rolling five-hour window, shared monthly credits, and legacy weekly quota according to the membership and credentials used. API keys and optional console cookies stay in a private local credential directory and are omitted from usage exports. [Kimi Membership](https://www.kimi.ai/membership/pricing) · [Account and plan setup](docs/account-quotas.md)
-
-```sh
+# Accounts & coding plans
 token-usage account add codex Work
 token-usage account login codex Work
 token-usage account use codex Work
 token-usage account run codex -- resume
 token-usage plan configure glm --region global --key
 token-usage plan check kimi
+
+# SSH remote hosts
+token-usage remote discover
+token-usage remote add build-host
+token-usage remote deploy build-host
+token-usage remote scan
+
+# Capture, import, export & updates
+agent -p --output-format stream-json "Summarize this repository" | token-usage capture cursor
+token-usage import FILE --provider cursor
+token-usage export --format json
+token-usage updates check
+token-usage updates install
 ```
 
-Local history and settings are stored in `~/Library/Application Support/CLI Token Usage`. The app reads CLI source logs without modifying them. Its usage history stores token counts and identifying metadata.
+</details>
 
-## Updates and building
+---
 
-The desktop app checks public GitHub Releases at launch and every 12 hours. **Settings → App updates** lets you disable automatic installation or select **Check for updates** and **Install and relaunch**. The updater verifies the signed archive and replaces the installed bundle before relaunching. The refreshed app also updates its installed Terminal command.
+## 🛠️ Development & Building
 
-If you have **CLIs Token Usage.app**, use the same updater to upgrade to **All Token Usage.app**. The renamed app opens with your existing history and settings.
-
-Use `token-usage updates check` or `token-usage updates install` in Terminal. The install command updates the desktop app when present, or updates the standalone command at `~/.local/bin/token-usage`. The GitHub updater was introduced in v1.1.0. An installation of v1.0.0 needs a one-time upgrade to v1.1.0.
-
-The portable Terminal can also install signed public GitHub updates with OpenSSL 3 available on PATH. An optional HTTPS manifest containing `version`, `url`, and optional `notes` can also provide custom release notices.
-
-On Apple silicon with Xcode 26 or later:
+### macOS Native App & CLI (Apple silicon, Xcode 26+)
 
 ```sh
 swift test
 ./Scripts/package.sh
 ```
 
-The release archives, manifest, and SHA-256 checksums are generated in `dist/`. For a distributable automatic update, run `RELEASE_REQUIRE_SIGNATURE=1 ./Scripts/package.sh` with the release key. Publish all edition archives together with their `.zip.sig` sidecars. [Release signing instructions](docs/release-signing.md)
+Release archives, `update.json`, and `SHA256SUMS.txt` are written to `dist/`. For distributable Ed25519-signed updates or Apple Developer ID notarization, run `RELEASE_REQUIRE_SIGNATURE=1 ./Scripts/package.sh` (see [docs/release-signing.md](docs/release-signing.md)).
 
-The CLI integration and polling settings were informed by [Orca's open-source usage tracking](https://orca.dev/docs/agents/usage-tracking).
+### Windows & Ubuntu Desktop (Node.js 22.12+, Python 3.14)
+
+```sh
+python -m pip install pyinstaller==6.22.3
+python desktop/scripts/freeze.py
+cd desktop
+npm ci
+npm run dist
+```
+
+Installers are written to `desktop/dist/` (see [desktop/README.md](desktop/README.md)).
+
+### Portable Collector Smoke Tests
+
+```sh
+python3 Tests/portable_smoke.py
+python3 Tests/extended_sqlite_smoke.py
+python3 Tests/extended_logs_smoke.py
+python3 Tests/extended_hooks_smoke.py
+python3 Tests/portable_codex_accounts_smoke.py
+python3 Tests/desktop_bridge_smoke.py
+```
+
+---
+
+## 🔧 Troubleshooting
+
+<details>
+<summary><b>macOS Gatekeeper warning on ad-hoc signed builds</b></summary>
+
+<br/>
+
+The standard release uses ad-hoc signing. Verify your download against `SHA256SUMS.txt` from the release page, then open **System Settings → Privacy & Security → Open Anyway**.
+
+</details>
+
+<details>
+<summary><b>macOS widgets do not appear in the desktop widget gallery</b></summary>
+
+<br/>
+
+During testing under ad-hoc signing, macOS registered the WidgetKit extension, though visibility of all five layouts in the desktop gallery has not been verified on every system. On systems that omit ad-hoc extensions from the gallery, a Developer ID–signed build is required (see [docs/release-signing.md](docs/release-signing.md)).
+
+</details>
+
+<details>
+<summary><b>Upgrading from CLIs Token Usage.app or v1.0.0</b></summary>
+
+<br/>
+
+- Users running **CLIs Token Usage.app** can use the built-in updater (**Settings → App updates**) to upgrade directly to **All Token Usage.app** while keeping all existing usage history and settings.
+- The GitHub updater was introduced in `v1.1.0`; installations on `v1.0.0` require a one-time manual upgrade to `v1.1.0+`.
+
+</details>
+
+<details>
+<summary><b>Cursor conversation counts or macOS App Management prompt</b></summary>
+
+<br/>
+
+- If macOS restricts access to Cursor's saved session data, open **Sources & Quota → Cursor** and select **Use Cursor sign-in…**, or set `CURSOR_USAGE_COOKIE`.
+- For exact CLI token counts, enable **Cursor desktop capture** (`token-usage cursor-hooks enable`), pipe headless CLI output through `token-usage capture cursor`, or import Cursor CSV / Enterprise OTLP telemetry. See [docs/cursor-usage.md](docs/cursor-usage.md).
+
+</details>
+
+<details>
+<summary><b>SSH remote collection or Windows WSL discovery issues</b></summary>
+
+<br/>
+
+- **SSH hosts**: Verify login with standard `ssh <host>` first. The remote user needs Python 3.9+ (Python 3.14 or `zstd` for Codex compressed archives), read access to CLI logs, and the launcher directory on the non-interactive SSH `PATH`. See [remote/README.md](remote/README.md).
+- **Windows WSL**: Set `TOKEN_USAGE_WSL_DISTRO`, `TOKEN_USAGE_WSL_USER`, or `TOKEN_USAGE_WSL_HOME` to discover tools inside a running WSL distribution. If Windows cannot read an active SQLite DB over `\\wsl$`, run the portable Terminal edition inside WSL. See [docs/source-integrations.md](docs/source-integrations.md).
+
+</details>
+
+---
+
+## 📚 Documentation & Credits
+
+- [Cursor usage guide](docs/cursor-usage.md) · [Account & coding plan quotas](docs/account-quotas.md) · [Source integrations & WSL](docs/source-integrations.md)
+- [Supported tools, formats & limits](remote/SOURCE_FORMATS.md) · [Portable & SSH guide](remote/README.md) · [Windows & Ubuntu desktop guide](desktop/README.md) · [Release signing](docs/release-signing.md)
+- CLI integration and polling design informed by [Orca's open-source usage tracking](https://orca.dev/docs/agents/usage-tracking).
+- Source format reference: [TokenTracker (MIT, `c638d187`)](https://github.com/xiufengsun/TokenTracker/tree/c638d187a3774754bcac824fcaee28bd9de86cb1).
+
+---
+
+<div align="center">
+
+**All-Token-Usage** — Track every AI token across your local tools and remote hosts.
+
+<a href="https://github.com/ReFac/All-Token-Usage">GitHub</a> · <a href="https://github.com/ReFac/All-Token-Usage/releases/latest">Releases</a> · <a href="https://github.com/ReFac/All-Token-Usage/issues">Issues</a>
+
+</div>
