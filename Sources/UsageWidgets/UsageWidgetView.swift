@@ -74,8 +74,10 @@ struct UsageWidgetView: View {
             Text(parts.0).fontWeight(.semibold).lineLimit(1).layoutPriority(1)
             if layout == .quota {
                 Spacer(minLength: 2)
-                let details = [scope, l.text("Used", "已用")].compactMap { $0 }.joined(separator: " · ")
-                Text(details).foregroundStyle(palette.secondary).lineLimit(1)
+                if !compact, let scope {
+                    Text(scope).foregroundStyle(palette.secondary).lineLimit(1).truncationMode(.middle)
+                }
+                Text(l.text("Used", "已用")).foregroundStyle(palette.secondary).fixedSize()
             } else if !compact || scope != nil {
                 Spacer(minLength: 2)
                 let details = [compact ? nil : providerTitle, scope].compactMap { $0 }.joined(separator: " · ")
