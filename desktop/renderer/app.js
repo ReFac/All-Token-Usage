@@ -185,7 +185,7 @@ function renderSidebar() {
       ['pricing', t('Pricing', '价格')], ['settings', t('Settings', '设置')]]]
   ]
   sidebar.replaceChildren(
-    e('div', { class: 'brand' }, e('img', { src: './assets/icon.png', alt: '' }),
+    e('div', { class: 'brand' }, e('img', { src: state.settings.appIcon === 'light' ? './assets/icon-light.png' : './assets/icon.png', alt: '' }),
       e('div', {}, e('strong', {}, 'All Token Usage'), e('small', {}, t('CLI activity', 'CLI 活动')))),
     ...groups.map(([label, entries]) => e('nav', { class: 'nav', 'aria-label': label },
       e('div', { class: 'nav-group' }, label), entries.map(([name, title]) => e('button', {

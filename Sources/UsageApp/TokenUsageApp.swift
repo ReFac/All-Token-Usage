@@ -164,6 +164,7 @@ final class UsageAppModel {
     @ObservationIgnored private var lastAutomaticUpdate = Date.distantPast
     @ObservationIgnored private var settingsRevision = 0
     @ObservationIgnored private var savedSettingsRevision = 0
+    @ObservationIgnored private var appliedIconStyle: AppIconStyle?
     var interface: DesktopSelection {
         didSet {
             guard oldValue != interface else { return }
@@ -522,9 +523,10 @@ final class UsageAppModel {
     }
 
     func updateAppIcon() {
-        if let icon = AppIconAsset.image(for: settings.appIconStyle) {
-            NSApp.applicationIconImage = icon
-        }
+        let style = settings.appIconStyle
+        guard appliedIconStyle != style, let image = AppIconAsset.image(for: style) else { return }
+        NSApp.applicationIconImage = image
+        appliedIconStyle = style
     }
 
     @ObservationIgnored private var terminalInstall: Task<Void, Never>?
@@ -863,11 +865,17 @@ private struct SettingsDelta: Sendable {
     }
 }
 
+@MainActor
 enum AppIconAsset {
+    private static var cached: (style: AppIconStyle, image: NSImage)?
+
     static func image(for style: AppIconStyle) -> NSImage? {
+        if let cached, cached.style == style { return cached.image }
         let name = style == .light ? "icon-light" : "icon-dark"
-        guard let url = Bundle.module.url(forResource: name, withExtension: "png", subdirectory: "AppIcons") else { return nil }
-        return NSImage(contentsOf: url)
+        guard let url = Bundle.module.url(forResource: name, withExtension: "png", subdirectory: "AppIcons"),
+              let image = NSImage(contentsOf: url) else { return nil }
+        cached = (style, image)
+        return image
     }
 }
 

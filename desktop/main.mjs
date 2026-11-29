@@ -159,7 +159,7 @@ function showQuickView() {
   quickView.focus()
 }
 
-function ensureTray() {
+function ensureTray(iconChanged) {
   if (smoke) return
   if (preferences?.showMenuBar === false) {
     if (tray) tray.destroy()
@@ -175,7 +175,7 @@ function ensureTray() {
     tray = new Tray(icon.resize({ width: 24, height: 24 }))
     tray.setToolTip(title)
     tray.on('click', showQuickView)
-  } else {
+  } else if (iconChanged) {
     const icon = currentAppIcon()
     if (!icon.isEmpty()) tray.setImage(icon.resize({ width: 24, height: 24 }))
   }
@@ -194,14 +194,18 @@ function ensureTray() {
 }
 
 function applyPreferences(settings, snapshot) {
-  const iconChanged = preferences?.appIcon !== settings?.appIcon
+  const iconChanged = resolveIconPath(preferences) !== resolveIconPath(settings)
   preferences = settings
-  ensureTray()
-  if (dashboard && !dashboard.isDestroyed()) {
-    dashboard.setSkipTaskbar(settings.showDock === false)
-    if (iconChanged) dashboard.setIcon(currentAppIcon(settings))
+  ensureTray(iconChanged)
+  if (dashboard && !dashboard.isDestroyed()) dashboard.setSkipTaskbar(settings.showDock === false)
+  if (iconChanged && process.platform !== 'darwin') {
+    const icon = currentAppIcon(settings)
+    if (!icon.isEmpty()) {
+      for (const window of [dashboard, quickView]) {
+        if (window && !window.isDestroyed()) window.setIcon(icon)
+      }
+    }
   }
-  if (iconChanged && quickView && !quickView.isDestroyed()) quickView.setIcon(currentAppIcon(settings))
   if (!tray || !snapshot) return
   const label = settings.menuBarOptions?.label
   const value = snapshot.summary
@@ -449,6 +453,27 @@ async function smokeCheck() {
       }
     }
     if (passed) {
+      for (const variant of ['light', 'dark']) {
+        const filename = variant === 'light' ? 'icon-light.png' : 'icon.png'
+        await dashboard.webContents.executeJavaScript(`(() => {
+          const picker = document.querySelector('select[aria-label="App icon"]')
+          picker.value = ${JSON.stringify(variant)}
+          picker.dispatchEvent(new Event('change'))
+        })()`)
+        passed = false
+        const until = Date.now() + 8000
+        while (Date.now() < until) {
+          passed = await dashboard.webContents.executeJavaScript(`(() => {
+            const icon = document.querySelector('.brand img')
+            return icon?.src.endsWith('/assets/${filename}') && icon.complete && icon.naturalWidth === 512
+          })()`)
+          if (passed) break
+          await new Promise(resolve => setTimeout(resolve, 100))
+        }
+        if (!passed || currentAppIcon().isEmpty()) { passed = false; break }
+      }
+    }
+    if (passed) {
       await dashboard.webContents.executeJavaScript(
         'window.desktop.request("settings", { patch: { menuBarOptions: { menuTab: "tokens" } } })'
       )
@@ -509,8 +534,8 @@ async function start() {
     let path
     if (/^\/assets\/providers\/[a-zA-Z0-9_.-]+\.png$/.test(asset)) {
       path = join(logoDirectory, asset.split('/').at(-1))
-    } else if (asset === '/assets/icon.png') {
-      path = iconPath
+    } else if (asset === '/assets/icon.png' || asset === '/assets/icon-light.png') {
+      path = join(iconDirectory, asset.slice('/assets/'.length))
     } else if (/^\/[a-zA-Z0-9_-]+\.(?:html|js|css)$/.test(asset)) {
       path = join(directory, 'renderer', asset.slice(1))
     } else return new Response(null, { status: 404 })

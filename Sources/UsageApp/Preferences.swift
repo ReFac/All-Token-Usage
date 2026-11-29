@@ -203,11 +203,14 @@ private struct GeneralSettings: View {
                 }
                 .frame(maxWidth: 250)
                 HStack(spacing: 10) {
+                    Text(l.text("App icon", "应用图标"))
                     Picker(l.text("App icon", "应用图标"), selection: setting(\.appIconStyle)) {
                         Text(l.text("Liquid Glass (Dark)", "液态玻璃（深色）")).tag(AppIconStyle.dark)
                         Text(l.text("Ceramic (Light)", "陶瓷玻璃（浅色）")).tag(AppIconStyle.light)
                     }
-                    .frame(maxWidth: 250)
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .frame(maxWidth: 280)
                     if let preview = AppIconAsset.image(for: model.settings.appIconStyle) {
                         Image(nsImage: preview)
                             .resizable()
