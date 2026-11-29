@@ -873,7 +873,9 @@ enum AppIconAsset {
         if let cached, cached.style == style { return cached.image }
         let name = style == .light ? "icon-light" : "icon-dark"
         guard let url = Bundle.module.url(forResource: name, withExtension: "png", subdirectory: "AppIcons"),
-              let image = NSImage(contentsOf: url) else { return nil }
+              let source = NSImage(contentsOf: url)?.cgImage(forProposedRect: nil, context: nil, hints: nil),
+              let tile = AppIconArtwork.render(source) else { return nil }
+        let image = NSImage(cgImage: tile, size: NSSize(width: 512, height: 512))
         cached = (style, image)
         return image
     }
