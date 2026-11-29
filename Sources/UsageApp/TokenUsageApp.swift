@@ -66,19 +66,26 @@ private final class AppLifecycle: NSObject, NSApplicationDelegate {
 
     func observeDashboard(_ window: NSWindow, model: UsageAppModel) {
         self.model = model
-        guard dashboardWindow !== window else { return }
-        let center = NotificationCenter.default
-        if let dashboardWindow { center.removeObserver(self, name: nil, object: dashboardWindow) }
-        dashboardWindow = window
-        for name in [NSWindow.willCloseNotification, NSWindow.didBecomeKeyNotification] {
-            center.addObserver(self, selector: #selector(dashboardChanged), name: name, object: window)
+        if dashboardWindow !== window {
+            let center = NotificationCenter.default
+            if let dashboardWindow { center.removeObserver(self, name: nil, object: dashboardWindow) }
+            dashboardWindow = window
+            for name in [NSWindow.willCloseNotification, NSWindow.didBecomeKeyNotification,
+                         NSWindow.didChangeOcclusionStateNotification, NSWindow.didMiniaturizeNotification,
+                         NSWindow.didDeminiaturizeNotification] {
+                center.addObserver(self, selector: #selector(dashboardChanged), name: name, object: window)
+            }
         }
         model.setDashboardWindow(window)
     }
 
     @objc private func dashboardChanged(_ notification: Notification) {
         guard let window = notification.object as? NSWindow, window === dashboardWindow else { return }
-        model?.setDashboardWindow(notification.name == NSWindow.willCloseNotification ? nil : window)
+        if notification.name == NSWindow.willCloseNotification {
+            model?.dashboardWillClose()
+        } else {
+            model?.updateDock()
+        }
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
@@ -165,6 +172,7 @@ final class UsageAppModel {
     @ObservationIgnored private let widgetPublisher = WidgetPublisher()
     @ObservationIgnored private var widgetRevision = 0
     @ObservationIgnored private weak var dashboardWindow: NSWindow?
+    @ObservationIgnored private var dashboardIsOpen = false
     var widgetDestination: WidgetNavigation?
 
     func openWidgetURL(_ url: URL) -> Bool {
@@ -537,14 +545,21 @@ final class UsageAppModel {
         Task { [latest] in await widgetPublisher.update(latest, revision: revision) }
     }
 
-    func setDashboardWindow(_ window: NSWindow?) {
+    func setDashboardWindow(_ window: NSWindow) {
         dashboardWindow = window
+        dashboardIsOpen = true
         updateDock()
+    }
+
+    func dashboardWillClose() {
+        dashboardIsOpen = false
+        // The window is still visible when AppKit sends willClose.
+        Task { @MainActor [weak self] in self?.updateDock() }
     }
 
     func showDashboard(using open: OpenWindowAction) {
         if NSApp.activationPolicy() != .regular { NSApp.setActivationPolicy(.regular) }
-        if let dashboardWindow {
+        if let dashboardWindow, dashboardIsOpen || dashboardWindow.isVisible || dashboardWindow.isMiniaturized {
             if NSApp.isHidden { NSApp.unhide(nil) }
             if dashboardWindow.isMiniaturized { dashboardWindow.deminiaturize(nil) }
             dashboardWindow.makeKeyAndOrderFront(nil)
@@ -554,8 +569,12 @@ final class UsageAppModel {
         NSApp.activate()
     }
 
-    private func updateDock() {
-        let desired: NSApplication.ActivationPolicy = (settings.showDock || dashboardWindow != nil) ? .regular : .accessory
+    func updateDock() {
+        if let dashboardWindow, dashboardWindow.isVisible || dashboardWindow.isMiniaturized {
+            dashboardIsOpen = true
+        }
+        let keepIcon = settings.showDock || (dashboardIsOpen && dashboardWindow != nil)
+        let desired: NSApplication.ActivationPolicy = keepIcon ? .regular : .accessory
         if NSApp.activationPolicy() != desired { NSApp.setActivationPolicy(desired) }
     }
 
