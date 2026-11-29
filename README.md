@@ -16,15 +16,17 @@ A local-first desktop dashboard, menu bar monitor, **5 native macOS widgets**, a
 
 ## ⚡ Quick Start
 
-Download the edition for your platform from [GitHub Releases](https://github.com/ReFac/All-Token-Usage/releases/latest) (all release archives include `SHA256SUMS.txt` and `.zip.sig` signatures).
+Download the latest release for your platform.
 
-| Edition | Platform & Requirements | Archive / Installer | Guide |
+| Edition | Platform & requirements | Download | Installation |
 |---|---|---|---|
-| **macOS Desktop** | macOS 26+ (Apple silicon), includes Menu Bar & 5 WidgetKit widgets | `All-Token-Usage-macOS-arm64.zip` | [Desktop steps](#macos-desktop) |
-| **Windows Desktop** | Windows x64 / ARM64 (Electron + bundled collector) | `All-Token-Usage-windows-{x64,arm64}.exe` | [desktop/README.md](desktop/README.md) |
-| **Ubuntu Desktop** | Ubuntu 24.04+ x64 / ARM64 (`.deb` or portable `.AppImage`) | `All-Token-Usage-ubuntu-{x64,arm64}.{deb,AppImage}` | [desktop/README.md](desktop/README.md) |
-| **macOS Native Terminal** | macOS 26+ (Apple silicon), shares desktop history & settings | `Clis-Token-Usage-terminal-macOS-arm64.zip` | [Terminal steps](#macos-native-terminal) |
-| **Portable Terminal & SSH** | Linux / Windows x64 & ARM64 with Python 3.9+ | `Clis-Token-Usage-server.zip` | [remote/README.md](remote/README.md) |
+| **macOS Desktop** | macOS 26+ on Apple silicon, includes menu bar and 5 widgets | [Download Mac app](https://github.com/ReFac/All-Token-Usage/releases/latest/download/All-Token-Usage-macOS-arm64.zip) | [Mac app guide](#macos-desktop) |
+| **Windows Desktop** | Windows x64 (Intel or AMD) | [Download EXE](https://github.com/ReFac/All-Token-Usage/releases/latest/download/All-Token-Usage-windows-x64.exe) | [Windows guide](desktop/README.md#install) |
+| **Ubuntu Desktop** | Ubuntu 24.04+ x64 (Intel or AMD) | [Download DEB](https://github.com/ReFac/All-Token-Usage/releases/latest/download/All-Token-Usage-ubuntu-x64.deb) · [AppImage](https://github.com/ReFac/All-Token-Usage/releases/latest/download/All-Token-Usage-ubuntu-x64.AppImage) | [Ubuntu guide](desktop/README.md#install) |
+| **macOS Native Terminal** | macOS 26+ on Apple silicon | [Download Mac CLI](https://github.com/ReFac/All-Token-Usage/releases/latest/download/Clis-Token-Usage-terminal-macOS-arm64.zip) | [Terminal guide](#macos-native-terminal) |
+| **Portable Terminal & SSH** | Linux or Windows, x64 or ARM64, Python 3.9+ | [Download portable CLI](https://github.com/ReFac/All-Token-Usage/releases/latest/download/Clis-Token-Usage-server.zip) | [Portable guide](remote/README.md) |
+
+For a Windows or Ubuntu ARM64 desktop build, see the [native build instructions](desktop/README.md#build).
 
 ### macOS Desktop
 
@@ -187,7 +189,7 @@ flowchart LR
 | **No prompts or code stored** | Usage history stores token counts, timestamps, model names, and identifying metadata — not prompt/completion bodies. |
 | **Isolated credentials** | API keys and optional console cookies stay in a private local credential directory and are excluded from usage exports and SSH transfers. |
 | **No forced cloud account** | All tracking, cost calculation, and dashboard analytics run locally on your machine and your own SSH hosts. |
-| **Signed release updates** | Desktop and Terminal updates verify Ed25519 signatures (`.zip.sig`) against the embedded publisher public key before replacing binaries. |
+| **Signed release updates** | Desktop and Terminal updates verify Ed25519 signatures (`.sig`) against the embedded publisher public key before replacing binaries. |
 
 ---
 

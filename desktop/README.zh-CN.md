@@ -6,16 +6,13 @@
 
 ## 安装
 
-从 [GitHub Releases](https://github.com/ReFac/All-Token-Usage/releases/latest) 下载对应架构的安装包。Intel 或 AMD 选 `x64`，ARM 设备选 `arm64`。
+预构建桌面安装包适用于 64 位 Intel 和 AMD 设备（x64）。
 
-- **Windows**。运行 `All-Token-Usage-windows-ARCH.exe`，从开始菜单打开 **All Token Usage**。
-- **Ubuntu 24.04 及以上**。打开 `All-Token-Usage-ubuntu-ARCH.deb` 安装，也可在下载目录运行下面的命令。ARM64 设备使用文件名带 `arm64` 的安装包。
+- **Windows**。下载并运行 [Windows 安装程序](https://github.com/ReFac/All-Token-Usage/releases/latest/download/All-Token-Usage-windows-x64.exe)，然后从开始菜单打开 **All Token Usage**。
+- **Ubuntu 24.04 及以上**。下载 [Ubuntu 软件包](https://github.com/ReFac/All-Token-Usage/releases/latest/download/All-Token-Usage-ubuntu-x64.deb)，用系统安装器打开，或在下载目录执行 `sudo apt install ./All-Token-Usage-ubuntu-x64.deb`。
+- **Ubuntu AppImage**。下载[便携 AppImage](https://github.com/ReFac/All-Token-Usage/releases/latest/download/All-Token-Usage-ubuntu-x64.AppImage)，执行 `chmod +x All-Token-Usage-ubuntu-x64.AppImage` 后打开。需要持久化采集 Hook 时使用 DEB 版。
 
-```sh
-sudo apt install ./All-Token-Usage-ubuntu-x64.deb
-```
-
-Ubuntu 也提供便携 AppImage。赋予 `All-Token-Usage-ubuntu-ARCH.AppImage` 执行权限后打开。需要持久化采集 Hook 时使用 DEB 版。
+ARM64 设备可下载[便携终端与 SSH 版](https://github.com/ReFac/All-Token-Usage/releases/latest/download/Clis-Token-Usage-server.zip)，也可按[本地构建说明](#本地构建)编译桌面版。
 
 采集运行环境随安装包提供。SSH 使用系统的 OpenSSH 客户端。已检测到但无权读取的 Cursor 账户用量，可在「账户 → Cursor」配置本人授权的会话凭据。
 
@@ -25,7 +22,7 @@ Ubuntu 也提供便携 AppImage。赋予 `All-Token-Usage-ubuntu-ARCH.AppImage` 
 
 ## 本地构建
 
-在目标系统上使用 Node.js 22.12 及以上和 Python 3.14。
+在目标 Windows 或 Ubuntu 机器上安装与架构（x64 或 ARM64）一致的 Node.js 22.12 及以上版本及 Python 3.14，然后在仓库根目录执行以下命令。
 
 ```sh
 python -m pip install pyinstaller==6.22.3
@@ -35,4 +32,4 @@ npm ci
 npm run dist
 ```
 
-安装包位于 `desktop/dist`。Windows 和 Ubuntu 的四组原生安装测试由仓库的 [Desktop installers](../.github/workflows/desktop.yml) 工作流运行。
+安装包位于 `desktop/dist`。[Desktop installers 工作流](../.github/workflows/desktop.yml) 会分别构建 Windows 和 Ubuntu 的 x64 安装包，安装并启动应用，通过验证后上传构建产物。

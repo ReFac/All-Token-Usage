@@ -33,15 +33,9 @@ jobs:
           - os: windows
             runner: windows-2025
             arch: x64
-          - os: windows
-            runner: windows-11-arm
-            arch: arm64
           - os: ubuntu
             runner: ubuntu-24.04
             arch: x64
-          - os: ubuntu
-            runner: ubuntu-24.04-arm
-            arch: arm64
     env:
       DESKTOP_ARCH: ${{ matrix.arch }}
       PYTHONUTF8: "1"

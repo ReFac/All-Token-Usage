@@ -337,8 +337,13 @@ async function updates(action, automatic = false) {
       return checkNotice(preferences.updateManifestURL, app.getVersion())
     }
     release = await checkRelease(app.getVersion())
-    emit('update', release && { version: release.version, url: release.url, signed: Boolean(release.asset && release.signature) })
-    return release && { version: release.version, url: release.url, signed: Boolean(release.asset && release.signature) }
+    if (!release) return null
+    const update = {
+      version: release.version, url: release.url, signed: Boolean(release.asset && release.signature),
+      missingInstallerFor: release.asset ? null : process.arch
+    }
+    if (automatic && update.signed) emit('update', update)
+    return update
   }
   if (action !== 'install' || !packaged || !release || updating) throw new Error('No signed release is ready.')
   updating = true

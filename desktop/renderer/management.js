@@ -517,7 +517,10 @@ function maintenance(ctx) {
         action(ctx, t('Check for updates', '检查更新'), async () => {
           const update = await ctx.command('update', 'check')
           if (!update) ctx.notify(t('You’re using the latest version.', '当前已是最新版本。'))
-          else if (update.signed && ctx.system.packaged) {
+          else if (update.missingInstallerFor) {
+            ctx.notify(t(`Release v${update.version} has no verified desktop installer for ${update.missingInstallerFor}.`,
+              `v${update.version} 没有适用于 ${update.missingInstallerFor} 的已验证桌面安装包。`))
+          } else if (update.signed && ctx.system.packaged) {
             if (await ctx.confirm(t('Install update?', '安装更新？'), 'v' + update.version, t('Install and restart', '安装并重启'))) {
               const result = await ctx.command('update', 'install')
               if (result.manual) ctx.notify(t('The verified installer is ready in the opened folder.', '安装包已验签，可在打开的目录中安装。'))

@@ -16,15 +16,17 @@
 
 ## ⚡ 快速开始
 
-从 [GitHub Releases](https://github.com/ReFac/All-Token-Usage/releases/latest) 下载对应平台的版本（发布页均提供 `SHA256SUMS.txt` 与 `.zip.sig` 签名文件）。
+选择对应平台即可下载最新版本。
 
-| 版本 | 平台与要求 | 安装包 / 归档 | 说明文档 |
+| 版本 | 平台与要求 | 下载 | 安装说明 |
 |---|---|---|---|
-| **macOS 完整版** | macOS 26+（Apple Silicon），含菜单栏与 5 款桌面小组件 | `All-Token-Usage-macOS-arm64.zip` | [macOS 安装步骤](#macos-完整版) |
-| **Windows 桌面版** | Windows x64 / ARM64（Electron + 内置采集器） | `All-Token-Usage-windows-{x64,arm64}.exe` | [desktop/README.zh-CN.md](desktop/README.zh-CN.md) |
-| **Ubuntu 桌面版** | Ubuntu 24.04+ x64 / ARM64（`.deb` 或便携 `.AppImage`） | `All-Token-Usage-ubuntu-{x64,arm64}.{deb,AppImage}` | [desktop/README.zh-CN.md](desktop/README.zh-CN.md) |
-| **macOS 原生终端版** | macOS 26+（Apple Silicon），与桌面端共享历史与设置 | `Clis-Token-Usage-terminal-macOS-arm64.zip` | [终端安装步骤](#macos-原生终端版) |
-| **便携终端与 SSH 版** | Linux / Windows x64 & ARM64（需 Python 3.9+） | `Clis-Token-Usage-server.zip` | [remote/README.md](remote/README.md) |
+| **macOS 完整版** | macOS 26+，Apple Silicon，含菜单栏与 5 款桌面小组件 | [下载 Mac 应用](https://github.com/ReFac/All-Token-Usage/releases/latest/download/All-Token-Usage-macOS-arm64.zip) | [Mac 应用安装步骤](#macos-完整版) |
+| **Windows 桌面版** | Windows x64（Intel 或 AMD） | [下载 EXE](https://github.com/ReFac/All-Token-Usage/releases/latest/download/All-Token-Usage-windows-x64.exe) | [Windows 安装说明](desktop/README.zh-CN.md#安装) |
+| **Ubuntu 桌面版** | Ubuntu 24.04+ x64（Intel 或 AMD） | [下载 DEB](https://github.com/ReFac/All-Token-Usage/releases/latest/download/All-Token-Usage-ubuntu-x64.deb) · [AppImage](https://github.com/ReFac/All-Token-Usage/releases/latest/download/All-Token-Usage-ubuntu-x64.AppImage) | [Ubuntu 安装说明](desktop/README.zh-CN.md#安装) |
+| **macOS 原生终端版** | macOS 26+，Apple Silicon | [下载 Mac CLI](https://github.com/ReFac/All-Token-Usage/releases/latest/download/Clis-Token-Usage-terminal-macOS-arm64.zip) | [终端安装步骤](#macos-原生终端版) |
+| **便携终端与 SSH 版** | Linux 或 Windows，x64 或 ARM64，需 Python 3.9+ | [下载便携终端版](https://github.com/ReFac/All-Token-Usage/releases/latest/download/Clis-Token-Usage-server.zip) | [便携版安装说明](remote/README.md) |
+
+如需 Windows 或 Ubuntu ARM64 桌面版，可参照[本地构建说明](desktop/README.zh-CN.md#本地构建)。
 
 ### macOS 完整版
 
@@ -187,7 +189,7 @@ flowchart LR
 | **不存储正文与代码** | 本地历史仅保存 Token 计数、时间戳、模型名与关联元数据，不保留提示词、模型回复与代码正文。 |
 | **凭据隔离存放** | API 密钥与可选控制台 Cookie 存储在私有本地目录，不包含在用量导出文件或 SSH 传输包内。 |
 | **无需云端账号** | 所有采集、定价计算与多机聚合均在你的本地设备和自有 SSH 主机上完成。 |
-| **Ed25519 签名校验** | 桌面端与终端更新器在替换应用或二进制文件前，均会使用内置公钥校验 `.zip.sig` 签名。 |
+| **Ed25519 签名校验** | 桌面端与终端更新器在替换应用或二进制文件前，均会使用内置公钥校验 `.sig` 签名。 |
 
 ---
 

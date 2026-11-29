@@ -6,6 +6,10 @@ Run `RELEASE_REQUIRE_SIGNATURE=1 ./Scripts/package.sh` to produce updateable arc
 
 Publish both desktop archives. `All-Token-Usage-macOS-arm64.zip` contains **All Token Usage.app** for new installs. `Clis-Token-Usage-macOS-arm64.zip` contains the same signed app under the previous bundle filename so older updaters can install it. Sign each archive separately.
 
+The public desktop release ships the Windows x64 installer and the Ubuntu x64 DEB and AppImage. Sign each installer, upload its `.sig` sidecar, and include both files in the release's checksum manifest. Keep the existing asset filenames for the updater and the latest-download links in the README.
+
+Start the release notes with direct platform links for macOS, Windows, Ubuntu, and Terminal and SSH downloads. List the Ubuntu DEB as the standard installer and the AppImage as the portable option. Put checksum and legacy-archive links in a collapsed verification section. Use English first, followed by Simplified Chinese. Mark the verified public release as latest.
+
 ## Apple signing for the desktop and widgets
 
 On a Mac with a Developer ID Application identity and credentials saved with Apple's notarytool, set the identity name and Keychain profile before packaging.
