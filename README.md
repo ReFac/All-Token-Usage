@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="desktop/icons/icon.png" alt="All Token Usage" width="96" />
+<img src="desktop/icons/icon-light.png" alt="All Token Usage" width="96" />
 
 # All-Token-Usage
 
@@ -38,7 +38,7 @@ For a Windows or Ubuntu ARM64 desktop build, see the [native build instructions]
 2. Move **All Token Usage.app** to **Applications** and open it.
 3. On first launch, the app installs `token-usage` into `~/.local/bin` (invoke as `~/.local/bin/token-usage` or add `~/.local/bin` to your `PATH`).
 
-The desktop app shares the same usage history, settings, official prices, and SSH hosts with the native Terminal CLI, and keeps polling after its window closes. **Settings** provides independent switches for the menu bar and Dock icons; reopen **All Token Usage.app** from Applications anytime to bring back the main window.
+The desktop app shares its usage history, settings, official prices, and SSH hosts with the native Terminal CLI. It continues polling when the main window closes. The Dock icon appears whenever the window is open. In **Settings → General**, choose whether to keep it in the Dock after closing the window. Reopen **All Token Usage.app** from Applications to bring back the main window.
 
 > [!NOTE]
 > The current macOS release uses ad-hoc signing. After verifying the archive against `SHA256SUMS.txt`, approve first launch via **System Settings → Privacy & Security → Open Anyway**.

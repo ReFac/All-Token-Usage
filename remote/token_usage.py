@@ -30,7 +30,7 @@ import portable_profiles
 import extended_scan
 import extended_hooks
 
-VERSION = "1.6.7"
+VERSION = "1.6.8"
 NAMES = {
     "codex": "Codex", "claude": "Claude Code", "antigravity": "Antigravity", "grok": "Grok", "cursor": "Cursor",
     "opencode": "OpenCode", "zcode": "ZCode", "kimi": "KIMI", "devin": "Devin", "minimax": "MiniMax",
@@ -86,7 +86,7 @@ TOKEN_KEYS = ("input", "output", "total", "cachedInput", "cacheWrite", "reasonin
 REFERENCE = dt.datetime(2001, 1, 1, tzinfo=dt.timezone.utc)
 DESTINATION = re.compile(r"(?:[A-Za-z0-9_.-]+@)?(?:[A-Za-z0-9][A-Za-z0-9_.-]*|\[[0-9a-fA-F:]+\])")
 DEFAULTS = {
-    "language": "english", "showMenuBar": True, "showDock": True, "refreshPricesAutomatically": True,
+    "language": "english", "appIcon": "light", "showMenuBar": True, "showDock": True, "refreshPricesAutomatically": True,
     "polling": {}, "remoteHosts": [],
 }
 MENU_DEFAULTS = {"label": "quota", "density": "compact", "measure": "used", "order": "configured",
@@ -1233,7 +1233,7 @@ def set_preferences(store, args, zh):
             return show_json(config)
         print(("语言" if zh else "Language") + " · " + config["language"])
         print(("提供商图标" if zh else "Provider logos") + " · " + (config.get("logoStyle") or "official"))
-        print(("应用图标" if zh else "App icon") + " · " + (config.get("appIcon") or "dark"))
+        print(("应用图标" if zh else "App icon") + " · " + (config.get("appIcon") or "light"))
         theme = config.get("theme") or "system"
         materials = config.get("surfaceAppearance") or {}
         for surface, value in (("app", theme), ("menu", config.get("menuTheme") or theme),

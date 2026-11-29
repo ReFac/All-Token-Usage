@@ -1,7 +1,7 @@
 {
   "name": "all-token-usage",
   "productName": "All Token Usage",
-  "version": "1.6.7",
+  "version": "1.6.8",
   "private": true,
   "description": "Track AI tool tokens, API costs, and account quotas on Windows and Ubuntu.",
   "author": {
@@ -59,7 +59,7 @@
       "target": ["deb", "AppImage"],
       "artifactName": "All-Token-Usage-ubuntu-${env.DESKTOP_ARCH}.${ext}",
       "executableName": "all-token-usage",
-      "icon": "icons/icon.png",
+      "icon": "icons/icon-light.png",
       "category": "Utility",
       "synopsis": "AI token usage and quota dashboard"
     }

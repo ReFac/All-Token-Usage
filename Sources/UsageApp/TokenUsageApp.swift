@@ -62,6 +62,24 @@ struct TokenUsageApp: App {
 private final class AppLifecycle: NSObject, NSApplicationDelegate {
     var showDashboard: (() -> Void)?
     weak var model: UsageAppModel?
+    private weak var dashboardWindow: NSWindow?
+
+    func observeDashboard(_ window: NSWindow, model: UsageAppModel) {
+        self.model = model
+        guard dashboardWindow !== window else { return }
+        let center = NotificationCenter.default
+        if let dashboardWindow { center.removeObserver(self, name: nil, object: dashboardWindow) }
+        dashboardWindow = window
+        for name in [NSWindow.willCloseNotification, NSWindow.didBecomeKeyNotification] {
+            center.addObserver(self, selector: #selector(dashboardChanged), name: name, object: window)
+        }
+        model.setDashboardWindow(window)
+    }
+
+    @objc private func dashboardChanged(_ notification: Notification) {
+        guard let window = notification.object as? NSWindow, window === dashboardWindow else { return }
+        model?.setDashboardWindow(notification.name == NSWindow.willCloseNotification ? nil : window)
+    }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
 
@@ -70,8 +88,8 @@ private final class AppLifecycle: NSObject, NSApplicationDelegate {
         return .terminateNow
     }
 
-    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows visible: Bool) -> Bool {
-        guard !visible, let showDashboard else { return true }
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows _: Bool) -> Bool {
+        guard let showDashboard else { return true }
         showDashboard()
         return false
     }
@@ -86,14 +104,14 @@ private struct DashboardHost: View {
     var body: some View {
         DashboardView(model: model)
             .environment(\.dashboardWindowVisible, showsReports)
-            .background { DashboardWindowObserver { showsReports = $0 } }
+            .background {
+                DashboardWindowObserver(changed: { showsReports = $0 },
+                                        attached: { lifecycle.observeDashboard($0, model: model) })
+            }
             .onAppear {
                 lifecycle.model = model
                 let open = openWindow
-                lifecycle.showDashboard = {
-                    open(id: "dashboard")
-                    NSApp.activate()
-                }
+                lifecycle.showDashboard = { model.showDashboard(using: open) }
             }
     }
 }
@@ -146,6 +164,7 @@ final class UsageAppModel {
     private let settingsWriter: SettingsWriter
     @ObservationIgnored private let widgetPublisher = WidgetPublisher()
     @ObservationIgnored private var widgetRevision = 0
+    @ObservationIgnored private weak var dashboardWindow: NSWindow?
     var widgetDestination: WidgetNavigation?
 
     func openWidgetURL(_ url: URL) -> Bool {
@@ -518,8 +537,25 @@ final class UsageAppModel {
         Task { [latest] in await widgetPublisher.update(latest, revision: revision) }
     }
 
-    func updateDock() {
-        let desired: NSApplication.ActivationPolicy = settings.showDock ? .regular : .accessory
+    func setDashboardWindow(_ window: NSWindow?) {
+        dashboardWindow = window
+        updateDock()
+    }
+
+    func showDashboard(using open: OpenWindowAction) {
+        if NSApp.activationPolicy() != .regular { NSApp.setActivationPolicy(.regular) }
+        if let dashboardWindow {
+            if NSApp.isHidden { NSApp.unhide(nil) }
+            if dashboardWindow.isMiniaturized { dashboardWindow.deminiaturize(nil) }
+            dashboardWindow.makeKeyAndOrderFront(nil)
+        } else {
+            open(id: "dashboard")
+        }
+        NSApp.activate()
+    }
+
+    private func updateDock() {
+        let desired: NSApplication.ActivationPolicy = (settings.showDock || dashboardWindow != nil) ? .regular : .accessory
         if NSApp.activationPolicy() != desired { NSApp.setActivationPolicy(desired) }
     }
 

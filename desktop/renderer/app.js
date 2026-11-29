@@ -15,7 +15,7 @@ const validPages = new Set([...analytics, ...management])
 const storageKey = 'all-token-usage-desktop-ui' + (tray ? '-tray' : '')
 const status = document.documentElement.dataset
 const state = {
-  page: 'overview', filters: { origin: 'all', period: 'all' }, ui: {}, system: { version: '1.6.7' },
+  page: 'overview', filters: { origin: 'all', period: 'all' }, ui: {}, system: { version: '1.6.8' },
   settings: {}, data: null, trayData: null, syncing: false, dark: false
 }
 
@@ -185,7 +185,7 @@ function renderSidebar() {
       ['pricing', t('Pricing', '价格')], ['settings', t('Settings', '设置')]]]
   ]
   sidebar.replaceChildren(
-    e('div', { class: 'brand' }, e('img', { src: state.settings.appIcon === 'light' ? './assets/icon-light.png' : './assets/icon.png', alt: '' }),
+    e('div', { class: 'brand' }, e('img', { src: state.settings.appIcon === 'dark' ? './assets/icon.png' : './assets/icon-light.png', alt: '' }),
       e('div', {}, e('strong', {}, 'All Token Usage'), e('small', {}, t('CLI activity', 'CLI 活动')))),
     ...groups.map(([label, entries]) => e('nav', { class: 'nav', 'aria-label': label },
       e('div', { class: 'nav-group' }, label), entries.map(([name, title]) => e('button', {

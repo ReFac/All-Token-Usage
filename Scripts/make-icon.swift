@@ -4,7 +4,7 @@ import AppKit
 enum MakeIcon {
     static func main() throws {
         let output = URL(filePath: CommandLine.arguments[1], directoryHint: .isDirectory)
-        let sourceURL = URL(filePath: "Sources/UsageApp/AppIcons/icon-dark.png")
+        let sourceURL = URL(filePath: "Sources/UsageApp/AppIcons/icon-light.png")
         let data = try Data(contentsOf: sourceURL)
         guard let source = NSBitmapImageRep(data: data)?.cgImage else {
             throw CocoaError(.fileReadCorruptFile)

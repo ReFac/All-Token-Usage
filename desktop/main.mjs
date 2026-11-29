@@ -17,7 +17,7 @@ const terminalFlag = process.argv.indexOf('--terminal')
 const logoDirectory = packaged ? join(process.resourcesPath, 'ProviderLogos') : join(workspace, 'Sources', 'UsageApp', 'ProviderLogos')
 const iconDirectory = packaged ? join(process.resourcesPath, 'icons') : join(directory, 'icons')
 function resolveIconPath(settings = preferences) {
-  return join(iconDirectory, settings?.appIcon === 'light' ? 'icon-light.png' : 'icon.png')
+  return join(iconDirectory, settings?.appIcon === 'dark' ? 'icon.png' : 'icon-light.png')
 }
 function currentAppIcon(settings = preferences) {
   return nativeImage.createFromPath(resolveIconPath(settings))
@@ -458,7 +458,15 @@ async function smokeCheck() {
       }
     }
     if (passed) {
-      for (const variant of ['light', 'dark']) {
+      passed = await dashboard.webContents.executeJavaScript(`(async () => {
+        const picker = document.querySelector('select[aria-label="App icon"]')
+        const icon = document.querySelector('.brand img')
+        await icon.decode()
+        return picker.value === 'light' && icon.src.endsWith('/assets/icon-light.png')
+      })()`) && resolveIconPath().endsWith('icon-light.png')
+    }
+    if (passed) {
+      for (const variant of ['dark', 'light']) {
         const filename = variant === 'light' ? 'icon-light.png' : 'icon.png'
         await dashboard.webContents.executeJavaScript(`(() => {
           const picker = document.querySelector('select[aria-label="App icon"]')

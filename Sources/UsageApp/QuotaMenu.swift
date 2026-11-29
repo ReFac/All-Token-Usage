@@ -400,8 +400,7 @@ struct QuotaMenu: View {
     private func open(_ page: DashboardPage) {
         closeDetails()
         model.page = page
-        openWindow(id: "dashboard")
-        NSApp.activate()
+        model.showDashboard(using: openWindow)
     }
 
     private func openSettings(_ section: SettingsPage) {

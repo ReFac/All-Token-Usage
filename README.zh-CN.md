@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="desktop/icons/icon.png" alt="All Token Usage" width="96" />
+<img src="desktop/icons/icon-light.png" alt="All Token Usage" width="96" />
 
 # All-Token-Usage
 
@@ -39,7 +39,7 @@
 2. 将 **All Token Usage.app** 拖入「应用程序」并打开。
 3. 首次启动会自动安装 `~/.local/bin/token-usage`（可直接运行或将 `~/.local/bin` 加入 `PATH`）。
 
-完整版和终端版共用同一份用量历史、设置、官方价格与 SSH 主机配置。关闭主窗口后后台仍会继续轮询，「设置」提供独立的菜单栏图标和程序坞图标开关，从「应用程序」再次打开即可唤回主窗口。
+完整版和终端版共用用量历史、设置、官方价格与 SSH 主机配置。关闭主窗口后，应用仍会在后台轮询。窗口打开时，程序坞始终显示图标。可在「设置 → 通用」选择关闭窗口后是否保留图标。从「应用程序」再次打开 All Token Usage 即可唤回主窗口。
 
 > [!NOTE]
 > 当前 macOS 发布包使用临时签名（ad-hoc）。请先核对 `SHA256SUMS.txt` 校验和，若系统拦截，前往「系统设置 → 隐私与安全性」点击 **仍要打开**。

@@ -5,17 +5,23 @@ import SwiftUI
 /// can still be visible and must continue to update.
 struct DashboardWindowObserver: NSViewRepresentable {
     let changed: (Bool) -> Void
+    let attached: (NSWindow) -> Void
 
     func makeNSView(context: Context) -> VisibilityView {
         let view = VisibilityView()
         view.changed = changed
+        view.attached = attached
         return view
     }
 
-    func updateNSView(_ view: VisibilityView, context: Context) { view.changed = changed }
+    func updateNSView(_ view: VisibilityView, context: Context) {
+        view.changed = changed
+        view.attached = attached
+    }
 
     final class VisibilityView: NSView {
         var changed: ((Bool) -> Void)?
+        var attached: ((NSWindow) -> Void)?
         private var generation = 0
         private var last: Bool?
 
@@ -24,6 +30,7 @@ struct DashboardWindowObserver: NSViewRepresentable {
             let center = NotificationCenter.default
             center.removeObserver(self)
             if let window {
+                attached?(window)
                 for name in [NSWindow.didChangeOcclusionStateNotification, NSWindow.didMiniaturizeNotification,
                              NSWindow.didDeminiaturizeNotification, NSWindow.willCloseNotification] {
                     center.addObserver(self, selector: #selector(windowChanged), name: name, object: window)

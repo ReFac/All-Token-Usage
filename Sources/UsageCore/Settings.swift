@@ -223,7 +223,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
     }
     private var appIcon: AppIconStyle?
     public var appIconStyle: AppIconStyle {
-        get { appIcon ?? .dark }
+        get { appIcon ?? .light }
         set { appIcon = newValue }
     }
     public var showMenuBar = true

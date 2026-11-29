@@ -199,14 +199,15 @@ def run():
         assert detail["rows"][0]["memberDetails"][1]["usage"]["total"]["sum"] == 120
 
         edit = bridge.dispatch("settings", {"patch": {
-            "language": "simplifiedChinese", "appIcon": "light",
+            "language": "simplifiedChinese", "appIcon": "dark",
             "menuBarOptions": {"label": "tokensToday", "showPlanQuota": False},
             "polling": {"codex": {"usageSeconds": '4"30', "quotaSeconds": None}},
             "dashboardFilters": {"window": "month", "origin": "remote:local"},
             "dashboardOptions": {"enabled": True, "overall": {"density": "compact"}},
             "providerOrder": ["cursor", "codex"],
         }})
-        assert edit["appIcon"] == "light"
+        assert result["settings"]["appIcon"] == "light"
+        assert edit["appIcon"] == desktop.DesktopBridge(store).dispatch("settings", {})["appIcon"] == "dark"
         assert edit["polling"]["codex"] == {"usageSeconds": 270, "quotaSeconds": None}
         assert edit["menuBarOptions"]["density"] == "compact"
         assert store.settings()["dashboardFilters"]["origin"] == "remote:local"

@@ -220,7 +220,7 @@ private struct GeneralSettings: View {
                     }
                 }
                 Toggle(l.text("Show menu bar icon", "显示菜单栏图标"), isOn: setting(\.showMenuBar))
-                Toggle(l.text("Show Dock icon", "显示程序坞图标"), isOn: setting(\.showDock))
+                Toggle(l.text("Keep Dock icon after closing the window", "关闭窗口后保留程序坞图标"), isOn: setting(\.showDock))
             }
             .dashboardPanel()
 
