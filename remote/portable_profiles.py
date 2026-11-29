@@ -549,7 +549,7 @@ def _codex_rpc(executable, environment, redeem=None):
             replies = {}
             try:
                 send({"id": 1, "method": "initialize",
-                      "params": {"clientInfo": {"name": "cli-token-usage", "version": "1.6.3"}}})
+                      "params": {"clientInfo": {"name": "cli-token-usage", "version": "1.6.4"}}})
                 for line in process.stdout:
                     try:
                         reply = obj(json.loads(line))

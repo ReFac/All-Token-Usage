@@ -30,7 +30,7 @@ import portable_profiles
 import extended_scan
 import extended_hooks
 
-VERSION = "1.6.3"
+VERSION = "1.6.4"
 NAMES = {
     "codex": "Codex", "claude": "Claude Code", "antigravity": "Antigravity", "grok": "Grok", "cursor": "Cursor",
     "opencode": "OpenCode", "zcode": "ZCode", "kimi": "KIMI", "devin": "Devin", "minimax": "MiniMax",
