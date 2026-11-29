@@ -1,0 +1,67 @@
+{
+  "name": "all-token-usage",
+  "productName": "All Token Usage",
+  "version": "1.6.0",
+  "private": true,
+  "description": "Track AI tool tokens, API costs, and account quotas on Windows and Ubuntu.",
+  "author": {
+    "name": "ReFac",
+    "email": "ReFac@users.noreply.github.com"
+  },
+  "homepage": "https://github.com/ReFac/All-Token-Usage",
+  "repository": "github:ReFac/All-Token-Usage",
+  "type": "module",
+  "main": "main.mjs",
+  "engines": {
+    "node": ">=22.12.0"
+  },
+  "scripts": {
+    "start": "electron .",
+    "pack": "electron-builder --dir --publish never",
+    "dist": "node scripts/package.mjs"
+  },
+  "devDependencies": {
+    "electron": "45.5.0",
+    "electron-builder": "26.18.0"
+  },
+  "build": {
+    "appId": "io.github.clis-token-usage.desktop",
+    "asar": true,
+    "files": [
+      "*.mjs",
+      "*.cjs",
+      "renderer/**/*",
+      "package.json"
+    ],
+    "extraResources": [
+      { "from": "build/collector", "to": "collector" },
+      { "from": "../remote", "to": "remote", "filter": ["*.py"] },
+      { "from": "../Sources/UsageApp/ProviderLogos", "to": "ProviderLogos" },
+      { "from": "icons/icon.png", "to": "icons/icon.png" }
+    ],
+    "publish": {
+      "provider": "github",
+      "owner": "ReFac",
+      "repo": "All-Token-Usage"
+    },
+    "win": {
+      "target": "nsis",
+      "artifactName": "All-Token-Usage-windows-${arch}.${ext}",
+      "icon": "icons/icon.ico"
+    },
+    "nsis": {
+      "oneClick": false,
+      "perMachine": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": false
+    },
+    "linux": {
+      "target": ["deb", "AppImage"],
+      "artifactName": "All-Token-Usage-ubuntu-${env.DESKTOP_ARCH}.${ext}",
+      "executableName": "all-token-usage",
+      "icon": "icons/icon.png",
+      "category": "Utility",
+      "synopsis": "AI token usage and quota dashboard"
+    }
+  }
+}

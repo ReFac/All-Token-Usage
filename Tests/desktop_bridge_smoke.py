@@ -1,0 +1,161 @@
+"""Exercise the desktop adapter against an isolated portable store."""
+
+import base64
+from contextlib import closing
+import datetime as dt
+import io
+import json
+import os
+from pathlib import Path
+import subprocess
+import sqlite3
+import sys
+import tempfile
+from unittest import mock
+
+PROJECT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(PROJECT / "remote"))
+
+import desktop_bridge as desktop
+import token_usage as usage
+
+
+def run():
+    with tempfile.TemporaryDirectory(prefix="usage-desktop-") as folder:
+        root = Path(folder)
+        store = usage.Store(root / "shared")
+        bridge = desktop.DesktopBridge(store)
+        now = dt.datetime.now(dt.timezone.utc)
+        first = {"provider": "codex", "eventID": "main", "conversationID": "parent", "project": "Project",
+                 "model": "fixture", "timestamp": usage.wire_date(now), "title": "Main session",
+                 "tokens": {"input": 100, "output": 20, "cachedInput": 20, "cacheWrite": 3, "reasoning": 4}}
+        child = dict(first, eventID="child", conversationID="nested", parentConversationID="parent")
+        empty = dict(child, eventID="empty", conversationID="empty", tokens={"total": 0})
+        remote = dict(first, eventID="from-ssh", origin="local")
+        old = dict(first, eventID="old", timestamp=usage.wire_date(now - dt.timedelta(days=60)))
+        usage.merge(store, [first, child, empty, remote, old])
+
+        result = bridge.dispatch("snapshot", {"origin": "local"})
+        assert result["summary"]["total"]["sum"] == 360
+        assert result["summary"]["cacheHitRate"] == 0.2
+        assert sum(day["total"] or 0 for day in result["daily"]) == 240
+        assert len(result["daily"]) == 30
+        assert len(result["activity"]) >= 140
+        assert result["projects"][0]["conversationCount"] == 1
+        assert result["models"][0]["name"] == "fixture"
+        assert result["activeDays"] == 2
+        assert next(item for item in result["providers"] if item["id"] == "codex")["usage"]["total"]["sum"] == 360
+        assert bridge.dispatch("snapshot", {"origin": "remote:local"})["summary"]["total"]["sum"] == 120
+        tray = bridge.dispatch("tray", {"origin": "local", "trend": "total"})
+        assert tray["cards"]["day"]["total"]["sum"] == 240
+        assert tray["cards"]["month"]["total"]["sum"] == 240
+        assert sum(point["total"] or 0 for point in tray["trend"]) == 360
+        assert tray["models"] == [{"name": "fixture", "tokens": 360, "share": 1.0}]
+
+        history = bridge.dispatch("conversations", {"origin": "local", "project": "Project", "limit": 1})
+        assert history["total"] == 1 and len(history["rows"]) == 1
+        assert history["rows"][0]["conversationID"] == "parent"
+        assert history["rows"][0]["members"] == ["parent", "nested"]
+        assert history["rows"][0]["modelNames"] == ["fixture"]
+        assert bridge.dispatch("conversations", {"project": ""})["total"] == 0
+        detail = bridge.dispatch("conversations", {"origin": "local", "session": "parent", "period": "today"})
+        assert len(detail["rows"][0]["models"]) == 1
+        assert detail["rows"][0]["memberDetails"][1]["usage"]["total"]["sum"] == 120
+
+        edit = bridge.dispatch("settings", {"patch": {
+            "language": "simplifiedChinese", "menuBarOptions": {"label": "tokensToday", "showPlanQuota": False},
+            "polling": {"codex": {"usageSeconds": '4"30', "quotaSeconds": None}},
+            "dashboardFilters": {"window": "month", "origin": "remote:local"},
+            "dashboardOptions": {"enabled": True, "overall": {"density": "compact"}},
+            "providerOrder": ["cursor", "codex"],
+        }})
+        assert edit["polling"]["codex"] == {"usageSeconds": 270, "quotaSeconds": None}
+        assert edit["menuBarOptions"]["density"] == "compact"
+        assert store.settings()["dashboardFilters"]["origin"] == "remote:local"
+        assert bridge.dispatch("snapshot", {})["providers"][0]["id"] == "cursor"
+        try:
+            bridge.dispatch("settings", {"patch": {"remoteHosts": [{"destination": "unapproved"}]}})
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("Unvalidated settings were accepted")
+
+        bridge.dispatch("sources", {"action": "remove", "provider": "codex"})
+        assert bridge.dispatch("snapshot", {})["summary"]["eventCount"] == 0
+        bridge.dispatch("sources", {"action": "restore", "provider": "codex"})
+        assert bridge.dispatch("snapshot", {})["summary"]["eventCount"] == 5
+
+        account = bridge.dispatch("accounts", {"action": "add", "provider": "grok", "name": "Fixture account",
+                                               "loginMethod": "apiKey"})["profile"]
+        result = bridge.dispatch("accounts", {"action": "login", "provider": "grok",
+                                              "profile": account["id"], "secret": "fixture-secret"})
+        assert result["active"]["grok"] == account["id"]
+        assert result["profiles"][0]["hasCredential"] and "fixture-secret" not in json.dumps(result)
+        review = bridge.dispatch("accounts", {"action": "planConfigure", "kind": "kimi",
+                                              "options": {"authentication": "apiKey", "apiKey": "sk-kimi-fixture"}})
+        assert review["hasAPIKey"] and "sk-kimi-fixture" not in json.dumps(review)
+        cursor_key = "WorkosCursorSessionToken=fixture-session"
+        cursor_plan = bridge.dispatch("accounts", {"action": "planConfigure", "kind": "cursor",
+                                                   "options": {"cookie": cursor_key}})
+        assert cursor_plan["hasCookie"] and cursor_key not in json.dumps(cursor_plan)
+        env = desktop.portable_profiles.environment(store, bridge.secrets, "cursor", {})
+        assert env["CURSOR_USAGE_COOKIE"] == cursor_key
+        cursor_home = root / "cursor-os"
+        ide = cursor_home / "User" / "globalStorage"
+        ide.mkdir(parents=True)
+        auth = ide / "state.vscdb"
+        payload = base64.urlsafe_b64encode(json.dumps({"sub": "fixture-user", "exp": now.timestamp() + 600}).encode())
+        fixture_token = "header." + payload.decode().rstrip("=") + ".signature"
+        with closing(sqlite3.connect(auth)) as connection:
+            connection.execute("CREATE TABLE ItemTable(key TEXT, value TEXT)")
+            connection.execute("INSERT INTO ItemTable VALUES ('cursorAuth/accessToken', ?)", (fixture_token,))
+            connection.commit()
+        mock_host = {"CURSOR_USER_DATA_DIR": str(cursor_home), "HOME": folder, "USERPROFILE": folder}
+        assert desktop.portable_accounts.cursor_cookie(mock_host) == (
+            "WorkosCursorSessionToken=fixture-user%3A%3A" + fixture_token, None)
+        with closing(sqlite3.connect(auth)) as connection:
+            connection.execute("UPDATE ItemTable SET value = 'cursor-safe-storage:v1:encrypted-fixture'")
+            connection.commit()
+        cookie, reason = desktop.portable_accounts.cursor_cookie(mock_host)
+        assert cookie is None and "protects" in reason
+
+        with mock.patch.object(desktop.portable_accounts, "find_executable", return_value="codex-fixture"), \
+                mock.patch.object(desktop.portable_profiles, "_codex_read",
+                                  return_value=({"availableCredits": 1}, "fixture-fingerprint")), \
+                mock.patch.object(desktop.portable_profiles, "_codex_rpc", return_value="reset") as redeem, \
+                mock.patch.object(desktop.portable_profiles, "codex_quota_rows", return_value=[]):
+            confirmation = bridge.dispatch("reset", {"action": "prepare"})
+            review_id = confirmation["reviewID"]
+            assert "fingerprint" not in confirmation
+            try:
+                bridge.dispatch("reset", {"action": "redeem", "reviewID": review_id})
+            except ValueError:
+                pass
+            else:
+                raise AssertionError("An unconfirmed credit redemption was accepted")
+            redeem.assert_not_called()
+            bridge.dispatch("reset", {"action": "confirm", "reviewID": review_id})
+            assert bridge.dispatch("reset", {"action": "redeem", "reviewID": review_id})["outcome"] == "reset"
+            redeem.assert_called_once()
+
+        target = root / "export.json"
+        assert bridge.dispatch("transfer", {"action": "export", "path": str(target), "origin": "remote:local"}) == {"count": 1}
+        assert json.loads(target.read_text())[0]["origin"] == "local"
+        assert bridge.dispatch("transfer", {"action": "import", "path": str(target)}) == {"count": 0}
+
+        test_output = io.StringIO()
+        wire = b'x' * (desktop.MAX_REQUEST + 10) + b'\n{"id":1,"method":"snapshot","params":{"origin":"local"}}\n'
+        desktop.serve(io.BytesIO(wire), test_output, bridge)
+        replies = [json.loads(line) for line in test_output.getvalue().splitlines()]
+        assert replies[0]["id"] is None and "too large" in replies[0]["error"]
+        assert replies[1]["result"]["summary"]["total"]["sum"] == 360
+
+        env = {**os.environ, "TOKEN_USAGE_DATA_DIR": str(store.root)}
+        output = subprocess.check_output([sys.executable, str(PROJECT / "remote" / "desktop_bridge.py"),
+                                          "--cli", "overview", "--cached", "--json"], env=env)
+        assert json.loads(output)["summary"]["total"]["sum"] == 480
+    print("Desktop bridge and shared Terminal store checks passed.")
+
+
+if __name__ == "__main__":
+    run()

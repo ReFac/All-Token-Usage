@@ -1,6 +1,9 @@
 """Account and official pricing sources for the portable Terminal edition."""
 
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+import base64
+import binascii
 import csv
 import datetime as dt
 from decimal import Decimal, InvalidOperation
@@ -14,12 +17,13 @@ from pathlib import Path
 import queue
 import re
 import shutil
+import sqlite3
 import subprocess
 import threading
 import time
 from urllib import error, parse, request
 
-from token_usage_agent import MAX_COUNT, directory, first, integer, obj, optional_object, timestamp
+from token_usage_agent import MAX_COUNT, cursor_ide_directory, directory, first, integer, obj, optional_object, timestamp
 
 EXECUTABLES = {
     "codex": ("codex",), "claude": ("claude",), "grok": ("grok",), "cursor": ("cursor-agent", "agent"),
@@ -220,8 +224,64 @@ def antigravity(executable, environment):
     return present(values), None
 
 
-def cursor(env):
-    cookie = cookie_header(env.get("CURSOR_USAGE_COOKIE"), "WorkosCursorSessionToken")
+def cursor_cookie(env):
+    """Find a current Cursor sign-in without accessing protected browser or platform key storage."""
+    provided = cookie_header(env.get("CURSOR_USAGE_COOKIE"), "WorkosCursorSessionToken")
+    if provided:
+        return provided, None
+
+    def from_token(token):
+        if not isinstance(token, str) or len(token) > 24_000:
+            return None
+        token = token.strip()
+        if not re.fullmatch(r"[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+", token):
+            return None
+        payload = token.split(".")[1]
+        try:
+            data = obj(json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4))))
+        except (ValueError, UnicodeError, binascii.Error):
+            return None
+        subject = secret(data.get("sub"))
+        expiration = number(data.get("exp"))
+        if not subject or len(subject) > 512 or expiration is not None and expiration <= time.time():
+            return None
+        return "WorkosCursorSessionToken=" + parse.quote(subject, safe="") + "%3A%3A" + token
+
+    home = Path(env.get("USERPROFILE" if os.name == "nt" else "HOME") or Path.home())
+    dirs = (Path(env.get("CURSOR_CONFIG_DIR") or home / ".cursor"),
+            Path(env.get("XDG_CONFIG_HOME") or home / ".config") / "cursor")
+    for folder in dirs:
+        path = folder / "auth.json"
+        try:
+            with path.open("rb") as stream:
+                raw = stream.read(128 * 1024 + 1)
+            resolved = obj(json.loads(raw)) if len(raw) <= 128 * 1024 else {}
+        except (OSError, ValueError, UnicodeError):
+            continue
+        if cookie := from_token(resolved.get("accessToken") or resolved.get("access_token")):
+            return cookie, None
+    database = cursor_ide_directory(env) / "state.vscdb"
+    if database.is_file():
+        try:
+            with closing(sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True, timeout=.3)) as connection:
+                row = connection.execute("SELECT substr(value, 1, 24001) FROM ItemTable WHERE key = ? LIMIT 1",
+                                         ("cursorAuth/accessToken",)).fetchone()
+            if row:
+                token = row[0]
+                if isinstance(token, bytes):
+                    token = token.decode("utf-8", "replace")
+                if cookie := from_token(token):
+                    return cookie, None
+                if isinstance(token, str) and token.startswith("cursor-safe-storage:"):
+                    return None, "Cursor protects the locally stored sign-in. Save an authorized session cookie to check quota."
+        except (OSError, ValueError, sqlite3.Error):
+            pass
+    return None, "Sign in to Cursor or provide an authorized Cursor session cookie."
+
+
+def cursor(env, cookie=None):
+    if cookie is None:
+        cookie, _ = cursor_cookie(env)
     if not cookie:
         return [], None
     headers = {"Cookie": cookie, "Origin": "https://cursor.com",
@@ -366,9 +426,9 @@ def cursor_csv_report(path):
 def cursor_dashboard(env):
     if env.get("TOKEN_USAGE_PROFILE_AUTHENTICATION") == "apiKey":
         return None, "Account subscription quota is unavailable for this API or cloud credential."
-    cookie = cookie_header(env.get("CURSOR_USAGE_COOKIE"), "WorkosCursorSessionToken")
+    cookie, reason = cursor_cookie(env)
     if not cookie:
-        return None, "Sign in to Cursor to load dashboard token usage."
+        return None, reason
     headers = {"Cookie": cookie, "Origin": "https://cursor.com", "Referer": "https://cursor.com/dashboard/usage"}
     end = dt.datetime.now(dt.timezone.utc)
     start = end.replace(hour=0, minute=0, second=0, microsecond=0) - dt.timedelta(days=29)
@@ -745,6 +805,9 @@ def probe(provider, title, store, env=None):
             windows, plan, message = kimi(env)
         elif provider == "claude":
             windows, plan, message = claude(env, store)
+        elif provider == "cursor":
+            cookie, message = cursor_cookie(env)
+            windows, plan = cursor(env, cookie) if cookie else ([], None)
         else:
             windows, plan = lookup[provider]()
     except (OSError, ValueError, TypeError, subprocess.SubprocessError):

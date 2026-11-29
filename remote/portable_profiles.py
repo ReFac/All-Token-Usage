@@ -29,13 +29,14 @@ METHODS = {
 KEY_VARIABLES = {"claude": "ANTHROPIC_API_KEY", "grok": "XAI_API_KEY", "cursor": "CURSOR_API_KEY"}
 AUTH_MODES = ("automatic", "account", "apiKey")
 MANAGED = tuple(METHODS)
-PLAN_PROVIDERS = {"opencode": "opencode", "kimi": "kimi", "glm": "zcode", "minimax": "minimax"}
+PLAN_PROVIDERS = {"opencode": "opencode", "kimi": "kimi", "glm": "zcode", "minimax": "minimax", "cursor": "cursor"}
 PLAN_ENV = {
     "opencode": {"apiKey": "OPENCODE_GO_API_KEY", "cookie": "OPENCODE_GO_COOKIE", "workspace": "OPENCODE_GO_WORKSPACE_ID"},
     "kimi": {"apiKey": "KIMI_CODE_API_KEY", "region": "KIMI_CODE_BASE_URL"},
     "glm": {"apiKey": "ZAI_CODING_PLAN_API_KEY", "region": "ZAI_CODING_PLAN_REGION"},
     "minimax": {"apiKey": "MINIMAX_API_KEY", "cookie": "MINIMAX_COOKIE", "region": "MINIMAX_REGION",
                 "group": "MINIMAX_GROUP_ID", "model": "MINIMAX_MODEL"},
+    "cursor": {"cookie": "CURSOR_USAGE_COOKIE"},
 }
 
 
@@ -209,7 +210,7 @@ def history(store, secrets, provider):
     if provider not in MANAGED or os.environ.get("TOKEN_USAGE_SKIP_MANAGED"):
         return []
     result = []
-    worker = Path(__file__).with_name("token_usage_agent.py")
+    from token_usage import runtime_command
     for profile in registry(store)["profiles"]:
         if profile["provider"] != provider:
             continue
@@ -217,7 +218,7 @@ def history(store, secrets, provider):
             env = profile_environment(store, secrets, profile, os.environ)
             env["TOKEN_USAGE_SKIP_MANAGED"] = "1"
             scan = subprocess.run(
-                [sys.executable, str(worker), "scan", "--provider", provider],
+                runtime_command(["scan", "--provider", provider], worker=True),
                 env=env, capture_output=True, check=True, timeout=30,
             )
             records = json.loads(scan.stdout)
@@ -425,6 +426,11 @@ def run_plan(args, secrets, zh, check_quota):
     if kind == "kimi" and api_key and not api_key.startswith("sk-kimi-"):
         raise ValueError("Use a Kimi Code Console key starting with sk-kimi- for membership quota")
     cookie = read_secret("会话 Cookie：" if zh else "Session cookie: ") if args.cookie else None
+    if kind == "cursor" and cookie:
+        from portable_accounts import cookie_header
+        cookie = cookie_header(cookie, "WorkosCursorSessionToken")
+        if not cookie:
+            raise ValueError("Use an authorized Cursor session cookie containing WorkosCursorSessionToken.")
 
     def configure(state):
         entry = state.setdefault(kind, {"options": {}})
@@ -539,7 +545,7 @@ def _codex_rpc(executable, environment, redeem=None):
             replies = {}
             try:
                 send({"id": 1, "method": "initialize",
-                      "params": {"clientInfo": {"name": "cli-token-usage", "version": "1.5.8"}}})
+                      "params": {"clientInfo": {"name": "cli-token-usage", "version": "1.6.0"}}})
                 for line in process.stdout:
                     try:
                         reply = obj(json.loads(line))

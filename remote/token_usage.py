@@ -29,7 +29,7 @@ import portable_profiles
 import extended_scan
 import extended_hooks
 
-VERSION = "1.5.8"
+VERSION = "1.6.0"
 NAMES = {
     "codex": "Codex", "claude": "Claude Code", "antigravity": "Antigravity", "grok": "Grok", "cursor": "Cursor",
     "opencode": "OpenCode", "zcode": "ZCode", "kimi": "KIMI", "devin": "Devin", "minimax": "MiniMax",
@@ -109,6 +109,20 @@ def data_root():
     return Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local" / "share")) / "cli-token-usage"
 
 
+def runtime_command(arguments, worker=False):
+    if getattr(sys, "frozen", False):
+        return [sys.executable, "--agent" if worker else "--cli", *arguments]
+    script = "token_usage_agent.py" if worker else "token_usage.py"
+    return [sys.executable, str(Path(__file__).resolve().with_name(script)), *arguments]
+
+
+def runtime_directory():
+    if getattr(sys, "frozen", False):
+        bundled = Path(sys.executable).resolve().parent.parent / "remote"
+        return Path(os.environ.get("TOKEN_USAGE_RUNTIME_DIR", bundled))
+    return Path(__file__).resolve().parent
+
+
 class Store:
     def __init__(self, root):
         self.root = root
@@ -143,7 +157,15 @@ class Store:
                 temporary = Path(stream.name)
                 stream.write(json.dumps(value, ensure_ascii=True, separators=(",", ":")).encode())
             try:
-                os.replace(temporary, self.root / name)
+                for attempt in range(6):
+                    try:
+                        os.replace(temporary, self.root / name)
+                        break
+                    except PermissionError:
+                        # Windows may hold a read handle while the desktop and CLI share this store.
+                        if os.name != "nt" or attempt == 5:
+                            raise
+                        time.sleep(0.02 * (attempt + 1))
             finally:
                 temporary.unlink(missing_ok=True)
             return value
@@ -431,7 +453,7 @@ def ssh(host, command, payload=None):
 
 
 def ssh_runner(host):
-    directory = Path(__file__).resolve().parent
+    directory = runtime_directory()
     files = {}
     for name in RUNTIME_FILES:
         path = directory / name
@@ -846,7 +868,7 @@ def conversation_hierarchy(rows, inventory):
     return root, family
 
 
-def build_report(command, rows, catalog, order, inventory=(), sort_by="tokens", ascending=None):
+def build_report(command, rows, catalog, order, inventory=(), sort_by="tokens", ascending=None, include_session_models=True):
     def models_for(items):
         indexed = group(items, lambda row: (row["provider"], row.get("model"), row.get("modelVendor")))
         values = []
@@ -909,8 +931,11 @@ def build_report(command, rows, catalog, order, inventory=(), sort_by="tokens", 
                 "name": title, "members": members,
                 "project": metadata.get("project") or main.get("project") or next((row["project"] for row in events if row.get("project")), None),
                 "latest": max(max((row.get("timestamp") or "" for row in entries if row["conversationID"] in seen), default=""), (events[0].get("timestamp") or "") if events else "") or None,
-                "usage": summarize(events, catalog) if events else None, "models": models_for(events),
+                "usage": summarize(events, catalog) if events else None,
+                "models": models_for(events) if include_session_models else [],
             })
+            if not include_session_models:
+                values[-1]["modelNames"] = list(dict.fromkeys(row["model"] for row in events if row.get("model")))
         values.sort(key=lambda value: value["conversationID"])
         values.sort(key=lambda value: value.get("latest") or "", reverse=True)
     else:
@@ -1300,7 +1325,7 @@ def manage_source(store, args, zh):
         if value not in ("status", "enable", "disable"):
             raise ValueError("Choose status, enable or disable")
         result = extended_hooks.configure(name, value, agent.scan_home(), os.environ,
-            [sys.executable, str(Path(__file__).resolve()), "sources", "notify", name],
+            runtime_command(["sources", "notify", name]),
             (store.settings().get("sourceOptions") or {}).get(name, {}).get("path"))
         return show_json(result) if args.json else print(result.get("message") or result["status"])
     if action == "path" and value is None:
@@ -1653,6 +1678,16 @@ def show_cursor_dashboard(store, args, zh):
         print(safe(localized.get(message, message) if zh else message))
 
 
+def configure_cursor_hook(action):
+    words = runtime_command(["cursor-hooks", "record"])
+    if os.name == "nt":
+        quoted = ["'" + value.replace("'", "''") + "'" for value in words]
+        command_line = "& " + " ".join(quoted)
+    else:
+        command_line = shlex.join(words)
+    return agent.cursor_hook_config(command_line, {"enable": True, "disable": False}.get(action))
+
+
 def run(root, store, args):
     config = store.settings()
     zh = config["language"] == "simplifiedChinese" or (config["language"] == "system" and
@@ -1680,13 +1715,7 @@ def run(root, store, args):
             agent.cursor_hook_record(sys.stdin.buffer.read(agent.CURSOR_HOOK_PAYLOAD_LIMIT + 1), store.root / "CursorHooks")
             print("{}")
         else:
-            exe, script = sys.executable, str(Path(__file__).resolve())
-            if os.name == "nt":
-                quoted = ["'" + value.replace("'", "''") + "'" for value in (exe, script)]
-                command_line = "& " + " ".join(quoted) + " cursor-hooks record"
-            else:
-                command_line = shlex.join([exe, script, "cursor-hooks", "record"])
-            enabled = agent.cursor_hook_config(command_line, {"enable": True, "disable": False}.get(args.action))
+            enabled = configure_cursor_hook(args.action)
             if enabled:
                 print("已启用 Cursor 桌面端采集。" if zh else "Cursor desktop capture is enabled.")
             else:
@@ -1833,13 +1862,13 @@ def main():
         args.insert(0, "overview")
     parsed = parser.parse_args(args)
     try:
-        run(parser, Store(data_root()), parsed)
+        result = run(parser, Store(data_root()), parsed)
     except KeyboardInterrupt:
         return 130
     except (ValueError, OSError, KeyError, zipfile.BadZipFile, subprocess.SubprocessError, argparse.ArgumentTypeError) as error:
         print(f"Error · {safe(error)}", file=sys.stderr)
         return 1
-    return 0
+    return result if type(result) is int else 0
 
 
 if __name__ == "__main__":

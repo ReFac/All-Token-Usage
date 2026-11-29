@@ -1,0 +1,137 @@
+name: Desktop installers
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/desktop.yml"
+      - "desktop/**"
+      - "remote/**"
+      - "Tests/desktop_bridge_smoke.py"
+      - "Sources/UsageApp/ProviderLogos/**"
+  pull_request:
+    paths:
+      - ".github/workflows/desktop.yml"
+      - "desktop/**"
+      - "remote/**"
+      - "Tests/desktop_bridge_smoke.py"
+      - "Sources/UsageApp/ProviderLogos/**"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: ${{ matrix.os }} / ${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 28
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows
+            runner: windows-2025
+            arch: x64
+          - os: windows
+            runner: windows-11-arm
+            arch: arm64
+          - os: ubuntu
+            runner: ubuntu-24.04
+            arch: x64
+          - os: ubuntu
+            runner: ubuntu-24.04-arm
+            arch: arm64
+    env:
+      DESKTOP_ARCH: ${{ matrix.arch }}
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v6
+        with:
+          node-version: "24.22.3"
+          architecture: ${{ matrix.arch }}
+          cache: npm
+          cache-dependency-path: desktop/package-lock.json
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.14"
+          architecture: ${{ matrix.arch }}
+      - name: Isolate the smoke test data
+        shell: bash
+        run: |
+          printf 'TOKEN_USAGE_DATA_DIR=%s\nALL_TOKEN_USAGE_SMOKE_REPORT=%s\n' \
+            "$RUNNER_TEMP/all-token-usage-fixture" "$RUNNER_TEMP/all-token-usage-smoke.json" >> "$GITHUB_ENV"
+      - name: Install Ubuntu build and display utilities
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y apparmor desktop-file-utils libasound2t64 libgbm1 libgtk-3-0t64 libnss3 libxss1 xauth xvfb
+      - name: Test desktop bridge against isolated usage fixtures
+        run: python Tests/desktop_bridge_smoke.py
+      - name: Freeze the native collector
+        run: |
+          python -m pip install --disable-pip-version-check pyinstaller==6.22.3
+          python desktop/scripts/freeze.py --arch "${{ matrix.arch }}"
+      - name: Verify the collector CLI version
+        shell: bash
+        run: |
+          expected="$(node --print "require('./desktop/package.json').version")"
+          worker=desktop/build/collector/token-usage-bridge
+          if [ "$RUNNER_OS" = Windows ]; then worker="$worker.exe"; fi
+          actual="$("$worker" --cli --version | tr -d '\r')"
+          test "$actual" = "token-usage $expected"
+      - name: Install locked JavaScript dependencies
+        working-directory: desktop
+        env:
+          ELECTRON_SKIP_BINARY_DOWNLOAD: "1"
+        run: npm ci --no-audit
+      - name: Package native installers
+        working-directory: desktop
+        run: npm run dist
+      - name: Install and run the Windows desktop smoke
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $setup = Join-Path (Resolve-Path 'desktop/dist') "All-Token-Usage-windows-$($env:DESKTOP_ARCH).exe"
+          $installationDir = Join-Path $env:RUNNER_TEMP 'all-token-usage-installed'
+          $installer = Start-Process $setup -ArgumentList @('/S', "/D=$installationDir") -Wait -PassThru
+          if ($installer.ExitCode -ne 0) { throw "NSIS installer exited with $($installer.ExitCode)." }
+
+          $process = Start-Process (Join-Path $installationDir 'All Token Usage.exe') -ArgumentList '--desktop-smoke' -PassThru
+          if (-not $process.WaitForExit(90000)) {
+            Stop-Process -Id $process.Id -Force
+            throw 'Native desktop smoke timed out.'
+          }
+          if ($process.ExitCode -ne 0 -or -not (Test-Path $env:ALL_TOKEN_USAGE_SMOKE_REPORT)) {
+            throw "Native desktop smoke failed with exit code $($process.ExitCode)."
+          }
+          Get-Content $env:ALL_TOKEN_USAGE_SMOKE_REPORT
+      - name: Install and run the Ubuntu desktop smoke
+        if: runner.os == 'Linux'
+        run: |
+          deb="desktop/dist/All-Token-Usage-ubuntu-${DESKTOP_ARCH}.deb"
+          image="$PWD/desktop/dist/All-Token-Usage-ubuntu-${DESKTOP_ARCH}.AppImage"
+          test "$(dpkg-deb -f "$deb" Architecture)" = "$(dpkg --print-architecture)"
+          sudo apt-get install -y "./$deb"
+          timeout 90s xvfb-run -a all-token-usage --desktop-smoke
+          test -s "$ALL_TOKEN_USAGE_SMOKE_REPORT"
+          cat "$ALL_TOKEN_USAGE_SMOKE_REPORT"
+
+          cd "$RUNNER_TEMP"
+          "$image" --appimage-extract >/dev/null
+          test -x squashfs-root/AppRun
+          test -x squashfs-root/resources/collector/token-usage-bridge
+      - name: Verify native renderer and collector
+        env:
+          DESKTOP_PLATFORM: ${{ runner.os == 'Windows' && 'win32' || 'linux' }}
+        run: node -e "const result = JSON.parse(require('node:fs').readFileSync(process.env.ALL_TOKEN_USAGE_SMOKE_REPORT, 'utf8')); if (!result.success || result.platform !== process.env.DESKTOP_PLATFORM || result.architecture !== process.env.DESKTOP_ARCH) throw new Error(JSON.stringify(result));"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: desktop-${{ matrix.os }}-${{ matrix.arch }}
+          path: |
+            desktop/dist/All-Token-Usage-${{ matrix.os }}-${{ matrix.arch }}.exe
+            desktop/dist/All-Token-Usage-${{ matrix.os }}-${{ matrix.arch }}.deb
+            desktop/dist/All-Token-Usage-${{ matrix.os }}-${{ matrix.arch }}.AppImage
+          if-no-files-found: error
+          compression-level: 0

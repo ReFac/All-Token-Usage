@@ -8,6 +8,7 @@
 
 从 [GitHub Releases](https://github.com/ReFac/All-Token-Usage/releases/latest) 下载对应版本。
 
+- **Windows 和 Ubuntu 桌面版**使用一套 Electron 代码，支持 x64 与 ARM64。Ubuntu 支持 24.04 及以上。安装包自带采集器，和终端版共享用量及设置。[安装指南](desktop/README.zh-CN.md)
 - **macOS 完整版**支持 macOS 26 及以上、Apple Silicon。解压 `All-Token-Usage-macOS-arm64.zip`，将 **All Token Usage.app** 放入「应用程序」并打开。首次启动会安装 `~/.local/bin/token-usage`。
 - **Terminal 版**也支持 macOS 26 及以上、Apple Silicon。解压 `Clis-Token-Usage-terminal-macOS-arm64.zip`，将 `token-usage` 安装到 `~/.local/bin`，可用 `token-usage help` 查看命令。
 - **便携 Terminal 版（原服务端）**支持 Linux、Windows 的 x64 与 ARM64，需要对应架构的 Python 3.9 及以上。Apple Silicon 上使用原生 Terminal 版。解压 `Clis-Token-Usage-server.zip` 后，在 macOS 或 Linux 执行 `./install.sh`，在 Windows PowerShell 执行 `.\install.ps1`。完整帮助可用 `token-usage help` 或 `token-usage help 命令` 查看。 [服务端安装指引](remote/README.md)

@@ -6,7 +6,11 @@ All Token Usage is a local macOS dashboard and Terminal tool for tracking AI too
 
 ## Install
 
-Download the archive for your edition from [GitHub Releases](https://github.com/ReFac/All-Token-Usage/releases/latest). The desktop and Terminal editions require macOS 26 or later on Apple silicon.
+Download the installer or archive for your platform from [GitHub Releases](https://github.com/ReFac/All-Token-Usage/releases/latest).
+
+- **Windows and Ubuntu desktop**. One Electron application for x64 and ARM64 on Windows and Ubuntu 24.04 or later. The installer includes the shared Terminal collector. [Installation guide](desktop/README.md).
+- **Native macOS desktop and Terminal**. Apple silicon with macOS 26 or later. The desktop app includes WidgetKit widgets.
+- **Portable Terminal and SSH collector**. [Install on Windows, Linux, or macOS](remote/README.md).
 
 ### Desktop
 

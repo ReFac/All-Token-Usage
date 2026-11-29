@@ -1,0 +1,480 @@
+import { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, nativeTheme, net, protocol, screen, session, shell, Tray } from 'electron'
+import { spawn } from 'node:child_process'
+import { mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises'
+import { homedir, tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { fileURLToPath, pathToFileURL } from 'node:url'
+import { CollectorWorker, collectorCommand } from './worker.mjs'
+import { checkRelease, installRelease, launchDetached, stageRelease } from './updates.mjs'
+
+const title = 'All Token Usage'
+const entryPoint = 'all-token://app/index.html'
+const directory = fileURLToPath(new URL('.', import.meta.url))
+const workspace = fileURLToPath(new URL('..', import.meta.url))
+const packaged = app.isPackaged
+const smoke = process.argv.includes('--desktop-smoke')
+const terminalFlag = process.argv.indexOf('--terminal')
+const logoDirectory = packaged ? join(process.resourcesPath, 'ProviderLogos') : join(workspace, 'Sources', 'UsageApp', 'ProviderLogos')
+const iconPath = packaged ? join(process.resourcesPath, 'icons', 'icon.png') : join(directory, 'icons', 'icon.png')
+const collector = new CollectorWorker(packaged)
+const monitor = new CollectorWorker(packaged)
+const pages = new Set(['overview', 'conversations', 'models', 'sources', 'accounts', 'settings', 'remote', 'pricing'])
+const operations = new Set(['snapshot', 'refresh', 'settings', 'sources', 'conversations', 'accounts', 'quota', 'ssh', 'pricing', 'transfer', 'reset', 'cursor', 'tray'])
+const selectedFiles = new Map()
+const hostPattern = /^(?:[A-Za-z0-9_.-]+@)?(?:[A-Za-z0-9][A-Za-z0-9_.-]*|\[[0-9a-fA-F:]+\])$/
+let dashboard
+let quickView
+let tray
+let quitting = false
+let preferences
+let refreshWork
+let lastRefreshRevision
+let release
+let updating = false
+let smokeRoot
+let background = []
+
+app.setName(title)
+if (process.platform === 'win32') app.setAppUserModelId('io.github.clis-token-usage.desktop')
+
+protocol.registerSchemesAsPrivileged([{
+  scheme: 'all-token', privileges: { standard: true, secure: true, supportFetchAPI: true, codeCache: true }
+}])
+
+function trusted(event) {
+  const permitted = [dashboard, quickView].some(window => window?.webContents === event.sender)
+  const frame = event.senderFrame
+  return permitted && frame && frame === event.sender.mainFrame &&
+    (frame.url === entryPoint || frame.url === entryPoint + '?surface=tray')
+}
+
+function handle(channel, callback) {
+  ipcMain.handle(channel, async (event, ...args) => {
+    if (!trusted(event)) throw new Error('The request came from an unexpected window.')
+    return callback(event, ...args)
+  })
+}
+
+function emit(kind, value) {
+  for (const window of [dashboard, quickView]) {
+    if (window && !window.isDestroyed()) window.webContents.send('desktop:change', { kind, value })
+  }
+}
+
+function makeWindow(options) {
+  const window = new BrowserWindow({
+    show: false, title, backgroundColor: '#1f1f1f',
+    icon: nativeImage.createFromPath(iconPath),
+    autoHideMenuBar: true,
+    ...options,
+    webPreferences: {
+      preload: join(directory, 'preload.cjs'), sandbox: true, contextIsolation: true,
+      nodeIntegration: false, webSecurity: true, devTools: !packaged
+    }
+  })
+  window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
+  window.webContents.on('will-navigate', event => event.preventDefault())
+  window.webContents.on('will-attach-webview', event => event.preventDefault())
+  const id = window.webContents.id
+  window.on('closed', () => selectedFiles.delete(id))
+  return window
+}
+
+function showDashboard(page) {
+  if (!dashboard || dashboard.isDestroyed()) createDashboard()
+  if (dashboard.isMinimized()) dashboard.restore()
+  dashboard.show()
+  dashboard.focus()
+  if (pages.has(page)) {
+    if (dashboard.webContents.isLoadingMainFrame()) {
+      dashboard.webContents.once('did-finish-load', () => dashboard?.webContents.send('desktop:navigate', page))
+    } else dashboard.webContents.send('desktop:navigate', page)
+  }
+}
+
+function createDashboard() {
+  dashboard = makeWindow({ width: 1120, height: 760, minWidth: 735, minHeight: 540, show: false })
+  dashboard.on('close', event => {
+    if (!quitting && tray && preferences?.showMenuBar !== false) {
+      event.preventDefault()
+      dashboard.hide()
+    }
+  })
+  dashboard.on('closed', () => { dashboard = undefined })
+  dashboard.on('show', () => {
+    dashboard.setSkipTaskbar(preferences?.showDock === false)
+    emit('data')
+  })
+  dashboard.once('ready-to-show', () => { if (!smoke) dashboard.show() })
+  dashboard.loadURL(entryPoint)
+}
+
+function positionQuickView() {
+  const width = quickView.getBounds().width
+  const height = quickView.getBounds().height
+  const bounds = tray.getBounds()
+  const anchored = bounds.width > 0 && bounds.height > 0
+  const point = anchored ? { x: bounds.x + bounds.width / 2, y: bounds.y } : screen.getCursorScreenPoint()
+  const work = screen.getDisplayNearestPoint(point).workArea
+  const margin = 9
+  const x = Math.max(work.x + margin, Math.min(point.x - width + 18, work.x + work.width - width - margin))
+  const below = point.y < work.y + work.height / 2
+  const y = Math.max(work.y + margin, Math.min(below ? point.y + bounds.height + 7 : point.y - height - 7,
+    work.y + work.height - height - margin))
+  quickView.setPosition(Math.round(x), Math.round(y), false)
+}
+
+function showQuickView() {
+  if (!tray) return
+  if (quickView?.isVisible()) {
+    quickView.hide()
+    return
+  }
+  if (!quickView || quickView.isDestroyed()) {
+    quickView = makeWindow({
+      width: 364, height: 520, frame: false, resizable: false,
+      skipTaskbar: true, alwaysOnTop: true, show: false
+    })
+    quickView.on('blur', () => { if (!quickView?.webContents.isDevToolsOpened()) quickView?.hide() })
+    quickView.on('closed', () => { quickView = undefined })
+    quickView.loadURL(entryPoint + '?surface=tray')
+  }
+  positionQuickView()
+  quickView.show()
+  quickView.focus()
+  emit('data')
+}
+
+function ensureTray() {
+  if (smoke || preferences?.showMenuBar === false) {
+    if (tray) tray.destroy()
+    tray = undefined
+    quickView?.hide()
+    return
+  }
+  if (tray) return
+  const icon = nativeImage.createFromPath(iconPath)
+  if (icon.isEmpty()) return
+  tray = new Tray(icon.resize({ width: 24, height: 24 }))
+  tray.setToolTip(title)
+  tray.setContextMenu(Menu.buildFromTemplate([
+    { label: 'Plans and tokens / 套餐与用量', click: showQuickView },
+    { label: 'Open dashboard / 打开仪表盘', click: () => showDashboard() },
+    { type: 'separator' },
+    { label: 'Quit / 退出', click: () => app.quit() }
+  ]))
+  tray.on('click', showQuickView)
+}
+
+function applyPreferences(settings, snapshot) {
+  preferences = settings
+  ensureTray()
+  if (dashboard && !dashboard.isDestroyed()) dashboard.setSkipTaskbar(settings.showDock === false)
+  if (!tray || !snapshot) return
+  const label = settings.menuBarOptions?.label
+  const value = snapshot.summary
+  if (snapshot.trayLabel && label !== 'iconOnly') tray.setToolTip(title + ' · ' + snapshot.trayLabel)
+  else if (label === 'spendTotal' && value?.cost?.pricedEvents) {
+    tray.setToolTip(title + ' · ' + Intl.NumberFormat('en', { style: 'currency', currency: 'USD' }).format(value.cost.estimatedUSD))
+  } else tray.setToolTip(title)
+}
+
+function refresh(params) {
+  if (refreshWork) {
+    if (params.force === false) return refreshWork
+    return refreshWork.catch(() => {}).then(() => refresh(params))
+  }
+  emit('sync', true)
+  refreshWork = monitor.request('refresh', params, 240_000).then(result => {
+    const revision = JSON.stringify(result.revision)
+    if (params.force !== false || lastRefreshRevision !== revision) emit('data')
+    lastRefreshRevision = revision
+    return result
+  }).finally(() => {
+    refreshWork = undefined
+    emit('sync', false)
+  })
+  return refreshWork
+}
+
+async function selectPath(event, kind) {
+  const window = BrowserWindow.fromWebContents(event.sender)
+  const selected = selectedFiles.get(event.sender.id) || {}
+  selectedFiles.set(event.sender.id, selected)
+  if (kind === 'export') {
+    const result = await dialog.showSaveDialog(window, {
+      defaultPath: 'all-token-usage.json', filters: [{ name: 'Usage JSON', extensions: ['json'] }]
+    })
+    selected.export = result.canceled ? null : result.filePath
+    return selected.export
+  }
+  const settings = { properties: [kind === 'folder' ? 'openDirectory' : 'openFile'] }
+  if (kind === 'import') settings.filters = [{ name: 'Usage data', extensions: ['json', 'csv', 'jsonl'] }]
+  if (!['folder', 'source', 'import'].includes(kind)) throw new Error('Unknown file selection.')
+  const result = await dialog.showOpenDialog(window, settings)
+  const path = result.canceled ? null : result.filePaths[0]
+  if (kind === 'import') selected.import = path
+  return path
+}
+
+function posixLiteral(value) { return "'" + value.replaceAll("'", "'\\''") + "'" }
+function psLiteral(value) { return "'" + value.replaceAll("'", "''") + "'" }
+
+async function inTerminal(command, args, env = process.env) {
+  if (process.platform === 'win32') {
+    try {
+      return await launchDetached('wt.exe', ['new-tab', command, ...args], env)
+    } catch {
+      return launchDetached('powershell.exe', ['-NoProfile', '-NoExit', '-Command',
+        '& ' + [command, ...args].map(psLiteral).join(' ')], env)
+    }
+  }
+  if (process.platform === 'linux') {
+    try {
+      return await launchDetached('gnome-terminal', ['--', command, ...args], env)
+    } catch {
+      return launchDetached('x-terminal-emulator', ['-e', command, ...args], env)
+    }
+  }
+  throw new Error('Open the installed Terminal command on this system.')
+}
+
+async function addUserPath(path) {
+  if ((process.env.PATH || '').split(';').some(entry => entry.toLowerCase() === path.toLowerCase())) return
+  const script = '$entry=' + psLiteral(path) + '; $path=[Environment]::GetEnvironmentVariable("Path","User"); ' +
+    'if (($path -split ";") -notcontains $entry) {[Environment]::SetEnvironmentVariable("Path",($path+";"+$entry).Trim(";"),"User")}'
+  await new Promise((resolve, reject) => {
+    const child = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], {
+      shell: false, windowsHide: true, stdio: 'ignore'
+    })
+    child.once('close', code => code === 0 ? resolve() : reject(new Error('Could not update your Terminal PATH.')))
+    child.once('error', reject)
+  })
+}
+
+async function installTerminal() {
+  if (!packaged || !['win32', 'linux'].includes(process.platform)) {
+    throw new Error('Install the desktop application to enable the bundled Terminal command.')
+  }
+  const windows = process.platform === 'win32'
+  const target = windows ? join(process.env.LOCALAPPDATA || homedir(), 'CLI Token Usage', 'bin') : join(homedir(), '.local', 'bin')
+  const path = join(target, windows ? 'token-usage.cmd' : 'token-usage')
+  const launcher = 'All Token Usage desktop launcher'
+  const previous = await readFile(path, 'utf8').catch(error => {
+    if (error.code === 'ENOENT') return null
+    throw error
+  })
+  if (previous !== null && !previous.includes(launcher)) return { path, existing: true }
+  const runtime = join(process.resourcesPath, 'remote')
+  const command = collectorCommand(true, ['--cli'])
+  const text = windows
+    ? '@echo off\r\nrem ' + launcher + '\r\nset "TOKEN_USAGE_RUNTIME_DIR=' + runtime.replaceAll('%', '%%') +
+      '"\r\n"' + command.entry.replaceAll('%', '%%') + '" --cli %*\r\n'
+    : '#!/bin/sh\n# ' + launcher + '\n' + (process.env.APPIMAGE
+      ? 'exec ' + posixLiteral(process.env.APPIMAGE) + ' --terminal "$@"\n'
+      : 'export TOKEN_USAGE_RUNTIME_DIR=' + posixLiteral(runtime) + '\nexec ' + posixLiteral(command.entry) + ' --cli "$@"\n')
+  if (previous !== text) {
+    await mkdir(target, { recursive: true })
+    const staging = await mkdtemp(join(target, '.all-token-launcher-'))
+    const prepared = join(staging, 'command')
+    try {
+      await writeFile(prepared, text, { mode: 0o755 })
+      await rename(prepared, path)
+    } finally {
+      await rm(staging, { recursive: true, force: true })
+    }
+  }
+  if (windows) await addUserPath(target)
+  return { path, existing: false }
+}
+
+async function updates(action) {
+  if (action === 'check') {
+    release = await checkRelease(app.getVersion())
+    emit('update', release && { version: release.version, url: release.url, signed: Boolean(release.asset && release.signature) })
+    return release && { version: release.version, url: release.url, signed: Boolean(release.asset && release.signature) }
+  }
+  if (action !== 'install' || !packaged || !release || updating) throw new Error('No signed release is ready.')
+  updating = true
+  try {
+    const path = await stageRelease(release, app.getPath('userData'))
+    let installed
+    try {
+      installed = await installRelease(path)
+    } catch (error) {
+      if (process.platform !== 'linux' || process.env.APPIMAGE) throw error
+      shell.showItemInFolder(path)
+      return { manual: true, path }
+    }
+    if (installed) {
+      if (process.platform === 'linux') app.relaunch(process.env.APPIMAGE ? { execPath: process.env.APPIMAGE } : {})
+      setTimeout(() => app.quit(), 200)
+    }
+    return { installed }
+  } finally {
+    updating = false
+  }
+}
+
+function installHandlers() {
+  handle('desktop:request', async (event, method, params) => {
+    if (!operations.has(method) || !params || typeof params !== 'object' || Array.isArray(params)) {
+      throw new Error('Unknown collector request.')
+    }
+    if (method === 'refresh') return refresh(params)
+    if (method === 'transfer') {
+      const bucket = selectedFiles.get(event.sender.id)
+      if (!['import', 'export'].includes(params.action) || !bucket?.[params.action] || bucket[params.action] !== params.path) {
+        throw new Error('Choose the file through the application dialog.')
+      }
+      delete bucket[params.action]
+    }
+    if (method === 'accounts' && params.action === 'login') {
+      const result = await collector.request(method, params)
+      if (result.requiresTerminal) {
+        const command = collectorCommand(packaged, ['--cli', ...result.arguments])
+        await inTerminal(command.entry, command.args, command.env)
+      } else emit('data')
+      return result
+    }
+    const timeout = ['ssh', 'reset', 'pricing'].includes(method) ? 180_000 : 45_000
+    const result = await collector.request(method, params, timeout)
+    if (method === 'snapshot') applyPreferences(result.settings, result)
+    if (method === 'settings' && params.patch) applyPreferences(result.settings ?? result)
+    return result
+  })
+  handle('desktop:pick', selectPath)
+  handle('desktop:open', (_event, target) => {
+    const url = new URL(target)
+    if (url.protocol !== 'https:' || url.username || url.password) throw new Error('Only HTTPS links are supported.')
+    return shell.openExternal(url.href)
+  })
+  handle('desktop:command', async (_event, command, value) => {
+    switch (command) {
+    case 'context': return { platform: process.platform, packaged, version: app.getVersion(), dark: nativeTheme.shouldUseDarkColors }
+    case 'show': showDashboard(value); quickView?.hide(); return
+    case 'quit': app.quit(); return
+    case 'hide': quickView?.hide(); return
+    case 'trayWidth':
+      if (quickView?.isVisible()) {
+        quickView.setSize(value === 'details' ? 665 : 364, quickView.getBounds().height)
+        positionQuickView()
+      }
+      return
+    case 'update': return updates(value)
+    case 'installTerminal': return installTerminal()
+    case 'sshTerminal':
+      if (typeof value !== 'string' || !hostPattern.test(value)) throw new Error('Invalid SSH host.')
+      return inTerminal('ssh', [value])
+    default: throw new Error('Unknown desktop command.')
+    }
+  })
+}
+
+async function smokeCheck() {
+  let passed = false
+  try {
+    const started = Date.now()
+    while (Date.now() - started < 25_000) {
+      const ready = await dashboard.webContents.executeJavaScript('document.documentElement.dataset.ready === "true"')
+      if (ready) {
+        passed = await dashboard.webContents.executeJavaScript(
+          'document.querySelector("[data-page=overview]") !== null && document.querySelector("main")?.textContent.includes("Usage overview")'
+        )
+        break
+      }
+      await new Promise(resolve => setTimeout(resolve, 180))
+    }
+    if (passed) {
+      for (const page of ['models', 'conversations', 'sources', 'accounts', 'remote', 'pricing', 'settings']) {
+        const exists = await dashboard.webContents.executeJavaScript(
+          'document.querySelector("[data-navigation=' + page + ']")?.click(); ' +
+          'document.querySelector("main")?.dataset.page === "' + page + '" && document.querySelector("main h1") !== null'
+        )
+        if (!exists) { passed = false; break }
+      }
+    }
+    if (process.env.ALL_TOKEN_USAGE_SMOKE_REPORT) {
+      await writeFile(process.env.ALL_TOKEN_USAGE_SMOKE_REPORT, JSON.stringify({
+        success: passed, platform: process.platform, architecture: process.arch
+      }))
+    }
+  } finally {
+    collector.close()
+    monitor.close()
+    if (smokeRoot) await rm(smokeRoot, { recursive: true, force: true }).catch(() => {})
+    app.exit(passed ? 0 : 1)
+  }
+}
+
+async function start() {
+  if (terminalFlag !== -1) {
+    const command = collectorCommand(packaged, ['--cli', ...process.argv.slice(terminalFlag + 1)])
+    const child = spawn(command.entry, command.args, { env: command.env, stdio: 'inherit', shell: false })
+    child.once('error', () => app.exit(1))
+    child.once('close', code => app.exit(code ?? 1))
+    return
+  }
+  if (smoke) {
+    smokeRoot = await mkdtemp(join(tmpdir(), 'all-token-desktop-smoke-'))
+    process.env.TOKEN_USAGE_DATA_DIR = join(smokeRoot, 'data')
+    await mkdir(join(smokeRoot, 'electron'))
+    app.setPath('userData', join(smokeRoot, 'electron'))
+  } else if (!app.requestSingleInstanceLock()) {
+    app.quit()
+    return
+  }
+  await app.whenReady()
+  Menu.setApplicationMenu(null)
+  protocol.handle('all-token', request => {
+    const url = new URL(request.url)
+    if (url.hostname !== 'app') return new Response(null, { status: 403 })
+    const asset = url.pathname
+    let path
+    if (/^\/assets\/providers\/[a-zA-Z0-9_.-]+\.png$/.test(asset)) {
+      path = join(logoDirectory, asset.split('/').at(-1))
+    } else if (asset === '/assets/icon.png') {
+      path = iconPath
+    } else if (/^\/[a-zA-Z0-9_-]+\.(?:html|js|css)$/.test(asset)) {
+      path = join(directory, 'renderer', asset.slice(1))
+    } else return new Response(null, { status: 404 })
+    return net.fetch(pathToFileURL(path).href).catch(() => new Response(null, { status: 404 }))
+  })
+  session.defaultSession.setPermissionRequestHandler((_contents, _permission, callback) => callback(false))
+  installHandlers()
+  nativeTheme.on('updated', () => emit('theme', nativeTheme.shouldUseDarkColors))
+  createDashboard()
+  if (smoke) {
+    dashboard.webContents.on('console-message', details => {
+      if (details.level === 'error') console.error(details.message)
+    })
+    dashboard.webContents.once('did-finish-load', () => smokeCheck().catch(() => app.exit(1)))
+    return
+  }
+  installTerminal().catch(() => {})
+  background.push(setTimeout(() => refresh({ kind: 'all', force: false }).catch(() => {}), 1800))
+  background.push(setInterval(() => refresh({ kind: 'all', force: false }).catch(() => {}), 15_000))
+  const autoCheck = async () => {
+    if (!packaged || preferences?.installUpdatesAutomatically === false) return
+    const update = await updates('check')
+    if (update?.signed && preferences?.installUpdatesAutomatically === true && (process.platform === 'win32' || process.env.APPIMAGE)) {
+      await updates('install')
+    }
+  }
+  background.push(setTimeout(() => autoCheck().catch(() => {}), 20_000))
+  background.push(setInterval(() => autoCheck().catch(() => {}), 12 * 3600_000))
+}
+
+app.on('second-instance', () => showDashboard())
+app.on('activate', () => { if (!smoke && terminalFlag < 0) showDashboard() })
+app.on('window-all-closed', () => { if (!tray && !smoke && terminalFlag < 0) app.quit() })
+app.on('before-quit', () => {
+  quitting = true
+  background.forEach(clearTimeout)
+  collector.close()
+  monitor.close()
+})
+start().catch(error => {
+  if (smoke) console.error(error)
+  app.exit(1)
+})

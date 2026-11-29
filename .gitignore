@@ -1,6 +1,8 @@
 .build/
 .swiftpm/
 dist/
+desktop/build/
+desktop/node_modules/
 .DS_Store
 __pycache__/
 __pycache__/
