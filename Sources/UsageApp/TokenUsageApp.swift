@@ -81,9 +81,12 @@ private struct DashboardHost: View {
     @Environment(\.openWindow) private var openWindow
     let model: UsageAppModel
     let lifecycle: AppLifecycle
+    @State private var showsReports = true
 
     var body: some View {
         DashboardView(model: model)
+            .environment(\.dashboardWindowVisible, showsReports)
+            .background { DashboardWindowObserver { showsReports = $0 } }
             .onAppear {
                 lifecycle.model = model
                 let open = openWindow
@@ -105,11 +108,12 @@ struct WidgetNavigation: Identifiable {
 private actor WidgetPublisher {
     private var previous: UsageWidgetSnapshot?
     private var publishedRevision = 0
+    private var history = WidgetUsageCache()
 
     func update(_ snapshot: UsageSnapshot, revision: Int) {
         guard revision > publishedRevision else { return }
         publishedRevision = revision
-        let next = snapshot.widgetSnapshot()
+        let next = snapshot.widgetSnapshot(cache: &history)
         guard next.days != previous?.days || next.models != previous?.models || next.accounts != previous?.accounts
                 || next.remoteHosts != previous?.remoteHosts || next.quotaScopes != previous?.quotaScopes
                 || next.glass != previous?.glass || next.darkAppearance != previous?.darkAppearance
@@ -118,8 +122,16 @@ private actor WidgetPublisher {
             let group = Bundle.main.object(forInfoDictionaryKey: "UsageWidgetAppGroup") as? String
             let directory = UsageWidgetSnapshot.storageDirectory(home: group?.isEmpty == false ? nil : AppPaths().home)
             try next.write(to: directory)
+            let onlyQuotaChanged = previous.map {
+                $0.days == next.days && $0.models == next.models && $0.remoteHosts == next.remoteHosts
+                    && $0.glass == next.glass && $0.darkAppearance == next.darkAppearance && $0.language == next.language
+            } ?? false
             previous = next
-            WidgetCenter.shared.reloadAllTimelines()
+            if onlyQuotaChanged {
+                WidgetCenter.shared.reloadTimelines(ofKind: UsageWidgetSnapshot.quotaKind)
+            } else {
+                WidgetCenter.shared.reloadAllTimelines()
+            }
         } catch {
             // A later refresh retries publication when the widget directory becomes available.
         }
@@ -155,10 +167,11 @@ final class UsageAppModel {
     var interface: DesktopSelection {
         didSet {
             guard oldValue != interface else { return }
-            do {
-                try interface.save(at: paths)
-            } catch {
-                actionMessage = language.text("Could not save desktop selections.", "无法保存桌面选择。")
+            settingsWriter.saveSelection(interface, paths: paths) { [weak self] in
+                Task { @MainActor in
+                    guard let self else { return }
+                    self.actionMessage = self.language.text("Could not save desktop selections.", "无法保存桌面选择。")
+                }
             }
         }
     }
@@ -186,6 +199,7 @@ final class UsageAppModel {
     var isInstallingUpdate = false
     var showImporter = false
     var showExporter = false
+    @ObservationIgnored private var preparingExport = false
     var exportDocument: UsageFile?
     var importProvider: Provider? {
         get { interface.importProvider }
@@ -226,6 +240,8 @@ final class UsageAppModel {
                 actionMessage = language.text("Could not read saved usage.", "无法读取已保存的用量。")
             }
 
+            let wakeups = UsagePollWakeups(at: paths.dataDirectory)
+            defer { wakeups.stop() }
             while !Task.isCancelled {
                 if settings.automaticUpdatesEnabled, !isCheckingUpdate, !isInstallingUpdate,
                    !showImporter, !showExporter, Bundle.main.bundleURL.pathExtension == "app",
@@ -239,7 +255,7 @@ final class UsageAppModel {
                     await scan.value
                     automaticScan = nil
                 }
-                try? await Task.sleep(for: .seconds(5))
+                await wakeups.wait(until: engine.nextPoll)
             }
         }
     }
@@ -471,9 +487,12 @@ final class UsageAppModel {
 
     private func accept(_ latest: UsageSnapshot, readingRevision: Int) {
         let changed = latest.presentationRevision == nil || latest.presentationRevision != snapshot.presentationRevision
+        if latest.usageRevision == nil || latest.usageRevision != snapshot.usageRevision
+            || UsageSourceExclusions(snapshot: latest, settings: latest.settings) != UsageSourceExclusions(snapshot: snapshot, settings: snapshot.settings) {
+            tokenMenuRevision += 1
+        }
         snapshot = latest
         if changed {
-            tokenMenuRevision += 1
             widgetRevision += 1
             let revision = widgetRevision
             Task { await widgetPublisher.update(latest, revision: revision) }
@@ -486,19 +505,27 @@ final class UsageAppModel {
         if NSApp.activationPolicy() != desired { NSApp.setActivationPolicy(desired) }
     }
 
+    @ObservationIgnored private var terminalInstall: Task<Void, Never>?
+
     func installTerminal(automatically: Bool = false) {
-        let paths = AppPaths()
+        guard terminalInstall == nil else { return }
         guard let bundled = Bundle.main.url(forResource: "token-usage", withExtension: nil) else {
             if !automatically {
                 terminalMessage = language.text("The packaged command-line tool is missing.", "应用程序包缺少命令行工具。")
             }
             return
         }
-        do {
-            let destination = try TerminalInstaller.install(bundled: bundled, paths: paths)
-            terminalMessage = language.text("Installed at", "已安装到") + " " + destination.path
-        } catch {
-            terminalMessage = language.text("Could not install the command-line tool.", "无法安装命令行工具。")
+        let paths = self.paths
+        terminalInstall = Task {
+            defer { terminalInstall = nil }
+            do {
+                let destination = try await Task.detached(priority: .utility) {
+                    try TerminalInstaller.install(bundled: bundled, paths: paths)
+                }.value
+                terminalMessage = language.text("Installed at", "已安装到") + " " + destination.path
+            } catch {
+                terminalMessage = language.text("Could not install the command-line tool.", "无法安装终端命令。")
+            }
         }
     }
 
@@ -522,11 +549,18 @@ final class UsageAppModel {
     }
 
     func startExport() {
-        do {
-            exportDocument = UsageFile(data: try Interchange.encode(snapshot.records))
-            showExporter = true
-        } catch {
-            actionMessage = language.text("Could not prepare the usage export.", "无法生成用量导出文件。")
+        guard !preparingExport, !showExporter else { return }
+        preparingExport = true
+        let rows = snapshot.records
+        Task {
+            defer { preparingExport = false }
+            do {
+                let data = try await Task.detached(priority: .userInitiated) { try Interchange.encode(rows) }.value
+                exportDocument = UsageFile(data: data)
+                showExporter = true
+            } catch {
+                actionMessage = language.text("Could not prepare the usage export.", "无法生成用量导出文件。")
+            }
         }
     }
 
@@ -645,23 +679,6 @@ final class UsageAppModel {
         return snapshot.isSourceRemoved(provider, origin: origin)
     }
 
-    @ObservationIgnored private var cachedStatusCosts: [Bool: (revision: Int, day: Date, origin: UsageOrigin, cost: CostSummary)] = [:]
-
-    func statusCost(allTime: Bool, origin: UsageOrigin) -> CostSummary {
-        let calendar = Calendar.current
-        let day = calendar.startOfDay(for: Date())
-        if let cached = cachedStatusCosts[allTime], cached.revision == tokenMenuRevision, cached.day == day, cached.origin == origin {
-            return cached.cost
-        }
-        let rows = snapshot.records.filter {
-            origin.includes($0) && !isSourceRemoved($0.provider, origin: $0.origin)
-                && (allTime || $0.timestamp.map(calendar.isDateInToday) == true)
-        }
-        let cost = UsageSummary(rows, pricing: snapshot.pricing).cost
-        cachedStatusCosts[allTime] = (tokenMenuRevision, day, origin, cost)
-        return cost
-    }
-
     func costText(_ cost: CostSummary) -> String {
         guard cost.pricedEvents > 0 else { return "—" }
         return cost.estimatedUSD.formatted(.currency(code: "USD").precision(.fractionLength(2...6)).locale(language.locale))
@@ -691,6 +708,13 @@ private struct SettingsWriter: Sendable {
 
     init(store: AppSettingsStore) {
         self.store = store
+    }
+
+    func saveSelection(_ value: DesktopSelection, paths: AppPaths, onError: @escaping @Sendable () -> Void) {
+        queue.async {
+            do { try value.save(at: paths) }
+            catch { onError() }
+        }
     }
 
     func enqueue(_ delta: SettingsDelta) -> AsyncThrowingStream<AppSettings, any Error> {

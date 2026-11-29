@@ -110,7 +110,7 @@ struct AccountQuotaWidget: Widget {
 enum WidgetLayout: String {
     case totals, activity, overview, models, quota
 
-    var identifier: String { "io.github.clis-token-usage.widgets." + rawValue }
+    var identifier: String { self == .quota ? UsageWidgetSnapshot.quotaKind : "io.github.clis-token-usage.widgets." + rawValue }
 
     var title: LocalizedStringResource {
         switch self {

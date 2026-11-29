@@ -24,9 +24,9 @@ const selectedFiles = new Map()
 const hostPattern = /^(?:[A-Za-z0-9_.-]+@)?(?:[A-Za-z0-9][A-Za-z0-9_.-]*|\[[0-9a-fA-F:]+\])$/
 let dashboard
 let quickView
+let trayIdleTimer
 let tray
 let trayLanguage
-let quitting = false
 let preferences
 let refreshWork
 let lastRefreshRevision
@@ -96,16 +96,12 @@ function showDashboard(page) {
 
 function createDashboard() {
   dashboard = makeWindow({ width: 1120, height: 760, minWidth: 735, minHeight: 540, show: false })
-  dashboard.on('close', event => {
-    if (!quitting && tray && preferences?.showMenuBar !== false) {
-      event.preventDefault()
-      dashboard.hide()
-    }
+  dashboard.on('closed', () => {
+    dashboard = undefined
+    if (!quickView) collector.closeWhenIdle()
   })
-  dashboard.on('closed', () => { dashboard = undefined })
   dashboard.on('show', () => {
     dashboard.setSkipTaskbar(preferences?.showDock === false)
-    emit('data')
   })
   dashboard.once('ready-to-show', () => { if (!smoke) dashboard.show() })
   dashboard.loadURL(entryPoint)
@@ -138,21 +134,33 @@ function showQuickView() {
       skipTaskbar: true, alwaysOnTop: true, show: false
     })
     quickView.on('blur', () => { if (!quickView?.webContents.isDevToolsOpened()) quickView?.hide() })
-    quickView.on('closed', () => { quickView = undefined })
+    quickView.on('hide', () => {
+      clearTimeout(trayIdleTimer)
+      trayIdleTimer = setTimeout(() => {
+        if (!quickView?.isVisible()) quickView?.destroy()
+      }, 45_000)
+    })
+    quickView.on('show', () => clearTimeout(trayIdleTimer))
+    quickView.on('closed', () => {
+      clearTimeout(trayIdleTimer)
+      quickView = undefined
+      if (!dashboard) collector.closeWhenIdle()
+    })
     quickView.loadURL(entryPoint + '?surface=tray')
   }
   positionQuickView()
   quickView.show()
   quickView.focus()
-  emit('data')
 }
 
 function ensureTray() {
-  if (smoke || preferences?.showMenuBar === false) {
+  if (smoke) return
+  if (preferences?.showMenuBar === false) {
     if (tray) tray.destroy()
     tray = undefined
     trayLanguage = undefined
-    if (quickView && !quickView.isDestroyed()) quickView.hide()
+    if (!dashboard) showDashboard()
+    if (quickView && !quickView.isDestroyed()) quickView.destroy()
     return
   }
   if (!tray) {
@@ -197,7 +205,14 @@ function refresh(params) {
   emit('sync', true)
   refreshWork = monitor.request('refresh', params, 240_000).then(result => {
     const revision = JSON.stringify(result.revision)
-    if (params.force !== false || lastRefreshRevision !== revision) emit('data')
+    if (params.force !== false || lastRefreshRevision !== revision) {
+      const visible = [dashboard, quickView].filter(window => window?.isVisible() && !window.isMinimized())
+      for (const window of visible) window.webContents.send('desktop:change', { kind: 'data' })
+      if (!visible.length) {
+        collector.request('trayStatus', {}).then(status => applyPreferences(status.settings, status))
+          .catch(() => {}).finally(() => { if (!dashboard && !quickView) collector.closeWhenIdle() })
+      }
+    }
     lastRefreshRevision = revision
     return result
   }).finally(() => {
@@ -515,7 +530,6 @@ app.on('second-instance', () => showDashboard())
 app.on('activate', () => { if (!smoke && terminalFlag < 0) showDashboard() })
 app.on('window-all-closed', () => { if (!tray && !smoke && terminalFlag < 0) app.quit() })
 app.on('before-quit', () => {
-  quitting = true
   background.forEach(clearTimeout)
   collector.close()
   monitor.close()

@@ -93,6 +93,8 @@ import WidgetData
     #expect(reading.events.first?.conversationID == "fixture-session")
     #expect(reading.events.first?.tokens.total == 8)
     #expect(reading.accounts.first?.windows.first?.remainingAmount == 18)
+    let checkedAt = try #require(reading.accounts.first?.checkedAt)
+    #expect(abs(checkedAt.timeIntervalSinceNow) < 120)
     #expect(reading.status[.qoder] == nil)
 }
 
@@ -229,4 +231,33 @@ import WidgetData
     snapshot.settings.setTheme(.system, for: .widgets)
     #expect(snapshot.widgetSnapshot().darkAppearance == nil)
     #expect(snapshot.widgetSnapshot().glass == true)
+}
+
+@Test func cachedWidgetSeriesRespectFutureEventsQuotaAndSourceChanges() throws {
+    let calendar = Calendar(identifier: .gregorian)
+    let now = calendar.startOfDay(for: Date()).addingTimeInterval(1800)
+    var snapshot = UsageSnapshot()
+    func record(_ id: String, offset: Double, _ amount: Int64, host: String? = nil) -> UsageRecord {
+        UsageRecord(provider: .codex, conversationID: id, eventID: id, model: "m",
+                    timestamp: now.addingTimeInterval(offset), tokens: .init(total: amount), origin: host)
+    }
+    snapshot.records = [record("now", offset: 0, 3), record("later", offset: 60, 6), record("remote", offset: 0, 9, host: "server")]
+    snapshot.recordIndex = UsageRecordIndex(snapshot.records)
+    snapshot.usageRevision = 42
+    var cache = WidgetUsageCache()
+    let initial = snapshot.widgetSnapshot(now: now, calendar: calendar, cache: &cache)
+    #expect(initial.days.compactMap(\.total).reduce(0, +) == 12)
+    #expect(snapshot.todayTokens(origin: .all, settings: snapshot.settings).sum == 18)
+    let after = now.addingTimeInterval(60)
+    let later = snapshot.widgetSnapshot(now: after, calendar: calendar, cache: &cache)
+    #expect(later.days.compactMap(\.total).reduce(0, +) == 18)
+    #expect(snapshot.widgetSnapshot(now: now, calendar: calendar, cache: &cache) == initial)
+    try snapshot.settings.setSource(.codex, mode: .removed)
+    let remote = snapshot.widgetSnapshot(now: after, calendar: calendar, cache: &cache)
+    #expect(remote.days.map(\.total) == [9])
+    #expect(snapshot.todayTokens(origin: .local, settings: snapshot.settings).knownEvents == 0)
+    #expect(snapshot.todayTokens(origin: .all, settings: snapshot.settings).sum == 9)
+    snapshot.records.removeAll()
+    #expect(snapshot.measuredProviders.isEmpty && snapshot.usageRevision == nil)
+    #expect(snapshot.widgetSnapshot(now: after, calendar: calendar, cache: &cache).days.isEmpty)
 }

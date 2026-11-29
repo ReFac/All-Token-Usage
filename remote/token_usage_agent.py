@@ -355,6 +355,32 @@ def codex_difference(current, previous):
     return result
 
 
+# Standard Codex envelopes place the event kind before the body. Unknown headers
+# still use the full decoder, including older or differently ordered rollouts.
+_CODEX_UNMETERED = re.compile(
+    rb'^\{"timestamp":"[0-9TZ:+.\-]+",(?:"ordinal":[0-9]+,)?"type":'
+    rb'(?:"(?:response_item|compacted|world_state|inter_agent_communication_metadata)"|'
+    rb'"event_msg","payload":\{"type":"(?:item_completed|agent_message|user_message|'
+    rb'agent_reasoning|exec_command_end|patch_apply_end)")'
+)
+
+
+def codex_messages(path):
+    with line_stream(path) as stream:
+        while prefix := stream.readline(256):
+            if _CODEX_UNMETERED.match(prefix):
+                while prefix and not prefix.endswith(b"\n"):
+                    prefix = stream.readline(128 * 1024)
+                continue
+            line = prefix if prefix.endswith(b"\n") else prefix + stream.readline()
+            try:
+                value = json.loads(line)
+            except (UnicodeError, ValueError):
+                continue
+            if isinstance(value, dict):
+                yield value
+
+
 def codex_file(path, titles, parents=None):
     parents = parents or {}
     parent = None
@@ -363,7 +389,7 @@ def codex_file(path, titles, parents=None):
     models = {}
     entries = []
 
-    for _, line in json_lines(path):
+    for line in codex_messages(path):
         payload = obj(line.get("payload"))
         kind = line.get("type")
         stamp = line.get("timestamp")

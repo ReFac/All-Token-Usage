@@ -58,7 +58,7 @@ enum RemoteUsage {
         }
     }
 
-    private static func readings(
+    static func readings(
         host: String, providers: [Provider], runner: RemoteCommand, transport: @escaping Transport
     ) async -> [RemoteScanResult] {
         guard !providers.isEmpty else { return [] }
@@ -68,16 +68,15 @@ enum RemoteUsage {
                 // Older server collectors only support a single-source scan.
                 return [await reading(host: host, provider: provider, runner: runner, transport: transport)]
             }
-            guard result.status == 0, let rows = try JSONSerialization.jsonObject(with: result.output) as? [String: [String: Any]] else {
+            guard result.status == 0, let rows = try? CollectorBatchEntry.decode(result.output) else {
                 throw UsageError.operation("The remote collector could not return the requested sources.")
             }
             let metadata = providers.contains(.cursor) ? await fetchInventory(host: host, runner: runner, transport: transport) : nil
             return providers.map { id in
                 var reading = RemoteScanResult(host: host, provider: id)
-                if let entry = rows[id.rawValue], let array = entry["records"] as? [[String: Any]],
-                   let events = try? Interchange.decode(JSONSerialization.data(withJSONObject: array)) {
-                    reading.records = events.filter { $0.provider == id }.map { $0.withMetadata(origin: host) }
-                    if (entry["failures"] as? Int ?? 0) > 0 { reading.error = "Some sources could not be read." }
+                if let entry = rows[id.rawValue], let events = entry.records {
+                    reading.records = events.compactMap { $0.provider == id ? $0.withMetadata(origin: host) : nil }
+                    if (entry.failures ?? 0) > 0 { reading.error = "Some sources could not be read." }
                 } else { reading.error = "Invalid remote source data." }
                 if id == .cursor { reading.inventory = metadata }
                 return reading
@@ -187,6 +186,6 @@ enum ProcessCapture {
         }
         let size = try outputURL.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
         guard size <= 100_000_000 else { throw UsageError.operation("Process output is too large.") }
-        return Result(status: process.terminationStatus, output: try Data(contentsOf: outputURL))
+        return Result(status: process.terminationStatus, output: try Data(contentsOf: outputURL, options: .mappedIfSafe))
     }
 }

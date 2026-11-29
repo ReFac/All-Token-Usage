@@ -1,44 +1,30 @@
 import SwiftUI
 import UsageCore
 
+struct ModelUsageRow: Identifiable, Sendable {
+    let id: ModelTableRowKey
+    let summary: UsageSummary
+    let latest: Date?
+
+    var value: ModelUsageSortValue {
+        ModelUsageSortValue(name: id.name, provider: id.provider, vendor: id.vendor, summary: summary, latest: latest)
+    }
+
+    static func group(_ events: [UsageRecord], pricing: PricingCatalog) -> [Self] {
+        Dictionary(grouping: events, by: ModelTableRowKey.init).map { key, rows in
+            Self(id: key, summary: UsageSummary(rows, pricing: pricing), latest: rows.lazy.compactMap(\.timestamp).max())
+        }
+    }
+}
+
 struct ModelUsageTable: View {
     let model: UsageAppModel
-    let events: [UsageRecord]
+    let entries: [ModelUsageRow]
     @State private var configuring = false
-    @State private var aggregates = Aggregates()
 
     private var sort: ModelTableOrder? {
         get { model.interface.modelSort }
         nonmutating set { model.interface.modelSort = newValue }
-    }
-
-    private struct Row: Identifiable {
-        let id: ModelTableRowKey
-        let summary: UsageSummary
-        let latest: Date?
-
-        var value: ModelUsageSortValue {
-            ModelUsageSortValue(name: id.name, provider: id.provider, vendor: id.vendor, summary: summary, latest: latest)
-        }
-    }
-
-    // The retained event array shares storage with the last presentation. A real filter
-    // or price change invalidates the summaries, while header clicks only sort the rows.
-    @MainActor
-    private final class Aggregates {
-        private var events: [UsageRecord]?
-        private var pricing: PricingCatalog?
-        private var values: [Row] = []
-
-        func rows(for updatedEvents: [UsageRecord], pricing updatedPricing: PricingCatalog) -> [Row] {
-            if events == updatedEvents, pricing == updatedPricing { return values }
-            events = updatedEvents
-            pricing = updatedPricing
-            values = Dictionary(grouping: updatedEvents, by: ModelTableRowKey.init).map { key, records in
-                Row(id: key, summary: UsageSummary(records, pricing: updatedPricing), latest: records.compactMap(\.timestamp).max())
-            }
-            return values
-        }
     }
 
     private var l: AppLanguage { model.language }
@@ -56,10 +42,9 @@ struct ModelUsageTable: View {
         return Self.columns.filter(enabled.contains)
     }
 
-    private var rows: [Row] {
+    private var rows: [ModelUsageRow] {
         let order = sort ?? ModelTableOrder(field: .tokens, ascending: false)
-        return aggregates.rows(for: events, pricing: model.snapshot.pricing)
-            .sorted { $0.value.precedes($1.value, by: order.field, ascending: order.ascending) }
+        return entries.sorted { $0.value.precedes($1.value, by: order.field, ascending: order.ascending) }
     }
 
     var body: some View {
@@ -168,7 +153,7 @@ struct ModelUsageTable: View {
                             ?? l.text("Original order", "原始顺序"))
     }
 
-    private func cell(_ row: Row, column: ModelUsageSort) -> some View {
+    private func cell(_ row: ModelUsageRow, column: ModelUsageSort) -> some View {
         Group {
             if column == .name {
                 VStack(alignment: .leading, spacing: 3) {
@@ -184,9 +169,9 @@ struct ModelUsageTable: View {
         .frame(minWidth: column.minimumWidth, maxWidth: .infinity, alignment: column.cellAlignment)
     }
 
-    private func name(_ row: Row) -> String { row.id.name ?? l.text("Unknown model", "未知模型") }
+    private func name(_ row: ModelUsageRow) -> String { row.id.name ?? l.text("Unknown model", "未知模型") }
 
-    private func value(_ row: Row, column: ModelUsageSort) -> String {
+    private func value(_ row: ModelUsageRow, column: ModelUsageSort) -> String {
         let summary = row.summary
         if let count = column.measured(in: summary) { return count.displayText(l.locale) }
         return switch column {

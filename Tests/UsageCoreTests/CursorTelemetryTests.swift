@@ -249,3 +249,26 @@ import Testing
     }
     #expect(empty.inventory?.isEmpty == true)
 }
+
+@Test func remoteBatchDecodesTypedRecordsAndIsolatesInvalidProviders() async throws {
+    let payload = Data("""
+    {
+      "codex":{"records":[{"provider":"codex","conversationID":"thread","eventID":"a","origin":"other",
+         "timestamp":"2026-11-29T07:04:03.111Z","tokens":{"input":4,"output":3}}],"failures":1},
+      "grok":{"records":[{"provider":"grok","conversationID":"bad","eventID":"a","tokens":{"input":-7}}]},
+      "kimi":{"records":"invalid"},
+      "claude":{"records":[]}
+    }
+    """.utf8)
+    let rows = await RemoteUsage.readings(host: "server", providers: [.codex, .grok, .kimi, .claude, .zcode],
+                                          runner: RemoteCommand(prefix: ["fixture"])) { _ in
+        ProcessCapture.Result(status: 0, output: payload)
+    }
+    let codex = try #require(rows.first)
+    #expect(codex.records.map(\.origin) == ["server"])
+    #expect(codex.records.first?.tokens.resolvedTotal == 7)
+    #expect(codex.records.first?.timestamp == JSONFields.date("2026-11-29T07:04:03.111Z"))
+    #expect(codex.error == "Some sources could not be read.")
+    #expect(rows.filter { $0.error == "Invalid remote source data." }.map(\.provider) == [.grok, .kimi, .zcode])
+    #expect(rows.first { $0.provider == .claude }?.error == nil)
+}

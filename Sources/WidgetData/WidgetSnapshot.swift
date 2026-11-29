@@ -95,6 +95,7 @@ public struct UsageWidgetAccount: Codable, Equatable, Sendable {
 }
 
 public struct UsageWidgetSnapshot: Codable, Equatable, Sendable {
+    public static let quotaKind = "io.github.clis-token-usage.widgets.quota"
     public static let filename = "widget-snapshot.json"
     public let glass: Bool?
     public let darkAppearance: Bool?

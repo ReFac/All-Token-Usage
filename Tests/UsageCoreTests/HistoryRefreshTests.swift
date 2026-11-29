@@ -163,3 +163,56 @@ import Testing
     #expect(ConversationUsage.count([], inventory: [indexedOnly]) == 0)
     #expect(ConversationUsage.group([], inventory: [indexedOnly]).isEmpty)
 }
+
+@Test func codexSkipsLargeUnmeteredBodiesAndKeepsAdjacentUsageAcrossBlocks() throws {
+    let file = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: file) }
+    let timestamp = "2026-11-29T12:00:00Z"
+    let header = #"{"timestamp":"\#(timestamp)","ordinal":1,"#
+    let long = String(repeating: "x", count: 800_000)
+    let log = [
+        header + #""type":"session_meta","payload":{"id":"main","model":"gpt"}}"#,
+        header + #""type":"compacted","payload":{"old":"\#(long)"}}"#,
+        header + #""type":"event_msg","payload":{"type":"item_completed","text":"\#(long)"}}"#,
+        // A noncanonical key order and a payload larger than the read buffer still use the full decoder.
+        #"{ "payload" : {"extra":"\#(long)","response_id":"one","usage":{"input_tokens":11,"output_tokens":2}}, "type":"token_usage_record"}"#,
+        header + #""type":"token_usage_record","payload":{"response_id":"two","usage":{"input_tokens":3,"output_tokens":7}}}"#,
+    ]
+    try Data(log.joined(separator: "\n").utf8).write(to: file)
+    let rows = try CodexAdapter.parse(file)
+    #expect(rows.map(\.eventID) == ["response:one", "response:two"])
+    #expect(rows.map(\.tokens.resolvedTotal) == [13, 10])
+}
+
+@Test func cachedUsageMergePreservesConcurrentWritersAndNoopRevision() async throws {
+    let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    let paths = AppPaths(home: root, dataDirectory: root)
+    let a = UsageEngine(paths: paths, environment: [:])
+    let b = UsageEngine(paths: paths, environment: [:])
+    let store = DiskStore(paths: paths)
+    func fixture(_ id: String) throws -> URL {
+        let url = root.appending(path: id + ".json")
+        let record = UsageRecord(provider: .codex, conversationID: "会话", eventID: id, model: "gpt",
+                                 timestamp: nil, tokens: .init(input: 2, output: 1))
+        try Interchange.encode([record]).write(to: url)
+        return url
+    }
+    let first = try fixture("first")
+    let second = try fixture("second")
+    let third = try fixture("third")
+    #expect(try await a.importFile(first) == 1)
+    _ = try await b.load()
+    async let addSecond = a.importFile(second)
+    async let addThird = b.importFile(third)
+    let counts = try await [addSecond, addThird]
+    #expect(counts == [1, 1])
+    let revision = store.revision("usage.json")
+    #expect(try await a.importFile(first) == 0)
+    #expect(store.revision("usage.json") == revision)
+    #expect(try await a.load().records.count == 3)
+    #expect(try await b.load().records.count == 3)
+    let saved = try store.read("usage.json", default: [String: UsageRecord]())
+    #expect(saved.keys.contains("5:codex6:会话0:5:first"))
+}

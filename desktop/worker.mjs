@@ -22,12 +22,14 @@ export class CollectorWorker {
   #pending = new Map()
   #next = 0
   #child
+  #releaseWhenIdle = false
 
   constructor(packaged) {
     this.#packaged = packaged
   }
 
   request(method, params, timeout = 45_000) {
+    this.#releaseWhenIdle = false
     const id = ++this.#next
     const line = JSON.stringify({ id, method, params })
     if (Buffer.byteLength(line, 'utf8') > 256_000) {
@@ -76,6 +78,7 @@ export class CollectorWorker {
     clearTimeout(pending.timer)
     if (typeof message.error === 'string') pending.reject(new Error(message.error))
     else pending.resolve(message.result)
+    if (this.#releaseWhenIdle && !this.#pending.size) this.close()
   }
 
   #disconnected(child) {
@@ -83,7 +86,13 @@ export class CollectorWorker {
     this.close()
   }
 
+  closeWhenIdle() {
+    if (this.#pending.size) this.#releaseWhenIdle = true
+    else this.close()
+  }
+
   close() {
+    this.#releaseWhenIdle = false
     const child = this.#child
     this.#child = undefined
     if (child) child.kill()

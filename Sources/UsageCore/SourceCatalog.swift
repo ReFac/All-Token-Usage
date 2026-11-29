@@ -133,12 +133,41 @@ public extension AppSettings {
 public extension UsageSnapshot {
     func detectedSources(matchingOrigin: (String?) -> Bool = { _ in true }) -> Set<Provider> {
         var found = Set<Provider>()
-        for row in records where matchingOrigin(row.origin) { found.insert(row.provider) }
+        for (host, counts) in indexedRecords.counts where matchingOrigin(host) {
+            found.formUnion(counts.keys)
+        }
         for entry in conversationInventory where matchingOrigin(entry.origin) { found.insert(entry.provider) }
         if matchingOrigin(nil) {
             found.formUnion(sources.lazy.filter { $0.detected == true || $0.files > 0 || $0.events > 0 }.map(\.provider))
             found.formUnion(accounts.lazy.filter { $0.executablePath != nil || !$0.windows.isEmpty }.map(\.provider))
         }
         return found
+    }
+}
+
+public struct UsageSourceExclusions: Equatable, Sendable {
+    private let removed: [String?: Set<Provider>]
+
+    public init(snapshot: UsageSnapshot, settings: AppSettings) {
+        var result: [String?: Set<Provider>] = [:]
+        for provider in Provider.allCases where settings.sourcePreference(for: provider).mode == .removed {
+            result[nil, default: []].insert(provider)
+        }
+        for (host, readings) in snapshot.remoteHostSettings {
+            for entry in readings.sources.values where entry.preference.mode == .removed {
+                result[host, default: []].insert(entry.provider)
+            }
+        }
+        removed = result
+    }
+
+    public var isEmpty: Bool { removed.isEmpty }
+
+    public func includes(_ provider: Provider, origin: String?) -> Bool {
+        removed[origin]?.contains(provider) != true
+    }
+
+    public func includes(_ row: UsageRecord) -> Bool {
+        includes(row.provider, origin: row.origin)
     }
 }

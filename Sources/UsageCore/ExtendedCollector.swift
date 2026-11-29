@@ -74,31 +74,27 @@ enum ExtendedCollector {
             if reading.contains(.traeCN) && tracked.contains(.traeCN) { optIn.formUnion(traeEnterpriseKeys) }
             let payload = try JSONSerialization.data(withJSONObject: ["home": context.home.path, "environment": environment(context), "sources": sources])
             let response = try invoke(payload, paths: paths, traeCredentials: context.environment.filter { optIn.contains($0.key) })
-            guard response.status == 0, let data = try JSONSerialization.jsonObject(with: response.output) as? [String: [String: Any]] else {
+            guard response.status == 0, let data = try? CollectorBatchEntry.decode(response.output) else {
                 throw UsageError.operation("The source reader did not return usage.")
             }
             for id in tracked {
                 let showStatus = reading.contains(id) || discovering.contains(id)
-                guard let row = data[id.rawValue], row["provider"] as? String == id.rawValue else {
+                guard let row = data[id.rawValue], row.provider == id else {
                     if showStatus { results.status[id] = unavailable(id) }
                     continue
                 }
-                if let quota = row["quota"] as? [String: Any],
-                   readingQuota.contains(id),
-                   let account = try? JSONDecoder().decode(AccountStatus.self, from: JSONSerialization.data(withJSONObject: quota)),
-                   account.provider == id { results.accounts.append(account) }
+                if readingQuota.contains(id), let account = row.quota, account.provider == id { results.accounts.append(account) }
                 guard showStatus else { continue }
-                guard let files = row["files"] as? Int, files >= 0, let failures = row["failures"] as? Int, failures >= 0,
-                      let detected = row["detected"] as? Bool, let raw = row["records"] as? [[String: Any]],
-                      let records = try? Interchange.decode(JSONSerialization.data(withJSONObject: raw)).filter({ $0.provider == id })
+                guard let files = row.files, files >= 0, let failures = row.failures, failures >= 0,
+                      let detected = row.detected, let records = row.records
                 else {
                     results.status[id] = unavailable(id)
                     continue
                 }
-                if reading.contains(id) { results.events += records }
+                let count = results.events.count
+                if reading.contains(id) { results.events.append(contentsOf: records.lazy.filter { $0.provider == id }) }
                 results.status[id] = SourceStatus(provider: id, files: files, failures: failures,
-                                                  events: reading.contains(id) ? records.count : 0,
-                                                  note: row["note"] as? String, detected: detected)
+                                                  events: results.events.count - count, note: row.note, detected: detected)
             }
         } catch {
             for id in tracked where (reading.contains(id) || discovering.contains(id)) && results.status[id] == nil {
@@ -110,5 +106,43 @@ enum ExtendedCollector {
 
     private static func unavailable(_ provider: Provider) -> SourceStatus {
         SourceStatus(provider: provider, files: 0, failures: 1, events: 0, note: "The source reader is unavailable.")
+    }
+}
+
+/// Both the bundled reader and an SSH collector return a dictionary keyed by tool.
+/// A malformed entry must not discard successful readings from the same batch.
+struct CollectorBatchEntry: Decodable {
+    let records: [UsageRecord]?
+    let provider: Provider?
+    let failures: Int?
+    let files: Int?
+    let detected: Bool?
+    let note: String?
+    let quota: AccountStatus?
+
+    private enum CodingKeys: CodingKey { case records, provider, failures, files, detected, note, quota }
+
+    init(from decoder: Decoder) throws {
+        let entry = try? decoder.container(keyedBy: CodingKeys.self)
+        let rows = try? entry?.decode([UsageRecord].self, forKey: .records)
+        records = rows?.allSatisfy(\.isValid) == true ? rows : nil
+        provider = try? entry?.decodeIfPresent(Provider.self, forKey: .provider)
+        failures = try? entry?.decodeIfPresent(Int.self, forKey: .failures)
+        files = try? entry?.decodeIfPresent(Int.self, forKey: .files)
+        detected = try? entry?.decodeIfPresent(Bool.self, forKey: .detected)
+        note = try? entry?.decodeIfPresent(String.self, forKey: .note)
+        quota = try? entry?.decodeIfPresent(AccountStatus.self, forKey: .quota)
+    }
+
+    static func decode(_ data: Data) throws -> [String: Self] {
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .custom { reader in
+            // Quota dates use Swift's reference date. Usage records use the interchange timestamp.
+            switch reader.codingPath.last?.stringValue {
+            case "checkedAt", "resetsAt": return try Date(from: reader)
+            default: return try Interchange.timestamp(from: reader)
+            }
+        }
+        return try decoder.decode([String: Self].self, from: data)
     }
 }

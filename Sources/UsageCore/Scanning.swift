@@ -36,40 +36,62 @@ enum JSONFields {
 }
 
 enum JSONLines {
-    static func read(_ url: URL, visit: (JSONObject) throws -> Void) throws {
+    static func read(
+        _ url: URL, acceptsPrefix: ((Data) -> Bool)? = nil, visit: (JSONObject) throws -> Void
+    ) throws {
         var pending = Data()
-        func parseLine(_ line: Data) throws {
-            try autoreleasepool {
-                if let object = try? JSONFields.object(line) { try visit(object) }
+        var skippingLine = false
+
+        func consume(_ fragment: Data, endsLine: Bool) throws {
+            if pending.isEmpty && !skippingLine, let acceptsPrefix {
+                skippingLine = !acceptsPrefix(fragment.prefix(256))
             }
+            if !skippingLine {
+                if endsLine {
+                    try autoreleasepool {
+                        let line: Data
+                        if pending.isEmpty {
+                            line = fragment
+                        } else {
+                            pending.append(fragment)
+                            line = pending
+                            pending = Data()
+                        }
+                        if let object = try? JSONFields.object(line) { try visit(object) }
+                    }
+                } else {
+                    pending.append(fragment)
+                }
+            }
+            if endsLine { skippingLine = false }
         }
 
-        func consume(_ block: Data) throws {
-            var start = block.startIndex
-            while let end = block[start...].firstIndex(of: 10) {
-                if pending.isEmpty {
-                    try parseLine(block[start..<end])
-                } else {
-                    pending.append(block[start..<end])
-                    try parseLine(pending)
-                    pending = Data()
+        func consumeBlock(_ block: Data) throws {
+            try block.withUnsafeBytes { buffer in
+                guard let base = buffer.baseAddress else { return }
+                var cursor = 0
+                while cursor < buffer.count {
+                    let next = memchr(base + cursor, 10, buffer.count - cursor)
+                    let end = next.map { base.distance(to: $0) } ?? buffer.count
+                    try consume(block[(block.startIndex + cursor)..<(block.startIndex + end)], endsLine: next != nil)
+                    cursor = end + 1
                 }
-                start = block.index(after: end)
             }
-            pending.append(block[start...])
         }
 
         if url.pathExtension == "zst" {
-            try readCompressed(url, consume)
+            try readCompressed(url, consumeBlock)
         } else {
             let handle = try FileHandle(forReadingFrom: url)
             defer { try? handle.close() }
-            while let block = try handle.read(upToCount: 256 * 1024), !block.isEmpty {
-                try consume(block)
-            }
+            while try autoreleasepool(invoking: {
+                guard let block = try handle.read(upToCount: 256 * 1024), !block.isEmpty else { return false }
+                try consumeBlock(block)
+                return true
+            }) {}
         }
 
-        if !pending.isEmpty { try parseLine(pending) }
+        if !pending.isEmpty { try consume(Data(), endsLine: true) }
     }
 
     private static func readCompressed(_ url: URL, _ consume: (Data) throws -> Void) throws {
@@ -84,7 +106,8 @@ enum JSONLines {
         let outputSize = ZSTD_DStreamOutSize()
         var buffer = Data(count: outputSize)
         var remaining = 1
-        while let block = try handle.read(upToCount: ZSTD_DStreamInSize()), !block.isEmpty {
+        while try autoreleasepool(invoking: {
+            guard let block = try handle.read(upToCount: ZSTD_DStreamInSize()), !block.isEmpty else { return false }
             try block.withUnsafeBytes { inputBytes in
                 var source = ZSTD_inBuffer(src: inputBytes.baseAddress, size: inputBytes.count, pos: 0)
                 var produced: Int
@@ -101,7 +124,8 @@ enum JSONLines {
                     if produced > 0 { try consume(buffer.prefix(produced)) }
                 } while source.pos < source.size || (remaining != 0 && produced == outputSize)
             }
-        }
+            return true
+        }) {}
         guard remaining == 0 else { throw UsageError.invalidData("Zstandard log is incomplete.") }
     }
 }

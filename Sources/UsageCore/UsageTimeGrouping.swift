@@ -39,11 +39,18 @@ public struct UsageTimeGrouping: Sendable {
     }
 
     public func activity(in records: [UsageRecord], granularity: Granularity) -> [Date: MeasuredCount] {
-        records.reduce(into: [:]) { totals, record in
-            guard let timestamp = record.timestamp,
-                  let bucket = interval(containing: timestamp, granularity: granularity) else { return }
-            totals[bucket.start, default: MeasuredCount()].append(record.tokens.resolvedTotal)
+        var latestBucket: DateInterval?
+        var totals: [Date: MeasuredCount] = [:]
+        for record in records {
+            guard let timestamp = record.timestamp, timestamp >= domain.start, timestamp < domain.end else { continue }
+            if latestBucket.map({ timestamp < $0.start || timestamp >= $0.end }) != false {
+                latestBucket = interval(containing: timestamp, granularity: granularity)
+            }
+            if let latestBucket {
+                totals[latestBucket.start, default: MeasuredCount()].append(record.tokens.resolvedTotal)
+            }
         }
+        return totals
     }
 
     public var hoursOfSingleDay: [DateInterval] {

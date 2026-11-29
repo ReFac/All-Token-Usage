@@ -244,12 +244,14 @@ function activityPanel(view) {
   const stops = mode === 'calendar' ? Math.ceil((rows.length+first)/7) : mode === 'week' ? rows.length : 6;
   heatmap.style.setProperty('--an-weeks',stops);
   const months = e('div',{class:'an-months',style:{gridTemplateColumns:'repeat('+stops+',minmax(0,1fr))'},'aria-hidden':'true'});
+  const hourFormat = hourly ? new Intl.DateTimeFormat(view.loc,{hour:'numeric'}) : null;
   let lastMonth, lastColumn = -1;
   rows.forEach((row,index) => {
     const when = dateStamp(row.date);
     const value = normalizeMetric(row.total) || 0;
+    const title = bucketTitle(view,row,hourly);
     const tile = button('',() => dayDetails(view,row,hourly),'an-tile',{
-      title:bucketTitle(view,row,hourly),'aria-label':bucketTitle(view,row,hourly)
+      title,'aria-label':title
     });
     tile.style.setProperty('--an-heat',value > 0 ? Math.max(20, 95*Math.sqrt(value/max))+'%' : '0%');
     if (mode === 'calendar') {
@@ -264,7 +266,7 @@ function activityPanel(view) {
       }
       lastMonth = key;
     } else {
-      const day = hourly ? new Intl.DateTimeFormat(view.loc,{hour:'numeric'}).format(when) : when.getDate();
+      const day = hourly ? hourFormat.format(when) : when.getDate();
       tile.append(e('span',{'aria-hidden':'true'},String(day)));
     }
     heatmap.append(tile);
@@ -324,21 +326,28 @@ function chartPanel(view) {
   const scale = 10 ** Math.floor(Math.log10(largest));
   const maximum = Math.ceil(largest/scale/4)*scale*4;
   let hovered = -1, barWidth = 0, leftEdge = 0;
+  let drawFrame;
+  const scheduleDraw = () => {
+    if (drawFrame !== undefined) return;
+    drawFrame = requestAnimationFrame(() => { drawFrame = undefined; if (canvas.isConnected) draw(); });
+  };
   const choose = index => {
     if (index === hovered) return;
     hovered = index;
     readout.textContent = index < 0 ? l('Hover or use arrow keys to inspect usage.','悬停或使用方向键查看用量。')
       : [bucketTitle(view,rows[index],hourly),...visible.map(id=>l(...chartSeries[id].slice(0,2))+' '+view.value(amounts[index][id]))].join('  ·  ');
-    draw();
+    scheduleDraw();
   };
   function draw() {
     const {width,height} = canvas.getBoundingClientRect();
     if (!width || !height) return;
     const dpr = window.devicePixelRatio || 1, css = getComputedStyle(canvas);
-    canvas.width = Math.round(width*dpr);canvas.height = Math.round(height*dpr);
+    if (canvas.width !== Math.round(width*dpr)) canvas.width = Math.round(width*dpr);
+    if (canvas.height !== Math.round(height*dpr)) canvas.height = Math.round(height*dpr);
     const c = canvas.getContext('2d');
     if (!c) return;
-    c.scale(dpr,dpr);
+    c.setTransform(dpr,0,0,dpr,0,0);
+    c.clearRect(0,0,width,height);
     const theme = name => css.getPropertyValue(name).trim();
     c.fillStyle=theme('--muted'); c.font='11px system-ui'; c.textAlign='right';c.textBaseline='middle';
     const left = c.measureText(view.value(maximum,true)).width + 12;
@@ -376,9 +385,9 @@ function chartPanel(view) {
     event.preventDefault();
     choose(Math.max(0,Math.min(rows.length-1,hovered+(event.key==='ArrowRight'?1:-1))));
   });
-  const observer = new ResizeObserver(draw);
-  observer.observe(canvas);state.disposers.push(()=>observer.disconnect());
-  requestAnimationFrame(()=>canvas.isConnected && draw());
+  const observer = new ResizeObserver(scheduleDraw);
+  observer.observe(canvas);
+  state.disposers.push(()=>{ observer.disconnect(); cancelAnimationFrame(drawFrame); });
   return wrapper;
 }
 

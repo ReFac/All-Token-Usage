@@ -12,7 +12,8 @@ public actor UsageEngine {
     private var hostSettingsAt: [String: Date] = [:]
     private var profileContexts: [String: ScanContext] = [:]
     private var lastInstallationCheck: Date?
-    private var history: (revision: DiskStore.FileRevision, records: [UsageRecord])?
+    private var history: (revision: DiskStore.FileRevision, records: [UsageRecord], canonicalKeys: Bool)?
+    private var indexedHistory: (revision: DiskStore.FileRevision?, index: UsageRecordIndex)?
     private var loadedRevisions: [DiskStore.FileRevision?] = []
     private static let snapshotFiles = [
         "usage.json", "settings.json", "prices.json", "observations.json", "accounts.json",
@@ -20,7 +21,7 @@ public actor UsageEngine {
     ]
     private var observedRevisions: [DiskStore.FileRevision?] = []
     private var activeHooks: Set<Provider> = []
-    private var nextPoll = Date.distantPast
+    public private(set) var nextPoll = Date.distantPast
     private var priceAttemptAt: Date?
     private var pendingCodexResets: [UUID: PendingCodexReset] = [:]
     private var resettingCodexAccounts: Set<String> = []
@@ -58,8 +59,9 @@ public actor UsageEngine {
     private func sortedHistory() throws -> [UsageRecord] {
         let revision = store.revision("usage.json")
         if let history, history.revision == revision { return history.records }
-        let records = try store.read("usage.json", default: [String: UsageRecord]()).values.sorted(by: UsageRecord.isNewer)
-        history = revision.map { ($0, records) }
+        let entries = try store.read("usage.json", default: [String: UsageRecord]())
+        let records = entries.values.sorted(by: UsageRecord.isNewer)
+        history = revision.map { ($0, records, entries.allSatisfy { $0.key == $0.value.id }) }
         return records
     }
 
@@ -103,6 +105,14 @@ public actor UsageEngine {
         var snapshot = UsageSnapshot()
         snapshot.presentationRevision = signature.finalize()
         snapshot.records = try sortedHistory()
+        let day = UsageRecordIndex.currentDay()
+        if let cached = indexedHistory, cached.revision == revisions[0], cached.index.day == day {
+            snapshot.recordIndex = cached.index
+        } else {
+            let index = UsageRecordIndex(snapshot.records, day: day)
+            indexedHistory = (revisions[0], index)
+            snapshot.recordIndex = index
+        }
         snapshot.pricing = try store.read("prices.json", default: PricingCatalog())
         snapshot.settings = try loadSettings()
         let observed = try store.read("observations.json", default: Observations())
@@ -125,6 +135,11 @@ public actor UsageEngine {
             quotas: observed.accounts, quotaSelections: observed.accountSelection ?? [:]
         )
         snapshot.conversationInventory = observed.inventory ?? []
+        var usageSignature = Hasher()
+        usageSignature.combine(revisions[0]) // usage.json
+        usageSignature.combine(revisions[2]) // prices.json
+        usageSignature.combine(snapshot.conversationInventory)
+        snapshot.usageRevision = usageSignature.finalize()
         let cursorProfile = snapshot.activeAccountProfiles[.cursor]
         let cursorUsesAPIKey = cursorProfile?.loginMethod == .apiKey
             || context.environment[AccountProfiles.authenticationEnvironment] == AccountLoginMethod.apiKey.rawValue
@@ -643,7 +658,19 @@ public actor UsageEngine {
     private func merge(_ incoming: [UsageRecord]) throws -> Int {
         guard !incoming.isEmpty else { return 0 }
         var updated = Set<String>()
-        _ = try store.mutate("usage.json", default: [String: UsageRecord]()) { existing in
+        try store.withExclusiveLock {
+            let revision = store.revision("usage.json")
+            var existing: [String: UsageRecord]
+            let canonicalKeys: Bool
+            if let history, history.revision == revision, history.canonicalKeys {
+                existing = Dictionary(uniqueKeysWithValues: history.records.lazy.map { ($0.id, $0) })
+                canonicalKeys = true
+            } else {
+                existing = try store.read("usage.json", default: [:])
+                canonicalKeys = existing.allSatisfy { $0.key == $0.value.id }
+            }
+
+            var removed = false
             var priorities: [SourceGroup: Int] = [:]
             for record in incoming {
                 if let (group, rank) = Self.sourcePriority(record) {
@@ -661,6 +688,7 @@ public actor UsageEngine {
                     return key
                 }
                 for key in obsolete { existing.removeValue(forKey: key) }
+                removed = !obsolete.isEmpty
             }
             for record in incoming {
                 if let (group, rank) = Self.sourcePriority(record), rank < priorities[group, default: 0] { continue }
@@ -676,6 +704,14 @@ public actor UsageEngine {
                     existing[key] = enriched
                     updated.insert(key)
                 }
+            }
+            if !updated.isEmpty || removed {
+                try store.writeLocked(existing, to: "usage.json")
+            }
+            // Keep the same sorted array the GUI will publish. Account for another process
+            // having replaced the file since the last scan, even if our scan adds no rows.
+            if let revision = store.revision("usage.json"), history?.revision != revision {
+                history = (revision, existing.values.sorted(by: UsageRecord.isNewer), canonicalKeys)
             }
         }
         return updated.count
@@ -769,16 +805,18 @@ public enum Interchange {
         return try encoder.encode(records)
     }
 
+    static func timestamp(from reader: Decoder) throws -> Date {
+        let container = try reader.singleValueContainer()
+        let raw: Any = if let string = try? container.decode(String.self) { string }
+            else if let seconds = try? container.decode(Double.self) { seconds }
+            else { throw UsageError.invalidData("Unrecognized timestamp.") }
+        guard let date = JSONFields.date(raw) else { throw UsageError.invalidData("Unrecognized timestamp.") }
+        return date
+    }
+
     public static func decode(_ data: Data) throws -> [UsageRecord] {
         let decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .custom { reader in
-            let container = try reader.singleValueContainer()
-            let raw: Any = if let string = try? container.decode(String.self) { string }
-                else if let seconds = try? container.decode(Double.self) { seconds }
-                else { throw UsageError.invalidData("Unrecognized timestamp.") }
-            guard let date = JSONFields.date(raw) else { throw UsageError.invalidData("Unrecognized timestamp.") }
-            return date
-        }
+        decoder.dateDecodingStrategy = .custom(timestamp)
         let records: [UsageRecord]
         if let array = try? decoder.decode([UsageRecord].self, from: data) {
             records = array

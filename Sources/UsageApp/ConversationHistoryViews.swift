@@ -31,7 +31,7 @@ struct HistoryProjectKey: Codable, Hashable {
     }
 }
 
-struct HistoryProjectGroup: Identifiable {
+struct HistoryProjectGroup: Identifiable, Sendable {
     let id: HistoryProjectKey
     let conversations: [ConversationUsage]
 
@@ -56,10 +56,9 @@ extension ConversationUsage {
         return l.text("Untitled conversation", "未命名对话") + " · " + String(id.conversationID.prefix(8))
     }
 
-    var knownModelNames: [String] { Set(records.compactMap(\.model)).sorted() }
+    var knownModelNames: [String] { Set(records.lazy.compactMap(\.model)).sorted() }
 
-    func displayModel(_ l: AppLanguage) -> String? {
-        let names = knownModelNames
+    func displayModel(_ l: AppLanguage, names: [String]) -> String? {
         if names.count > 1 { return l.text("Mixed models", "多个模型") }
         return names.first ?? (records.isEmpty ? nil : l.text("Unknown model", "未知模型"))
     }
@@ -69,25 +68,45 @@ extension ConversationUsage {
         return [id.provider.name, surface].compactMap { $0 }.joined(separator: " · ")
     }
 
-    func matchesHistory(_ query: String, language: AppLanguage) -> Bool {
+    func matchesHistory(_ query: String, language: AppLanguage, modelNames: [String]) -> Bool {
         query.isEmpty || [displayTitle(language), project ?? "", providerLabel, id.origin ?? ""]
             .contains { $0.localizedStandardContains(query) }
-            || knownModelNames.contains { $0.localizedStandardContains(query) }
+            || modelNames.contains { $0.localizedStandardContains(query) }
             || members.contains { $0.conversationID.localizedStandardContains(query) }
     }
 }
 
+struct RecentConversationRow: Identifiable, Sendable {
+    let id: ConversationKey
+    let project: HistoryProjectKey
+    let title: String
+    let providerLabel: String
+    let latest: Date?
+    let modelLabel: String?
+    let modelNames: [String]
+    let usage: UsageSummary
+
+    init(_ item: ConversationUsage, language: AppLanguage, pricing: PricingCatalog) {
+        id = item.id
+        project = HistoryProjectKey(item)
+        title = item.displayTitle(language)
+        providerLabel = item.providerLabel
+        latest = item.latest
+        modelNames = item.knownModelNames
+        modelLabel = item.displayModel(language, names: modelNames)
+        usage = UsageSummary(item.records, pricing: pricing)
+    }
+}
+
 struct RecentConversationRows: View {
-    let items: [ConversationUsage]
-    let pricing: PricingCatalog
+    let rows: [RecentConversationRow]
     let language: AppLanguage
     let openProject: (HistoryProjectKey) -> Void
-    let open: (ConversationUsage) -> Void
+    let open: (RecentConversationRow) -> Void
 
     private var l: AppLanguage { language }
 
     var body: some View {
-        let rows = items.map { Row(item: $0, usage: UsageSummary($0.records, pricing: pricing)) }
         ViewThatFits(in: .horizontal) {
             VStack(spacing: 0) {
                 tableHeader
@@ -107,13 +126,6 @@ struct RecentConversationRows: View {
         }
     }
 
-    private struct Row: Identifiable {
-        let item: ConversationUsage
-        let usage: UsageSummary
-
-        var id: ConversationKey { item.id }
-    }
-
     private var tableHeader: some View {
         HStack(spacing: 8) {
             Text(l.text("Project", "项目")).frame(width: 110, alignment: .leading)
@@ -131,17 +143,17 @@ struct RecentConversationRows: View {
         .accessibilityHidden(true)
     }
 
-    private func tableRow(_ row: Row) -> some View {
+    private func tableRow(_ row: RecentConversationRow) -> some View {
         HStack(spacing: 8) {
-            projectButton(row.item)
+            projectButton(row)
                 .frame(width: 110, alignment: .leading)
-            Button { open(row.item) } label: {
+            Button { open(row) } label: {
                 HStack(spacing: 8) {
-                    itemTitle(row.item).frame(minWidth: 110, maxWidth: .infinity, alignment: .leading)
-                    date(row.item.latest, stacked: true).frame(width: 79, alignment: .leading)
-                    Text(row.item.displayModel(l) ?? "—")
+                    itemTitle(row).frame(minWidth: 110, maxWidth: .infinity, alignment: .leading)
+                    date(row.latest, stacked: true).frame(width: 79, alignment: .leading)
+                    Text(row.modelLabel ?? "—")
                         .lineLimit(1).frame(width: 84, alignment: .leading)
-                        .help(row.item.knownModelNames.joined(separator: ", "))
+                        .help(row.modelNames.joined(separator: ", "))
                     numeric(events(row), width: 38).accessibilityLabel(l.text("Events \(events(row))", "\(events(row)) 个事件"))
                     numeric(row.usage.input.displayText(l.locale)).accessibilityLabel(l.text("Input tokens", "输入 Token") + " " + row.usage.input.displayText(l.locale))
                     numeric(row.usage.output.displayText(l.locale)).accessibilityLabel(l.text("Output tokens", "输出 Token") + " " + row.usage.output.displayText(l.locale))
@@ -157,21 +169,21 @@ struct RecentConversationRows: View {
         .contentShape(Rectangle())
     }
 
-    private func narrowRow(_ row: Row) -> some View {
+    private func narrowRow(_ row: RecentConversationRow) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 8) {
-                projectButton(row.item)
+                projectButton(row)
                 Spacer(minLength: 0)
-                date(row.item.latest)
+                date(row.latest)
             }
             .font(.caption2).foregroundStyle(.secondary).lineLimit(1)
-            Button { open(row.item) } label: {
+            Button { open(row) } label: {
                 VStack(alignment: .leading, spacing: 6) {
                     HStack {
-                        itemTitle(row.item)
+                        itemTitle(row)
                         Spacer(minLength: 0)
-                        Text(row.item.displayModel(l) ?? "—").font(.caption2).foregroundStyle(.secondary).lineLimit(1)
-                            .help(row.item.knownModelNames.joined(separator: ", "))
+                        Text(row.modelLabel ?? "—").font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+                            .help(row.modelNames.joined(separator: ", "))
                     }
                     HStack(spacing: 7) {
                         narrowMetric(l.text("Events", "事件"), events(row))
@@ -189,12 +201,12 @@ struct RecentConversationRows: View {
         .contentShape(Rectangle())
     }
 
-    private func itemTitle(_ item: ConversationUsage) -> some View {
+    private func itemTitle(_ item: RecentConversationRow) -> some View {
         HStack(spacing: 4) {
             ProviderMark(provider: item.id.provider, size: 16)
-            Text(item.displayTitle(l)).font(.caption.weight(.medium)).lineLimit(1)
+            Text(item.title).font(.caption.weight(.medium)).lineLimit(1)
         }
-        .help(item.providerLabel + " · " + item.displayTitle(l))
+        .help(item.providerLabel + " · " + item.title)
     }
 
     private func date(_ value: Date?, stacked: Bool = false) -> some View {
@@ -213,8 +225,8 @@ struct RecentConversationRows: View {
         .foregroundStyle(.secondary)
     }
 
-    private func projectButton(_ item: ConversationUsage) -> some View {
-        let key = HistoryProjectKey(item)
+    private func projectButton(_ item: RecentConversationRow) -> some View {
+        let key = item.project
         return Button { openProject(key) } label: {
             Text(key.title(l)).foregroundStyle(.tint).lineLimit(1)
         }
@@ -223,7 +235,7 @@ struct RecentConversationRows: View {
         .accessibilityHint(l.text("Shows the project's token usage and conversations", "查看此项目的 Token 用量及对话"))
     }
 
-    private func events(_ row: Row) -> String {
+    private func events(_ row: RecentConversationRow) -> String {
         row.usage.eventCount > 0 ? row.usage.eventCount.formatted(.number.locale(l.locale)) : "—"
     }
 

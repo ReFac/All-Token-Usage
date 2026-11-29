@@ -5,6 +5,7 @@ from contextlib import closing
 import datetime as dt
 import io
 from hashlib import sha256
+from decimal import Decimal
 import json
 import os
 from pathlib import Path
@@ -19,6 +20,23 @@ sys.path.insert(0, str(PROJECT / "remote"))
 
 import desktop_bridge as desktop
 import token_usage as usage
+
+
+def check_price_index():
+    rates = [{"model": "gpt-sample", "input": 2, "output": 6, "cacheRead": 1,
+              "cacheWrite": 3, "longCacheWrite": 6},
+             {"model": "gpt-sample", "input": 4, "output": 8, "cacheRead": 2,
+              "cacheWrite": 6, "longCacheWrite": 12, "minimumInput": 10}]
+    prices = desktop.portable_accounts.PriceIndex({"sources": [
+        {"id": "openai", "rates": rates},
+        {"id": "cursor", "rates": [{"model": "gpt-sample", "input": 1, "output": 1, "cacheRead": 1}]}]})
+    row = {"model": "openai/gpt-sample-2026-01-01", "provider": "codex", "cacheWriteLong": 1,
+           "tokens": {"input": 20, "output": 2, "cachedInput": 4, "cacheWrite": 3}}
+    assert prices.price(row) == Decimal("0.000100")
+    assert prices.price({**row, "provider": "cursor"}) == Decimal("0.000022")
+    assert prices.price({**row, "reportedCostUSD": 0}) == 0
+    assert prices.price({**row, "tokens": {"input": 10, "output": 1}}) is None
+    assert prices.price({**row, "model": "unknown"}) is None
 
 
 def check_host_scopes(root):
@@ -91,6 +109,7 @@ def check_host_scopes(root):
 
 
 def run():
+    check_price_index()
     with tempfile.TemporaryDirectory(prefix="usage-desktop-") as folder:
         root = Path(folder)
         store = usage.Store(root / "shared")
@@ -115,6 +134,13 @@ def run():
         assert result["models"][0]["name"] == "fixture"
         assert result["activeDays"] == 2
         assert next(item for item in result["providers"] if item["id"] == "codex")["usage"]["total"]["sum"] == 360
+        with mock.patch.object(usage, "build_report", side_effect=AssertionError("Unnecessary analytics pass")):
+            repeated = bridge.dispatch("snapshot", {"origin": "local"})
+            assert repeated["summary"] == result["summary"]
+            slim = bridge.dispatch("snapshot", {"content": "management", "hostViews": True})
+            assert slim["sources"] and slim["hosts"] == result["hosts"] and "summary" not in slim
+        revision = bridge.revision("usage.json")
+        assert usage.merge(store, [first]) == 0 and bridge.revision("usage.json") == revision
         assert bridge.dispatch("snapshot", {"origin": "remote:local"})["summary"]["total"]["sum"] == 120
         tray = bridge.dispatch("tray", {"origin": "local", "trend": "total"})
         assert tray["cards"]["day"]["total"]["sum"] == 240
@@ -127,6 +153,10 @@ def run():
         assert history["rows"][0]["conversationID"] == "parent"
         assert history["rows"][0]["members"] == ["parent", "nested"]
         assert history["rows"][0]["modelNames"] == ["fixture"]
+        with mock.patch.object(usage, "build_report", side_effect=AssertionError("Repeated conversation grouping")):
+            found = bridge.dispatch("conversations", {"origin": "local", "search": "nested", "project": "Project"})
+            assert found["total"] == 1
+            assert bridge.dispatch("conversations", {"origin": "local", "search": "not-present"})["total"] == 0
         assert bridge.dispatch("conversations", {"project": ""})["total"] == 0
         detail = bridge.dispatch("conversations", {"origin": "local", "session": "parent", "period": "today"})
         assert len(detail["rows"][0]["models"]) == 1
@@ -142,7 +172,9 @@ def run():
         assert edit["polling"]["codex"] == {"usageSeconds": 270, "quotaSeconds": None}
         assert edit["menuBarOptions"]["density"] == "compact"
         assert store.settings()["dashboardFilters"]["origin"] == "remote:local"
-        assert bridge.dispatch("snapshot", {})["providers"][0]["id"] == "cursor"
+        snapshot = bridge.dispatch("snapshot", {})
+        assert snapshot["providers"][0]["id"] == "cursor"
+        assert bridge.dispatch("trayStatus", {})["trayLabel"] == snapshot["trayLabel"]
         try:
             bridge.dispatch("settings", {"patch": {"remoteHosts": [{"destination": "unapproved"}]}})
         except ValueError:

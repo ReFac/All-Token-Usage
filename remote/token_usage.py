@@ -30,7 +30,7 @@ import portable_profiles
 import extended_scan
 import extended_hooks
 
-VERSION = "1.6.1"
+VERSION = "1.6.2"
 NAMES = {
     "codex": "Codex", "claude": "Claude Code", "antigravity": "Antigravity", "grok": "Grok", "cursor": "Cursor",
     "opencode": "OpenCode", "zcode": "ZCode", "kimi": "KIMI", "devin": "Devin", "minimax": "MiniMax",
@@ -125,6 +125,8 @@ def runtime_directory():
 
 
 class Store:
+    UNCHANGED = object()
+
     def __init__(self, root):
         self.root = root
 
@@ -153,7 +155,8 @@ class Store:
     def mutate(self, name, default, update):
         with self.lock():
             value = self.read(name, default)
-            update(value)
+            if update(value) is self.UNCHANGED:
+                return value
             with tempfile.NamedTemporaryFile(dir=self.root, prefix=".temp-", delete=False) as stream:
                 temporary = Path(stream.name)
                 stream.write(json.dumps(value, ensure_ascii=True, separators=(",", ":")).encode())
@@ -263,8 +266,7 @@ def source_priority(record):
 
 def records(store):
     result = []
-    for record in store.read("usage.json", {}).values():
-        row = dict(record)
+    for row in store.read("usage.json", {}).values():
         if row.get("timestamp") is not None:
             row["timestamp"] = read_storage_date(row["timestamp"])
         result.append(row)
@@ -279,6 +281,7 @@ def merge(store, incoming):
     def edit(existing):
         nonlocal updates
         priorities = {}
+        obsolete = []
         for row in incoming:
             target = source_priority(row)
             if target:
@@ -312,6 +315,8 @@ def merge(store, incoming):
             if old != row:
                 existing[key] = row
                 updates += 1
+        if not updates and not obsolete:
+            return Store.UNCHANGED
 
     store.mutate("usage.json", {}, edit)
     return updates
@@ -805,6 +810,7 @@ def summarize(rows, catalog):
     keys = ("total", "input", "output", "cacheHit", "cacheMiss", "cacheWrite", "cacheTokens", "reasoning")
     totals = dict.fromkeys(keys, 0)
     known = dict.fromkeys(keys, 0)
+    prices = catalog if isinstance(catalog, accounts.PriceIndex) else accounts.PriceIndex(catalog)
     priced_events = eligible = input_sum = hit_sum = 0
     cost = Decimal(0)
     for row in rows:
@@ -813,7 +819,7 @@ def summarize(rows, catalog):
             if value is not None:
                 totals[key] += value
                 known[key] += 1
-        estimate = accounts.price(row, catalog)
+        estimate = prices.price(row)
         if estimate is not None:
             cost += estimate
             priced_events += 1
@@ -899,12 +905,17 @@ def conversation_hierarchy(rows, inventory):
     return root, family
 
 
-def build_report(command, rows, catalog, order, inventory=(), sort_by="tokens", ascending=None, include_session_models=True):
+def build_report(command, rows, catalog, order, inventory=(), sort_by="tokens", ascending=None,
+                 include_session_models=True, include_summary=True):
+    if not isinstance(catalog, accounts.PriceIndex):
+        catalog = accounts.PriceIndex(catalog)
+
     def models_for(items):
         indexed = group(items, lambda row: (row["provider"], row.get("model"), row.get("modelVendor")))
         values = []
         for (name, model, vendor), events in indexed.items():
-            latest = max((as_date(row.get("timestamp")) for row in events if row.get("timestamp")), default=None)
+            latest = max((row.get("_desktopDate") or as_date(row["timestamp"])
+                          for row in events if row.get("timestamp")), default=None)
             summary = summarize(events, catalog)
             total = summary["total"]
             metrics = {
@@ -944,7 +955,8 @@ def build_report(command, rows, catalog, order, inventory=(), sort_by="tokens", 
             if not seen:
                 continue
             events = [row for row in all_events if (row.get("agentID") or row["conversationID"]) in seen]
-            summary_rows.extend(events)
+            if include_summary:
+                summary_rows.extend(events)
             entries = indexed.get(key, [])
             metadata = next((entry for entry in entries if conversation_key(entry) == key), {})
             events.sort(key=lambda value: value.get("timestamp") or "", reverse=True)
@@ -973,7 +985,7 @@ def build_report(command, rows, catalog, order, inventory=(), sort_by="tokens", 
         indexed = group(rows, lambda row: row["provider"])
         values = [{"provider": name, "name": NAMES[name], "usage": summarize(indexed[name], catalog)}
                   for name in order if name in indexed]
-    return {"summary": summarize(summary_rows, catalog), "rows": values}
+    return {"summary": summarize(summary_rows, catalog), "rows": values} if include_summary else {"rows": values}
 
 
 def print_report(command, report, zh, model_columns=None):

@@ -209,13 +209,7 @@ struct MenuBarStatusLabel: View {
             Label(Self.todayTokens(model, compact: true, origin: host), systemImage: "chart.bar.xaxis")
                 .accessibilityLabel(l.text("Today's tokens", "今日 Token") + " " + Self.todayTokens(model, compact: false, origin: host))
         case .spendToday, .spendTotal:
-            let allTime = model.settings.menuBar.label == .spendTotal
-            if let spend = Self.spend(model, allTime: allTime) {
-                Label(spend, systemImage: "dollarsign.circle")
-                    .accessibilityLabel((allTime ? l.text("Total estimated token spend", "累计估算 Token 成本") : l.text("Today's estimated token spend", "今日估算 Token 成本")) + " " + spend)
-            } else {
-                Label(title, systemImage: "chart.bar.xaxis").labelStyle(.iconOnly)
-            }
+            MenuSpendLabel(model: model, allTime: model.settings.menuBar.label == .spendTotal)
         case .quota:
             if let quotaLabels {
                 Label(quotaLabels.visible, systemImage: "gauge.with.dots.needle.50percent")
@@ -244,34 +238,50 @@ struct MenuBarStatusLabel: View {
     }
 
     static func todayTokens(_ model: UsageAppModel, compact: Bool, origin: UsageOrigin = .all) -> String {
-        let calendar = Calendar.current
-        var total: Int64 = 0
-        var known = false
-        var partial = false
-        for record in model.snapshot.records where origin.includes(record)
-            && !model.isSourceRemoved(record.provider, origin: record.origin)
-            && record.timestamp.map(calendar.isDateInToday) == true {
-            guard let count = record.tokens.resolvedTotal else {
-                partial = true
-                continue
-            }
-            let (sum, overflow) = total.addingReportingOverflow(count)
-            if overflow { return "—" }
-            total = sum
-            known = true
-        }
-        guard known else { return "—" }
+        let total = model.snapshot.todayTokens(origin: origin, settings: model.settings)
+        guard total.knownEvents > 0, !total.overflowed else { return "—" }
         let style = IntegerFormatStyle<Int64>.number.locale(model.language.locale)
-        return total.formatted(compact ? style.notation(.compactName) : style) + (partial ? " +" : "")
+        return total.sum.formatted(compact ? style.notation(.compactName) : style) + (total.missingEvents > 0 ? " +" : "")
+    }
+}
+
+private struct MenuSpendLabel: View {
+    let model: UsageAppModel
+    let allTime: Bool
+    @State private var result: (Key, CostSummary)?
+
+    private struct Key: Equatable {
+        let revision: Int
+        let allTime: Bool
+        let day: DateInterval
+        let origin: UsageOrigin
+        let exclusions: UsageSourceExclusions
     }
 
-    static func spend(_ model: UsageAppModel, allTime: Bool) -> String? {
-        let estimate = model.statusCost(allTime: allTime, origin: model.settings.menuBar.tokenUsageHost)
-        guard estimate.pricedEvents > 0 else { return nil }
-        let amount = estimate.estimatedUSD.formatted(
-            .currency(code: "USD").precision(.fractionLength(2...6)).locale(model.language.locale)
-        )
-        return "≈" + amount + (estimate.unpricedEvents > 0 ? "+" : "")
+    var body: some View {
+        let snapshot = model.snapshot
+        let language = model.language
+        let key = Key(revision: snapshot.usageRevision ?? model.tokenMenuRevision, allTime: allTime,
+                      day: Calendar.current.dateInterval(of: .day, for: Date())!, origin: model.settings.menuBar.tokenUsageHost,
+                      exclusions: UsageSourceExclusions(snapshot: snapshot, settings: model.settings))
+        Group {
+            if let (lastKey, cost) = result, lastKey == key, cost.pricedEvents > 0 {
+                let amount = cost.estimatedUSD.formatted(.currency(code: "USD").precision(.fractionLength(2...6)).locale(language.locale))
+                let spend = "≈" + amount + (cost.unpricedEvents > 0 ? "+" : "")
+                Label(spend, systemImage: "dollarsign.circle")
+                    .accessibilityLabel((allTime ? language.text("Total estimated token spend", "累计估算 Token 成本")
+                                         : language.text("Today's estimated token spend", "今日估算 Token 成本")) + " " + spend)
+            } else {
+                Label(language.text("Token Usage", "Token 用量"), systemImage: "chart.bar.xaxis").labelStyle(.iconOnly)
+            }
+        }
+        .task(id: key) {
+            let work = Task.detached(priority: .utility) {
+                snapshot.estimatedSpend(origin: key.origin, exclusions: key.exclusions, interval: key.allTime ? nil : key.day)
+            }
+            let cost = await withTaskCancellationHandler { await work.value } onCancel: { work.cancel() }
+            if !Task.isCancelled { result = (key, cost) }
+        }
     }
 }
 

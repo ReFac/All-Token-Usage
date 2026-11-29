@@ -24,6 +24,17 @@ enum CodexAdapter {
         return scan
     }
 
+    // Rollouts commonly contain multi-megabyte prompts, tool output and compaction snapshots.
+    // Match only the canonical envelope prefix. Other encodings and field orders use the full parser.
+    private static let unusedEnvelope = try! NSRegularExpression(
+        pattern: #"^\{"timestamp":"[0-9TZ:+.\-]+",(?:"ordinal":[0-9]+,)?"type":(?:"(?:response_item|compacted|world_state|inter_agent_communication_metadata)"|"event_msg","payload":\{"type":"(?:item_completed|agent_message|user_message|agent_reasoning|exec_command_end|patch_apply_end)")"#
+    )
+
+    private static func acceptsPrefix(_ prefix: Data) -> Bool {
+        let header = String(decoding: prefix, as: UTF8.self)
+        return unusedEnvelope.firstMatch(in: header, range: NSRange(header.startIndex..., in: header)) == nil
+    }
+
     static func parse(_ url: URL, titles: [String: String] = [:]) throws -> [UsageRecord] {
         struct Pending {
             let identity: String
@@ -47,7 +58,7 @@ enum CodexAdapter {
         var pendingLegacy: Pending?
         var lastModern: (turn: String?, counts: TokenCounts, cumulative: TokenCounts?)?
 
-        try JSONLines.read(url) { object in
+        try JSONLines.read(url, acceptsPrefix: acceptsPrefix) { object in
             guard let kind = object["type"] as? String, let payload = object["payload"] as? JSONObject else { return }
             switch kind {
             case "session_meta":

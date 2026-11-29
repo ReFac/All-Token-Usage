@@ -49,14 +49,20 @@ export function input(label, value = '', type = 'text') {
 
 export function empty(text) { return element('p', { class: 'empty' }, text) }
 
+const numberFormats = new Map()
+const dateFormats = new Map()
+
 export function timeLabel(value, language) {
   const date = new Date(value)
-  return value && !Number.isNaN(date.getTime())
-    ? new Intl.DateTimeFormat(language, { dateStyle: 'medium', timeStyle: 'short' }).format(date) : '—'
+  if (!value || Number.isNaN(date.getTime())) return '—'
+  if (!dateFormats.has(language)) dateFormats.set(language, new Intl.DateTimeFormat(language, { dateStyle: 'medium', timeStyle: 'short' }))
+  return dateFormats.get(language).format(date)
 }
 
 export function number(value, language) {
-  return Number.isFinite(value) ? new Intl.NumberFormat(language, { maximumFractionDigits: 1 }).format(value) : '—'
+  if (!Number.isFinite(value)) return '—'
+  if (!numberFormats.has(language)) numberFormats.set(language, new Intl.NumberFormat(language, { maximumFractionDigits: 1 }))
+  return numberFormats.get(language).format(value)
 }
 
 export function quotaWindows(row, t, language, measure = 'used') {

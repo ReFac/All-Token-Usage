@@ -7,6 +7,7 @@ import binascii
 import csv
 import datetime as dt
 from decimal import Decimal, InvalidOperation
+from functools import lru_cache
 from html import unescape
 from html.parser import HTMLParser
 from hashlib import sha256
@@ -1196,47 +1197,71 @@ def refresh_prices(store, reference):
     return store.mutate("prices.json", {}, edit)
 
 
-def price(row, catalog):
-    value = row.get("reportedCostUSD")
-    if type(value) in (int, float) and math.isfinite(value) and value >= 0:
-        return Decimal(str(value))
-    name = row.get("model")
-    counts = row.get("tokens", {})
-    if not name or counts.get("input") is None or counts.get("output") is None:
-        return None
-    model = model_id(name.split("/")[-1])
+@lru_cache(maxsize=512)
+def price_candidates(provider, name, vendor):
+    model = model_id(name.rsplit("/", 1)[-1])
     base = re.sub(r"-(?:20\d{2}-\d{2}-\d{2}|20\d{6}|latest)$", "", model)
-    vendor = row.get("modelVendor")
     for prefix, vendor_id in (("claude-", "anthropic"), ("gpt-", "openai"), ("grok-", "xai"),
                               ("gemini-", "google"), ("glm-", "zai"), ("kimi-", "moonshot"), ("moonshot-", "moonshot"),
                               ("minimax-", "minimax"), ("composer-", "cursor")):
         if model.startswith(prefix):
             vendor = vendor_id
             break
-    sources = catalog.get("sources", [])
-    order = ["cursor", vendor] if row["provider"] == "cursor" else [vendor]
-    for requested in order:
-        entry = next((source for source in sources if source.get("id") == requested), {})
-        for candidate in (model, base):
-            rates = [option for option in entry.get("rates", []) if option.get("model") == candidate
-                     and option.get("minimumInput", 0) <= counts["input"]]
-            if not rates:
+    vendors = ("cursor", vendor) if provider == "cursor" else (vendor,)
+    return tuple(dict.fromkeys((source, candidate) for source in vendors for candidate in (model, base)))
+
+
+class PriceIndex:
+    """Compile rates once per report, retaining source precedence and input tiers."""
+    def __init__(self, catalog):
+        self.tiers = {}
+        seen = set()
+        for source in catalog.get("sources", []):
+            vendor = source.get("id")
+            if vendor in seen:
                 continue
-            rate = max(rates, key=lambda option: option.get("minimumInput", 0))
-            try:
-                inp, out = (Decimal(str(rate[field])) for field in ("input", "output"))
-                hit = Decimal(str(rate.get("cacheRead", inp)))
-                write = Decimal(str(rate.get("cacheWrite", inp)))
-                long = Decimal(str(rate.get("longCacheWrite", write)))
+            seen.add(vendor)
+            for rate in source.get("rates", []):
+                try:
+                    inp, out = (Decimal(str(rate[field])) for field in ("input", "output"))
+                    read = Decimal(str(rate.get("cacheRead", inp)))
+                    write = Decimal(str(rate.get("cacheWrite", inp)))
+                    long_write = Decimal(str(rate.get("longCacheWrite", write)))
+                    amounts = inp, out, read, write, long_write, "cacheRead" in rate
+                except (InvalidOperation, TypeError, ValueError, KeyError):
+                    amounts = None
+                key = vendor, rate.get("model")
+                self.tiers.setdefault(key, []).append((rate.get("minimumInput", 0), amounts))
+        for tiers in self.tiers.values():
+            tiers.sort(key=lambda tier: tier[0], reverse=True)
+
+    def price(self, row):
+        value = row.get("reportedCostUSD")
+        if type(value) in (int, float) and math.isfinite(value) and value >= 0:
+            return Decimal(str(value))
+        counts = row.get("tokens", {})
+        name = row.get("model")
+        if not name or counts.get("input") is None or counts.get("output") is None:
+            return None
+        for candidate in price_candidates(row["provider"], name, row.get("modelVendor")):
+            for minimum, amounts in self.tiers.get(candidate, ()):
+                if counts["input"] < minimum:
+                    continue
+                if amounts is None:
+                    return None
+                inp, out, read, write, long_write, has_read = amounts
                 cached = counts.get("cachedInput", 0)
                 creation = counts.get("cacheWrite", 0)
                 bulk = row.get("cacheWriteLong", 0)
-                if (cached and "cacheRead" not in rate) or ("cachedInput" not in counts and hit != inp):
+                if (cached and not has_read) or ("cachedInput" not in counts and read != inp):
                     return None
                 if "cacheWrite" not in counts and write != inp:
                     return None
                 regular = counts["input"] - cached - creation
-                return (regular * inp + cached * hit + (creation - bulk) * write + bulk * long + counts["output"] * out) / 1_000_000
-            except (InvalidOperation, TypeError, ValueError, KeyError):
-                return None
-    return None
+                return (regular * inp + cached * read + (creation - bulk) * write
+                        + bulk * long_write + counts["output"] * out) / 1_000_000
+        return None
+
+
+def price(row, catalog):
+    return PriceIndex(catalog).price(row)

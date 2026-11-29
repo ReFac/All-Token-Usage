@@ -24,6 +24,17 @@ def invoke(command, env=None):
 
 
 def check_session_lineage(agent, root):
+    rollout = root / "codex-prefix.jsonl"
+    prefix = b'{"timestamp":"2026-11-29T00:00:00Z","ordinal":1,'
+    rollout.write_bytes(prefix + b'"type":"response_item","payload":"' + b"x" * 400000 + b'"}\n' +
+                        b'{ "payload": {"id": "session"}, "type": "session_meta"}\n' +
+                        prefix + b'"type":"token_usage_record","payload":{"response_id":"r","usage":{"input_tokens":4,"output_tokens":1}}}')
+    decode = json.loads
+    with mock.patch.object(agent.json, "loads", wraps=decode) as decoded:
+        (row,) = agent.codex_file(rollout, {})
+        assert row["tokens"]["input"] == 4 and row["eventID"] == "response:r"
+        assert decoded.call_count == 2
+
     path = root / "open-code-lineage.db"
     with closing(sqlite3.connect(path)) as db, db:
         db.executescript("""

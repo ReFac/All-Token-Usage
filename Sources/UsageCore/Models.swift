@@ -114,7 +114,7 @@ public struct ConversationKey: Codable, Hashable, Sendable {
     public let origin: String?
 }
 
-public struct ConversationInventoryEntry: Codable, Equatable, Identifiable, Sendable {
+public struct ConversationInventoryEntry: Codable, Hashable, Identifiable, Sendable {
     public let provider: Provider
     public let conversationID: String
     public let title: String?
@@ -193,8 +193,9 @@ public struct UsageRecord: Codable, Equatable, Identifiable, Sendable {
     }
 
     public var id: String {
-        [provider.rawValue, conversationID, origin ?? "", eventID]
-            .map { "\($0.utf8.count):\($0)" }.joined()
+        let tool = provider.rawValue
+        let host = origin ?? ""
+        return "\(tool.utf8.count):\(tool)\(conversationID.utf8.count):\(conversationID)\(host.utf8.count):\(host)\(eventID.utf8.count):\(eventID)"
     }
     public var conversation: ConversationKey {
         ConversationKey(provider: provider, conversationID: conversationID, origin: origin)
@@ -246,18 +247,64 @@ public struct SourceStatus: Codable, Equatable, Identifiable, Sendable {
     }
 }
 
+struct UsageRecordIndex: Sendable {
+    var counts: [String?: [Provider: Int]] = [:]
+    var providers: Set<Provider> = []
+    let day: DateInterval
+    var dailyTokens: [String?: [Provider: MeasuredCount]] = [:]
+
+    init(_ records: [UsageRecord], day: DateInterval = UsageRecordIndex.currentDay()) {
+        self.day = day
+        for row in records {
+            counts[row.origin, default: [:]][row.provider, default: 0] += 1
+            if let timestamp = row.timestamp, timestamp >= day.start && timestamp < day.end {
+                dailyTokens[row.origin, default: [:]][row.provider, default: MeasuredCount()].append(row.tokens.resolvedTotal)
+            }
+        }
+        for group in counts.values { providers.formUnion(group.keys) }
+    }
+
+    static func currentDay() -> DateInterval {
+        Calendar.current.dateInterval(of: .day, for: Date())!
+    }
+}
+
 public struct UsageSnapshot: Sendable {
     /// Process-local cache key for views derived from the same saved readings and local day.
     public var presentationRevision: Int?
 
-    public var records: [UsageRecord] = []
-    public var conversationInventory: [ConversationInventoryEntry] = []
+    /// Changes only when event history, prices or conversation metadata change.
+    public internal(set) var usageRevision: Int?
+
+    public var records: [UsageRecord] = [] {
+        didSet { recordIndex = nil; usageRevision = nil }
+    }
+    var recordIndex: UsageRecordIndex?
+    var indexedRecords: UsageRecordIndex { recordIndex ?? UsageRecordIndex(records) }
+
+    public var measuredProviders: Set<Provider> { indexedRecords.providers }
+    public var localEventCounts: [Provider: Int] { indexedRecords.counts[nil] ?? [:] }
+
+    public func todayTokens(origin: UsageOrigin, settings preferences: AppSettings) -> MeasuredCount {
+        let today = UsageRecordIndex.currentDay()
+        let index = recordIndex.flatMap { $0.day == today ? $0 : nil } ?? UsageRecordIndex(records, day: today)
+        var total = MeasuredCount()
+        for (host, groups) in index.dailyTokens where origin.includes(host) {
+            for (provider, count) in groups {
+                let removed = host == nil ? preferences.sourcePreference(for: provider).mode == .removed : isSourceRemoved(provider, origin: host)
+                if !removed { total.merge(count) }
+            }
+        }
+        return total
+    }
+
+    public var conversationInventory: [ConversationInventoryEntry] = [] { didSet { usageRevision = nil } }
     public var cursorAccountUsage: CursorAccountUsage?
     public var cursorImportedUsage: CursorAccountUsage?
     public var cursorAccountUsageMessage: String?
     public var sources: [SourceStatus] = []
     public var scannedAt: Date?
-    public var pricing = PricingCatalog()
+    public var pricing = PricingCatalog() { didSet { usageRevision = nil } }
     public var settings = AppSettings()
     public var accounts: [AccountStatus] = []
     public var codexAccounts: [CodexAccountQuota] = []
@@ -271,7 +318,7 @@ public struct UsageSnapshot: Sendable {
     public init() {}
 
     public var remoteOrigins: [String] {
-        Set(records.compactMap(\.origin) + settings.remoteHosts.map(\.destination)).sorted()
+        Set(indexedRecords.counts.keys.compactMap { $0 }).union(settings.remoteHosts.map(\.destination)).sorted()
     }
 
     public var lastSyncedAt: Date? {
@@ -343,6 +390,13 @@ public struct MeasuredCount: Codable, Sendable {
         }
     }
 
+    mutating func merge(_ other: Self) {
+        knownEvents += other.knownEvents
+        missingEvents += other.missingEvents
+        if let updated = adding(sum, other.sum) { sum = updated } else { overflowed = true }
+        overflowed = overflowed || other.overflowed
+    }
+
     public var text: String {
         guard knownEvents > 0, !overflowed else { return "—" }
         return sum.formatted() + (missingEvents > 0 ? " +" : "")
@@ -364,7 +418,7 @@ public struct UsageSummary: Codable, Sendable {
     public private(set) var cacheHitRateEvents = 0
 
     public init(_ records: [UsageRecord], pricing: PricingCatalog) {
-        var ratesByModel: [PricingCatalog.ModelKey: [OfficialRate]] = [:]
+        var prices = RecordPricing(pricing)
         var eligibleInput = MeasuredCount()
         var eligibleHits = MeasuredCount()
         for record in records {
@@ -377,21 +431,7 @@ public struct UsageSummary: Codable, Sendable {
             cacheWrite.append(record.tokens.cacheWrite)
             cacheTokens.append(adding(record.tokens.cachedInput, record.tokens.cacheWrite))
             reasoning.append(record.tokens.reasoning)
-            if let reported = record.reportedCostUSD {
-                cost.append(reported)
-            } else if let model = record.model, let input = record.tokens.input {
-                let key = PricingCatalog.ModelKey(model: model, vendor: record.modelVendor, provider: record.provider)
-                let tiers: [OfficialRate]
-                if let cached = ratesByModel[key] {
-                    tiers = cached
-                } else {
-                    tiers = pricing.rates(for: key)
-                    ratesByModel[key] = tiers
-                }
-                cost.append(tiers.first { $0.minimumInput <= input }?.estimate(record))
-            } else {
-                cost.append(nil)
-            }
+            cost.append(prices.estimate(record))
             if let input = record.tokens.input, let hit = record.tokens.cachedInput, hit <= input {
                 eligibleInput.append(input)
                 eligibleHits.append(hit)
@@ -404,18 +444,18 @@ public struct UsageSummary: Codable, Sendable {
     }
 }
 
-private struct ConversationHierarchy {
+struct ConversationHierarchy {
     private var parents: [ConversationKey: ConversationKey] = [:]
     private var roots: [ConversationKey: ConversationKey] = [:]
 
-    init(_ records: [UsageRecord], inventory: [ConversationInventoryEntry]) {
+    init(_ records: [UsageRecord], inventory: [ConversationInventoryEntry], including: (UsageRecord) -> Bool = { _ in true }) {
         for entry in inventory {
             if let parent = entry.parentConversationID, parent != entry.conversationID {
                 parents[entry.id] = ConversationKey(provider: entry.provider, conversationID: parent, origin: entry.origin)
             }
         }
         for record in records {
-            if let parent = record.parentConversationID, parent != record.conversationID {
+            if let parent = record.parentConversationID, parent != record.conversationID, including(record) {
                 parents[record.conversation] = ConversationKey(provider: record.provider, conversationID: parent, origin: record.origin)
             }
         }

@@ -15,5 +15,6 @@ let package = Package(
         .executableTarget(name: "UsageApp", dependencies: ["UsageCore", "WidgetData"], resources: [.copy("ProviderLogos")]),
         .executableTarget(name: "UsageCLI", dependencies: ["UsageCore"]),
         .testTarget(name: "UsageCoreTests", dependencies: ["UsageCore"]),
+        .testTarget(name: "UsageAppTests", dependencies: ["UsageApp", "UsageCore"]),
     ]
 )

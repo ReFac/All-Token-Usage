@@ -80,9 +80,7 @@ struct SourcesView: View {
         let providers = model.settings.orderedProviders.filter {
             (showAll || !query.isEmpty || active.contains($0)) && SourceCatalog.matches($0, query: query)
         }
-        let saved = model.snapshot.records.reduce(into: [Provider: Int]()) { counts, item in
-            if item.origin == nil { counts[item.provider, default: 0] += 1 }
-        }
+        let saved = model.snapshot.localEventCounts
         if providers.isEmpty {
             emptySources(query)
         } else {

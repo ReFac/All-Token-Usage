@@ -15,7 +15,7 @@ const validPages = new Set([...analytics, ...management])
 const storageKey = 'all-token-usage-desktop-ui' + (tray ? '-tray' : '')
 const status = document.documentElement.dataset
 const state = {
-  page: 'overview', filters: { origin: 'all', period: 'all' }, ui: {}, system: { version: '1.6.1' },
+  page: 'overview', filters: { origin: 'all', period: 'all' }, ui: {}, system: { version: '1.6.2' },
   settings: {}, data: null, trayData: null, syncing: false, dark: false
 }
 
@@ -110,22 +110,33 @@ let disposeAnalytics
 let fetchRevision = 0
 let reloadTimer
 const hostReadAt = new Map()
+let hostReadTimer
+let dialogWaiting = false
+function needsHostViews() { return tray || ['sources', 'accounts', 'settings'].includes(state.page) }
+function snapshotContent() { return !tray && analytics.has(state.page) ? 'analytics' : 'management' }
 function scheduleReload(delay = 220) {
   clearTimeout(reloadTimer)
   reloadTimer = setTimeout(() => {
+    if (document.hidden) return
     if (!modal.open) reload().catch(error)
-    else scheduleReload(600)
+    else if (!dialogWaiting) {
+      dialogWaiting = true
+      modal.addEventListener('close', () => { dialogWaiting = false; scheduleReload(0) }, { once: true })
+    }
   }, delay)
 }
 
 function choosePage(page, filters) {
   if (!validPages.has(page)) return
+  const previousContent = snapshotContent()
+  const hadHostViews = needsHostViews()
   state.page = page
   if (filters && typeof filters === 'object') state.filters = { ...state.filters, ...filters }
   save()
   main.scrollTop = 0
   render()
-  if (filters || ['sources', 'accounts', 'settings'].includes(page)) scheduleReload(0)
+  if (filters || snapshotContent() !== previousContent || needsHostViews() && !hadHostViews) scheduleReload(0)
+  else readVisibleHosts()
 }
 
 function update(changes, draw) {
@@ -216,8 +227,8 @@ function render() {
 
 async function reload() {
   const revision = ++fetchRevision
-  const hostViews = tray || ['sources', 'accounts', 'settings'].includes(state.page)
-  const query = { ...(tray ? { period: 'all', origin: 'all' } : state.filters), hostViews }
+  const hostViews = needsHostViews()
+  const query = { ...(tray ? { period: 'all', origin: 'all' } : state.filters), hostViews, content: snapshotContent() }
   const data = await desktop.request('snapshot', query)
   if (fetchRevision !== revision) return
   let trayData = null
@@ -234,10 +245,11 @@ async function reload() {
   state.settings = data.settings
   state.trayData = trayData
   render()
-  if (hostViews) readVisibleHosts()
+  readVisibleHosts()
 }
 
 function readVisibleHosts() {
+  clearTimeout(hostReadTimer)
   if (document.hidden) return
   const menu = state.settings.menuBarOptions || {}
   if (tray && (menu.showPlanQuota === false || menu.menuTab === 'tokens')) return
@@ -246,7 +258,9 @@ function readVisibleHosts() {
   if (!origin || origin === 'local' || !state.data?.hosts?.some(host =>
       origin === 'all' || origin === 'remote:' + host.destination)) return
   const now = Date.now()
-  if (now - (hostReadAt.get(origin) || 0) < 60_000) return
+  const dueIn = (hostReadAt.get(origin) || 0) + 60_000 - now
+  hostReadTimer = setTimeout(readVisibleHosts, dueIn > 0 ? dueIn : 60_000)
+  if (dueIn > 0) return
   hostReadAt.set(origin, now)
   desktop.request('hostSettings', { origin, refresh: true }).catch(error)
 }
@@ -276,8 +290,12 @@ async function start() {
     else if (event.kind === 'update' && event.value && !tray) notify(t('Update available', '有可用更新') + ' · v' + event.value.version)
   })
   desktop.onNavigate(page => choosePage(page))
-  window.addEventListener('focus', () => scheduleReload(150))
-  window.setInterval(readVisibleHosts, 15_000)
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) {
+      clearTimeout(reloadTimer)
+      clearTimeout(hostReadTimer)
+    } else if (state.data) scheduleReload(0)
+  })
   document.addEventListener('keydown', event => {
     if (event.key === 'Escape' && tray && !modal.open) desktop.command('hide').catch(error)
     if (event.key === ',' && (event.ctrlKey || event.metaKey)) choosePage('settings')

@@ -117,6 +117,42 @@ public struct PricingCatalog: Codable, Equatable, Sendable {
     }
 }
 
+/// Reuse the model/tier match while preserving each request's published rate and input threshold.
+struct RecordPricing {
+    let catalog: PricingCatalog
+    private var models: [PricingCatalog.ModelKey: [OfficialRate]] = [:]
+
+    init(_ catalog: PricingCatalog) { self.catalog = catalog }
+
+    mutating func estimate(_ record: UsageRecord) -> Decimal? {
+        if let amount = record.reportedCostUSD { return amount }
+        guard let model = record.model, let input = record.tokens.input else { return nil }
+        let key = PricingCatalog.ModelKey(model: model, vendor: record.modelVendor, provider: record.provider)
+        let rates: [OfficialRate]
+        if let cached = models[key] {
+            rates = cached
+        } else {
+            rates = catalog.rates(for: key)
+            models[key] = rates
+        }
+        return rates.first { $0.minimumInput <= input }?.estimate(record)
+    }
+}
+
+public extension UsageSnapshot {
+    func estimatedSpend(origin: UsageOrigin, exclusions: UsageSourceExclusions, interval: DateInterval?) -> CostSummary {
+        var prices = RecordPricing(pricing)
+        var cost = CostSummary()
+        for (index, row) in records.enumerated() {
+            if index.isMultiple(of: 256), Task.isCancelled { break }
+            guard origin.includes(row), exclusions.includes(row) else { continue }
+            if let interval, !(row.timestamp.map { $0 >= interval.start && $0 < interval.end } ?? false) { continue }
+            cost.append(prices.estimate(row))
+        }
+        return cost
+    }
+}
+
 public struct CostSummary: Codable, Sendable {
     public private(set) var estimatedUSD: Decimal = 0
     public private(set) var pricedEvents = 0

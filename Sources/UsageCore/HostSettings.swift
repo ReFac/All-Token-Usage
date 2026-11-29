@@ -144,11 +144,7 @@ public extension UsageSnapshot {
         let hosts = remoteOrigins.filter { origin.includes($0) }
         guard !hosts.isEmpty else { return rows }
         let known = Set(hosts)
-        var recorded: [String: [Provider: Int]] = [:]
-        for record in records {
-            guard let host = record.origin, known.contains(host) else { continue }
-            recorded[host, default: [:]][record.provider, default: 0] += 1
-        }
+        var recorded = indexedRecords.counts
         for entry in conversationInventory {
             guard let host = entry.origin, known.contains(host), recorded[host]?[entry.provider] == nil else { continue }
             recorded[host, default: [:]][entry.provider] = 0
