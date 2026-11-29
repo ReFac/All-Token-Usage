@@ -13,6 +13,7 @@ public struct CodexAccountQuota: Codable, Equatable, Identifiable, Sendable {
     let profileName: String?
     let authenticated: Bool?
     let loginName: String?
+    let hostIdentityKey: String?
 
     public var id: String { profileID ?? "default" }
     public var canRedeem: Bool { accountFingerprint != nil && (availableCredits ?? 0) > 0 }
@@ -20,7 +21,7 @@ public struct CodexAccountQuota: Codable, Equatable, Identifiable, Sendable {
 
     init(profileID: String?, label: String, status: AccountStatus, availableCredits: Int64? = nil, resetCredits: [CodexResetCreditDetail]? = nil,
          ordinaryUsageAllowed: Bool? = nil, isSelected: Bool, maskedLogin: String? = nil, accountFingerprint: String? = nil,
-         profileName: String? = nil, authenticated: Bool? = nil, loginName: String? = nil) {
+         profileName: String? = nil, authenticated: Bool? = nil, loginName: String? = nil, hostIdentityKey: String? = nil) {
         self.profileID = profileID
         self.label = label
         self.status = status
@@ -33,13 +34,14 @@ public struct CodexAccountQuota: Codable, Equatable, Identifiable, Sendable {
         self.profileName = profileName
         self.authenticated = authenticated
         self.loginName = loginName
+        self.hostIdentityKey = hostIdentityKey
     }
 
     func displayed(settings: AppSettings, profile: AccountProfile?, selected: String?) -> Self {
         Self(profileID: profileID, label: settings.codexAccountAlias(profileID: profileID) ?? profile?.name ?? maskedLogin ?? "System default",
              status: status, availableCredits: availableCredits, resetCredits: resetCredits, ordinaryUsageAllowed: ordinaryUsageAllowed,
              isSelected: selected == profileID, maskedLogin: maskedLogin, accountFingerprint: accountFingerprint,
-             profileName: profile?.name, authenticated: authenticated, loginName: loginName)
+             profileName: profile?.name, authenticated: authenticated, loginName: loginName, hostIdentityKey: hostIdentityKey)
     }
 }
 

@@ -3,6 +3,7 @@
 
 import argparse
 import base64
+from concurrent.futures import ThreadPoolExecutor
 import contextlib
 import datetime as dt
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
@@ -29,7 +30,7 @@ import portable_profiles
 import extended_scan
 import extended_hooks
 
-VERSION = "1.6.0"
+VERSION = "1.6.1"
 NAMES = {
     "codex": "Codex", "claude": "Claude Code", "antigravity": "Antigravity", "grok": "Grok", "cursor": "Cursor",
     "opencode": "OpenCode", "zcode": "ZCode", "kimi": "KIMI", "devin": "Devin", "minimax": "MiniMax",
@@ -558,6 +559,18 @@ def fetch_remote(host, providers):
         status = safe(error)
     inventory = fetch_remote_cursor_inventory(host, runner) if runner and "cursor" in providers else None
     return received, status, inventory
+
+
+def fetch_host_settings(host, refresh=False):
+    try:
+        runner = ssh_runner(host)
+        reply = ssh(host, [*runner, "metadata", *(["--refresh"] if refresh else [])])
+        if reply.returncode:
+            raise OSError("The remote collector could not read host settings.")
+        reading = clean_host_settings(json.loads(reply.stdout))
+        return reading, "Connected"
+    except (OSError, ValueError, TypeError, subprocess.SubprocessError) as error:
+        return None, safe(error)
 
 
 def fetch_remote_cursor_inventory(host, runner):
@@ -1442,6 +1455,166 @@ def account_rows(state, chosen, store, cursor_credentials=None):
                           for item in row.get("windows", [])]
         values.append(row)
     return values
+
+
+def clean_host_settings(payload):
+    if not isinstance(payload, dict):
+        raise ValueError("Invalid host settings response.")
+
+    def text(value, limit):
+        return safe(value).strip()[:limit] or None if isinstance(value, str) else None
+
+    def counted(value):
+        return value if type(value) is int and 0 <= value <= agent.MAX_COUNT else 0
+
+    def date(value):
+        if type(value) in (int, float) and math.isfinite(value) and read_storage_date(value):
+            return value
+        return storage_date(value) if isinstance(value, str) else None
+
+    sources = {}
+    for provider, item in agent.obj(payload.get("sources")).items():
+        if provider not in PROVIDERS or not isinstance(item, dict):
+            continue
+        option = agent.obj(item.get("preference"))
+        mode = option.get("mode")
+        sources[provider] = {
+            "provider": provider, "detected": item.get("detected") is True,
+            **{field: counted(item.get(field)) for field in ("files", "events", "failures")},
+            "note": text(item.get("note"), 900), "executablePath": text(item.get("executablePath"), 4096),
+            "preference": {"mode": mode if mode in ("automatic", "added", "removed") else "automatic",
+                           "path": text(option.get("path"), 4096)},
+        }
+    polling = {}
+    for provider, item in agent.obj(payload.get("polling")).items():
+        if provider not in PROVIDERS or not isinstance(item, dict):
+            continue
+        polling[provider] = {
+            key: item[key] if item.get(key) is None or type(item[key]) is int and 15 <= item[key] <= 86_400
+            else DEFAULT_POLLING_SECONDS for key in ("usageSeconds", "quotaSeconds") if key in item
+        }
+    entries = []
+    for row in payload.get("accounts", [])[:500] if isinstance(payload.get("accounts"), list) else ():
+        if not isinstance(row, dict) or row.get("provider") not in QUOTA_PROVIDERS:
+            continue
+        provider = row["provider"]
+        status = agent.obj(row.get("status"))
+        windows = []
+        for item in status.get("windows", [])[:100] if isinstance(status.get("windows"), list) else ():
+            if not isinstance(item, dict):
+                continue
+            used = accounts.number(item.get("usedPercent"))
+            name = text(item.get("name"), 240)
+            if name and used is not None:
+                windows.append({"name": name, "usedPercent": min(100, max(0, used)),
+                                "resetsAt": date(item.get("resetsAt")),
+                                "durationMinutes": counted(item.get("durationMinutes")) or None,
+                                "remainingAmount": accounts.number(item.get("remainingAmount")),
+                                "limitAmount": accounts.number(item.get("limitAmount")),
+                                "unit": text(item.get("unit"), 80)})
+        identity = row.get("identityKey")
+        entries.append({
+            "provider": provider, "profileID": text(row.get("profileID"), 80),
+            "identityKey": identity if isinstance(identity, str) and re.fullmatch(r"[0-9a-f]{64}", identity) else None,
+            "label": text(row.get("label"), 160), "isSelected": row.get("isSelected") is True,
+            "status": {"provider": provider, "windows": windows, "checkedAt": date(status.get("checkedAt")),
+                       "executablePath": text(status.get("executablePath"), 4096),
+                       "message": text(status.get("message"), 900), "planName": text(status.get("planName"), 160)},
+        })
+    return {"sources": sources, "polling": polling, "accounts": entries, "checkedAt": date(payload.get("checkedAt"))}
+
+
+def host_settings(store, refresh=False, state=None, local_sources=None, cursor_credentials=None):
+    config = store.settings()
+    state = store.observations() if state is None else state
+    secrets = Store(store.root / "Credentials")
+    registry = portable_profiles.registry(store)
+    active = registry["active"]
+    options = config.get("sourceOptions") or {}
+    profiled = {profile["provider"] for profile in registry["profiles"]}
+    plans = secrets.read("plans.json", {})
+    configured = {provider for name, provider in portable_profiles.PLAN_PROVIDERS.items() if plans.get(name)}
+    executables = {provider: accounts.find_executable(provider) for provider in QUOTA_PROVIDERS}
+    if local_sources is None:
+        stored_detected = {row.get("provider") for row in store.read("usage.json", {}).values() if not row.get("origin")}
+        stored_detected.update(row.get("provider") for row in state.get("inventory") or [] if not row.get("origin"))
+        local_sources = {}
+        for provider in PROVIDERS:
+            row = state["sources"].get(provider, {})
+            preference = options.get(provider, {})
+            executable = executables.get(provider)
+            detected = bool(row.get("detected") or row.get("files") or row.get("events")
+                            or provider in stored_detected or executable)
+            if detected or preference:
+                local_sources[provider] = {**row, "detected": detected, "executablePath": executable,
+                                           "preference": preference}
+    known = {provider for provider, row in local_sources.items() if row.get("detected") or row.get("events")}
+    known.update(provider for provider, row in state["accounts"].items() if row.get("windows") or row.get("executablePath"))
+    known.update(profiled | configured)
+    now = (dt.datetime.now(dt.timezone.utc) - REFERENCE).total_seconds()
+    if refresh:
+        due = []
+        for provider in QUOTA_PROVIDERS:
+            if provider not in known or options.get(provider, {}).get("mode") == "removed":
+                continue
+            interval = polling_for(config, provider).get("quotaSeconds")
+            previous = state["accounts"].get(provider, {}).get("checkedAt")
+            selected = (state.get("accountSelection") or {}).get(provider)
+            if interval and (type(previous) not in (int, float) or now - previous >= interval or selected != active.get(provider)):
+                due.append(provider)
+        if due:
+            def read_quota(provider):
+                Collector(store).tick(selector=provider, mode="quota", refresh_pricing=False)
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                list(pool.map(read_quota, due))
+            state = store.observations()
+
+    def identity_for(provider, profile=None):
+        try:
+            environment = portable_profiles.environment(store, secrets, provider, os.environ, profile)
+            return accounts.hosted_account_identity(provider, environment)
+        except (OSError, ValueError, KeyError, TypeError):
+            return None, None
+
+    quotas = []
+    for reading in account_rows(state, None, store, cursor_credentials):
+        provider = reading["provider"]
+        if provider not in known or options.get(provider, {}).get("mode") == "removed":
+            continue
+        if provider == "codex":
+            profiles = {row["id"]: row for row in registry["profiles"] if row["provider"] == provider}
+            for observation in portable_profiles.codex_quota_rows(store, secrets, include_host_identity=True):
+                profile = profiles.get(observation["id"])
+                status = observation["status"]
+                identity, label = identity_for(provider, profile)
+                quotas.append({"provider": provider, "profileID": profile["id"] if profile else None,
+                               "identityKey": observation.get("hostIdentityKey") or identity,
+                               "label": observation["label"] if observation["label"] != "System default" else label,
+                               "isSelected": observation["isSelected"],
+                               "status": status if status.get("checkedAt") else {
+                                   **reading, **status, "windows": status.get("windows") or reading["windows"]
+                               } if observation["isSelected"] else status})
+            continue
+        entries = [row for row in registry["profiles"] if row["provider"] == provider]
+        selected = active.get(provider)
+        aliases = (config.get("quotaAccountAliases") or {}).get(provider, {})
+        for profile in [None, *entries]:
+            profile_id = profile["id"] if profile else None
+            if not profile and selected is not None:
+                identity, label = identity_for(provider)
+                if not identity:
+                    continue
+            else:
+                identity, label = identity_for(provider, profile)
+            status = reading if selected == profile_id else {"provider": provider, "windows": [],
+                                                               "executablePath": executables.get(provider)}
+            quotas.append({"provider": provider, "profileID": profile_id, "identityKey": identity,
+                           "label": aliases.get(profile_id or "default") or (profile["name"] if profile else label),
+                           "isSelected": selected == profile_id, "status": status})
+    return clean_host_settings({"sources": local_sources,
+                                "polling": {provider: polling_for(config, provider) for provider in PROVIDERS
+                                            if provider in known or provider in config.get("polling", {})},
+                                "accounts": quotas, "checkedAt": now})
 
 
 def plan_allowance(config, entries):

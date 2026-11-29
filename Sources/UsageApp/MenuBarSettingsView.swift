@@ -37,6 +37,11 @@ struct MenuBarSettingsView: View {
                        isOn: preference(\.showsMultipleAccountLabels))
                     .disabled(!model.settings.menuBar.showsPlanQuota || model.settings.menuBar.label != .quota)
                 Group {
+                    Picker(l.text("Plans host", "套餐主机"), selection: Binding(
+                        get: { model.menuPlanHost }, set: { model.menuPlanHost = $0 }
+                    )) {
+                        ForEach(model.menuPlanHosts, id: \.self) { origin in Text(origin.title(l)).tag(origin) }
+                    }
                     Picker(l.text("Quota layout", "配额布局"), selection: preference(\.density)) {
                         ForEach(MenuBarDensity.allCases, id: \.self) { density in Text(density.title(l)).tag(density) }
                     }
@@ -223,15 +228,16 @@ struct MenuBarStatusLabel: View {
 
     private var quotaLabels: (visible: String, accessible: String)? {
         let now = Date()
-        let groups = QuotaMenuData.groups(snapshot: model.snapshot, settings: model.settings, now: now)
+        let groups = QuotaMenuData.groups(snapshot: model.snapshot, settings: model.settings, now: now, origin: model.menuPlanHost)
         let accounts = QuotaMenuData.statusAccounts(groups, showingMultiple: model.settings.menuBar.showsMultipleAccountLabels)
         let maxName = accounts.count > 1 ? 13 : 16
         let labels = accounts.compactMap { account -> (String, String)? in
             guard let window = QuotaMenuData.primaryWindow(account.status, now: now) else { return nil }
             let name = account.label ?? account.status.provider.name
+            let accessibleName = model.menuPlanHost == .all ? name + " · " + account.host.title(l) : name
             let short = name.count > maxName ? String(name.prefix(maxName - 1)) + "…" : name
             let usage = QuotaPresentation(language: l).percentage(window, measure: .used)
-            return (short + " " + usage, name + " " + l.text("used", "已用") + " " + usage)
+            return (short + " " + usage, accessibleName + " " + l.text("used", "已用") + " " + usage)
         }
         guard !labels.isEmpty else { return nil }
         return (labels.map(\.0).joined(separator: " · "), labels.map(\.1).joined(separator: ", "))
@@ -243,7 +249,7 @@ struct MenuBarStatusLabel: View {
         var known = false
         var partial = false
         for record in model.snapshot.records where origin.includes(record)
-            && model.settings.sourcePreference(for: record.provider).mode != .removed
+            && !model.isSourceRemoved(record.provider, origin: record.origin)
             && record.timestamp.map(calendar.isDateInToday) == true {
             guard let count = record.tokens.resolvedTotal else {
                 partial = true

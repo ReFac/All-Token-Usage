@@ -1536,6 +1536,8 @@ def main():
     batch.add_argument("providers", nargs="+", choices=tools)
     inventory = commands.add_parser("inventory", help="Emit available Cursor IDE conversation metadata as a JSON array")
     inventory.add_argument("--provider", choices=("cursor",), default="cursor")
+    metadata = commands.add_parser("metadata", help="Read this host's sources, polling and account quota summaries")
+    metadata.add_argument("--refresh", action="store_true", help="Read eligible account quotas on this host")
     args = parser.parse_args()
     if args.command == "batch":
         rows = {}
@@ -1556,6 +1558,9 @@ def main():
         rows, status = scan_cursor_ide()
         if status["failures"]:
             raise SystemExit(1)
+    elif args.command == "metadata":
+        from token_usage import Store, data_root, host_settings
+        rows = host_settings(Store(data_root()), refresh=args.refresh)
     else:
         rows = scan(args.provider)
     json.dump(rows, sys.stdout, ensure_ascii=True, separators=(",", ":"))

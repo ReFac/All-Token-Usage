@@ -97,6 +97,8 @@ public extension AppLanguage {
         }
         switch message {
         case "Account quota has not been checked.": return "尚未检测账户配额。"
+        case "Account details are unavailable on this host.": return "此主机未提供账户详情。"
+        case "The SSH collector could not provide host settings.": return "SSH 采集器未能返回主机设置。"
         case "Reads local agy conversation databases. Usage is unavailable for legacy encrypted .pb files and requests without recorded counts.":
             return "读取本机 agy 会话数据库。旧版加密 .pb 文件及未记录用量的请求无法统计。"
         case "Reads Antigravity app, CLI, and IDE conversation databases and transcripts. Legacy encrypted .pb files without a transcript do not expose token counts.":

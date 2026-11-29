@@ -6,6 +6,7 @@ public struct UsageAccountIdentity: Identifiable, Equatable, Sendable {
     public let isSelected: Bool
     let profileName: String?
     let loginName: String?
+    var hostIdentity: String? = nil
 
     public var id: String { profileID ?? "default" }
 
@@ -45,8 +46,6 @@ extension AccountProfiles {
         quotas: [String: AccountStatus], quotaSelections: [String: String]
     ) -> [Provider: [UsageAccountIdentity]] {
         let profiles = Dictionary(grouping: registry.profiles, by: \.provider)
-        // A provider with only a system login can never expose a user name. Check
-        // local authentication evidence only when a managed profile can coexist.
         let keys = registry.profiles.isEmpty ? nil : try? PlanCredentials.securedStore(paths)
         let apiKeys = (try? keys?.read("profile-api-keys.json", default: [String: String]())) ?? [:]
         let geminiKeys = (try? keys?.read("gemini.json", default: [String: String]())) ?? [:]
@@ -58,7 +57,7 @@ extension AccountProfiles {
             let selected = registry.active[provider.rawValue]
             let readings = quotas[provider.rawValue]
             let measured = readings.flatMap { !$0.windows.isEmpty || $0.planName != nil ? $0 : nil }
-            if provider != .codex && registered.isEmpty {
+            if ![.codex, .claude, .cursor].contains(provider) && registered.isEmpty {
                 if measured != nil && quotaSelections[provider.rawValue] == nil {
                     identities[provider] = [.init(provider: provider, profileID: nil, isSelected: true, profileName: nil, loginName: nil)]
                 }
@@ -71,19 +70,19 @@ extension AccountProfiles {
                     else { quotaSelections[provider.rawValue] == id ? measured : nil }
                 let quotaConfirms = matchingQuota.map { !$0.windows.isEmpty || $0.planName != nil } ?? false
                 let codexReading = provider == .codex ? codexByID[id ?? "default"] : nil
-                let proof: (signedIn: Bool, name: String?)
+                let proof: (signedIn: Bool, name: String?, hostIdentity: String?)
                 if let profile {
                     guard UUID(uuidString: profile.id) != nil else { continue }
                     let root = paths.dataDirectory.appending(path: "Account Homes/\(provider.rawValue)/\(profile.id)")
                     if profile.loginMethod == .geminiKey {
-                        proof = (AccountProbe.credential(geminiKeys[profile.id]) != nil, nil)
+                        proof = (AccountProbe.credential(geminiKeys[profile.id]) != nil, nil, nil)
                     } else if profile.loginMethod == .apiKey && [.claude, .grok, .cursor].contains(provider) {
-                        proof = (AccountProbe.credential(apiKeys[profile.id]) != nil, nil)
+                        proof = (AccountProbe.credential(apiKeys[profile.id]) != nil, nil, nil)
                     } else {
                         let found = profileSignIn(profile, root: root)
                         let signedInViaCLI = profile.loginMethod == .native && [.claude, .grok, .antigravity, .devin].contains(provider)
                             && registry.signedIn?.contains(profile.id) == true
-                        proof = (found.signedIn || signedInViaCLI, found.name)
+                        proof = (found.signedIn || signedInViaCLI, found.name, found.hostIdentity)
                     }
                 } else {
                     proof = nativeSignIn(provider, home: paths.home, environment: environment)
@@ -91,14 +90,15 @@ extension AccountProfiles {
                 guard quotaConfirms || codexReading?.authenticated == true || proof.signedIn else { continue }
                 identities[provider, default: []].append(.init(
                     provider: provider, profileID: id, isSelected: selected == id, profileName: profile?.name,
-                    loginName: proof.name ?? codexReading?.loginName ?? codexReading?.maskedLogin
+                    loginName: proof.name ?? codexReading?.loginName ?? codexReading?.maskedLogin,
+                    hostIdentity: proof.hostIdentity
                 ))
             }
         }
         return identities
     }
 
-    private static func profileSignIn(_ profile: AccountProfile, root: URL) -> (signedIn: Bool, name: String?) {
+    private static func profileSignIn(_ profile: AccountProfile, root: URL) -> (signedIn: Bool, name: String?, hostIdentity: String?) {
         let local: [String: String] = switch profile.provider {
         case .codex: ["CODEX_HOME": root.path]
         case .claude: ["CLAUDE_CONFIG_DIR": root.path]
@@ -108,14 +108,14 @@ extension AccountProfiles {
         default: [:]
         }
         if profile.loginMethod == .gcloud {
-            return (hasSecret(accountJSON(root.appending(path: "gcloud/application_default_credentials.json")), keys: ["refresh_token"]), nil)
+            return (hasSecret(accountJSON(root.appending(path: "gcloud/application_default_credentials.json")), keys: ["refresh_token"]), nil, nil)
         }
         return nativeSignIn(profile.provider, home: root, environment: local)
     }
 
     private static func nativeSignIn(
         _ provider: Provider, home: URL, environment: [String: String]
-    ) -> (signedIn: Bool, name: String?) {
+    ) -> (signedIn: Bool, name: String?, hostIdentity: String?) {
         let context = ScanContext(home: home, environment: environment)
         let signedIn: Bool
         switch provider {
@@ -130,13 +130,17 @@ extension AccountProfiles {
             let identity = accountJSON(directory.appending(path: ".claude.json"))["oauthAccount"] as? JSONObject
                 ?? accountJSON(home.appending(path: ".claude.json"))["oauthAccount"] as? JSONObject ?? [:]
             let loginName = UsageAccountIdentity.safeName(identity["displayName"]) ?? UsageAccountIdentity.safeName(identity["emailAddress"])
+            let overridesAccount = ["CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"]
+                .contains { AccountProbe.credential(environment[$0]) != nil }
             signedIn = hasSecret(oauth, keys: ["accessToken", "refreshToken"])
                 || (identity["accountUuid"] as? String).flatMap(UUID.init(uuidString:)) != nil
-                || ["CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"]
-                    .contains { AccountProbe.credential(environment[$0]) != nil }
-            return (signedIn, loginName)
+                || overridesAccount
+            let identityKey = HostAccountIdentity.digest(UsageAccountIdentity.safeName(identity["emailAddress"]))
+                ?? HostAccountIdentity.digest((identity["accountUuid"] as? String).flatMap(UUID.init(uuidString:))?.uuidString, namespace: "id:")
+            return (signedIn, overridesAccount ? nil : loginName, overridesAccount ? nil : identityKey)
         case .cursor:
-            return CursorAccountLogin.visibleSignIn(home: home, environment: environment)
+            let proof = CursorAccountLogin.visibleSignIn(home: home, environment: environment)
+            return (proof.signedIn, proof.name, HostAccountIdentity.digest(proof.name))
         case .opencode:
             let directory = context.directory(".local/share", environment: "XDG_DATA_HOME")
             let auth = accountJSON(directory.appending(path: "opencode/auth.json"))
@@ -157,9 +161,9 @@ extension AccountProfiles {
                 : context.directory(".devin", environment: "DEVIN_HOME")
             signedIn = hasSecret(accountJSON(directory.appending(path: "auth.json")), keys: ["access_token", "accessToken", "apiKey", "refresh_token"])
         default:
-            return (false, nil)
+            return (false, nil, nil)
         }
-        return (signedIn, nil)
+        return (signedIn, nil, nil)
     }
 
     private static func accountJSON(_ file: URL) -> JSONObject {

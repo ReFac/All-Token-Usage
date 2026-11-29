@@ -15,7 +15,7 @@ const validPages = new Set([...analytics, ...management])
 const storageKey = 'all-token-usage-desktop-ui' + (tray ? '-tray' : '')
 const status = document.documentElement.dataset
 const state = {
-  page: 'overview', filters: { origin: 'all', period: 'all' }, ui: {}, system: { version: '1.6.0' },
+  page: 'overview', filters: { origin: 'all', period: 'all' }, ui: {}, system: { version: '1.6.1' },
   settings: {}, data: null, trayData: null, syncing: false, dark: false
 }
 
@@ -109,6 +109,7 @@ const confirm = (title, subtitle, label) => showForm(title, [e('p', { class: 'mu
 let disposeAnalytics
 let fetchRevision = 0
 let reloadTimer
+const hostReadAt = new Map()
 function scheduleReload(delay = 220) {
   clearTimeout(reloadTimer)
   reloadTimer = setTimeout(() => {
@@ -124,7 +125,7 @@ function choosePage(page, filters) {
   save()
   main.scrollTop = 0
   render()
-  if (filters) scheduleReload(0)
+  if (filters || ['sources', 'accounts', 'settings'].includes(page)) scheduleReload(0)
 }
 
 function update(changes, draw) {
@@ -215,7 +216,8 @@ function render() {
 
 async function reload() {
   const revision = ++fetchRevision
-  const query = tray ? { period: 'all', origin: 'all' } : state.filters
+  const hostViews = tray || ['sources', 'accounts', 'settings'].includes(state.page)
+  const query = { ...(tray ? { period: 'all', origin: 'all' } : state.filters), hostViews }
   const data = await desktop.request('snapshot', query)
   if (fetchRevision !== revision) return
   let trayData = null
@@ -232,6 +234,21 @@ async function reload() {
   state.settings = data.settings
   state.trayData = trayData
   render()
+  if (hostViews) readVisibleHosts()
+}
+
+function readVisibleHosts() {
+  if (document.hidden) return
+  const menu = state.settings.menuBarOptions || {}
+  if (tray && (menu.showPlanQuota === false || menu.menuTab === 'tokens')) return
+  if (!tray && !['sources', 'accounts', 'settings'].includes(state.page)) return
+  const origin = state.settings.hostViewOrigins?.[tray ? 'menuPlans' : 'settings']
+  if (!origin || origin === 'local' || !state.data?.hosts?.some(host =>
+      origin === 'all' || origin === 'remote:' + host.destination)) return
+  const now = Date.now()
+  if (now - (hostReadAt.get(origin) || 0) < 60_000) return
+  hostReadAt.set(origin, now)
+  desktop.request('hostSettings', { origin, refresh: true }).catch(error)
 }
 
 function restoreSharedFilters() {
@@ -260,6 +277,7 @@ async function start() {
   })
   desktop.onNavigate(page => choosePage(page))
   window.addEventListener('focus', () => scheduleReload(150))
+  window.setInterval(readVisibleHosts, 15_000)
   document.addEventListener('keydown', event => {
     if (event.key === 'Escape' && tray && !modal.open) desktop.command('hide').catch(error)
     if (event.key === ',' && (event.ctrlKey || event.metaKey)) choosePage('settings')

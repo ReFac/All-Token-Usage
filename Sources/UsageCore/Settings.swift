@@ -214,6 +214,8 @@ public struct AppSettings: Codable, Equatable, Sendable {
     public var sourceOptions: [String: SourcePreference]?
     public var codexAccountAliases: [String: String]?
     public var quotaAccountAliases: [String: [String: String]]?
+    public var hostViewOrigins: [String: UsageOrigin]?
+    public var quotaAccountHostPreferences: [String: UsageOrigin]?
     public var modelUsageColumns: [String]?
     public var remoteHosts: [RemoteHost] = []
 
@@ -306,6 +308,12 @@ public struct AppSettings: Codable, Equatable, Sendable {
             throw UsageError.invalidData("The update feed must be an HTTPS URL.")
         }
         for host in remoteHosts { _ = try RemoteHost(destination: host.destination) }
+        for selection in (hostViewOrigins ?? [:]).values {
+            if case .remote(let host) = selection { _ = try RemoteHost(destination: host) }
+        }
+        for selection in (quotaAccountHostPreferences ?? [:]).values {
+            if case .remote(let host) = selection { _ = try RemoteHost(destination: host) }
+        }
     }
 }
 

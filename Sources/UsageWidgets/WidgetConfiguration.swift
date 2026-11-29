@@ -83,6 +83,43 @@ struct WidgetProviders: EntityQuery {
     func defaultResult() async -> WidgetProviderEntity? { .all }
 }
 
+struct WidgetHostEntity: AppEntity {
+    let id: String
+
+    static let local = Self(id: "local")
+    static let all = Self(id: "all")
+    static let typeDisplayRepresentation: TypeDisplayRepresentation = "Host"
+    static let defaultQuery = WidgetHosts()
+
+    var displayRepresentation: DisplayRepresentation {
+        switch id {
+        case "local": .init(title: "This Mac")
+        case "all": .init(title: "All hosts")
+        default: .init(title: "\(String(id.dropFirst("remote:".count)))")
+        }
+    }
+
+    func title(_ language: WidgetLanguage) -> String {
+        switch id {
+        case "local": language.text("This Mac", "本机")
+        case "all": language.text("All hosts", "所有主机")
+        default: String(id.dropFirst("remote:".count))
+        }
+    }
+}
+
+struct WidgetHosts: EntityQuery {
+    func entities(for identifiers: [String]) async throws -> [WidgetHostEntity] {
+        identifiers.filter { $0 == "local" || $0 == "all" || $0.hasPrefix("remote:") }.map(WidgetHostEntity.init(id:))
+    }
+
+    func suggestedEntities() async throws -> [WidgetHostEntity] {
+        [.local, .all] + (WidgetSnapshotReader.read()?.remoteHosts ?? []).map { WidgetHostEntity(id: "remote:" + $0) }
+    }
+
+    func defaultResult() async -> WidgetHostEntity? { .local }
+}
+
 enum WidgetMaterial: String, AppEnum {
     case app, standard, glass
     static let typeDisplayRepresentation: TypeDisplayRepresentation = "Material"
@@ -94,6 +131,7 @@ enum WidgetMaterial: String, AppEnum {
 protocol WidgetOptions: WidgetConfigurationIntent {
     var period: WidgetPeriod { get }
     var provider: WidgetProviderEntity? { get }
+    var host: WidgetHostEntity? { get }
     var accent: WidgetAccent { get }
     var appearance: WidgetAppearance { get }
     var material: WidgetMaterial { get }
@@ -101,10 +139,11 @@ protocol WidgetOptions: WidgetConfigurationIntent {
 
 struct UsageConfiguration: WidgetOptions {
     static let title: LocalizedStringResource = "Token usage"
-    static let description: IntentDescription = "Choose the date range, CLI, and appearance."
+    static let description: IntentDescription = "Choose the date range, CLI, host, and appearance."
 
     @Parameter(title: "Period", default: .week) var period: WidgetPeriod
     @Parameter(title: "CLI") var provider: WidgetProviderEntity?
+    @Parameter(title: "Host") var host: WidgetHostEntity?
     @Parameter(title: "Accent", default: .blue) var accent: WidgetAccent
     @Parameter(title: "Theme", default: .system) var appearance: WidgetAppearance
     @Parameter(title: "Material", default: .app) var material: WidgetMaterial
@@ -112,10 +151,11 @@ struct UsageConfiguration: WidgetOptions {
 
 struct ActivityConfiguration: WidgetOptions {
     static let title: LocalizedStringResource = "Activity calendar"
-    static let description: IntentDescription = "Choose the calendar range, CLI, and appearance."
+    static let description: IntentDescription = "Choose the calendar range, CLI, host, and appearance."
 
     @Parameter(title: "Period", default: .halfYear) var period: WidgetPeriod
     @Parameter(title: "CLI") var provider: WidgetProviderEntity?
+    @Parameter(title: "Host") var host: WidgetHostEntity?
     @Parameter(title: "Accent", default: .blue) var accent: WidgetAccent
     @Parameter(title: "Theme", default: .system) var appearance: WidgetAppearance
     @Parameter(title: "Material", default: .app) var material: WidgetMaterial
@@ -123,10 +163,11 @@ struct ActivityConfiguration: WidgetOptions {
 
 struct QuotaConfiguration: WidgetOptions {
     static let title: LocalizedStringResource = "Plan quota"
-    static let description: IntentDescription = "Choose the CLI and appearance for reported account quotas."
+    static let description: IntentDescription = "Choose the CLI, host, and appearance for reported account quotas."
 
     var period: WidgetPeriod { .week }
     @Parameter(title: "CLI") var provider: WidgetProviderEntity?
+    @Parameter(title: "Host") var host: WidgetHostEntity?
     @Parameter(title: "Accent", default: .blue) var accent: WidgetAccent
     @Parameter(title: "Theme", default: .system) var appearance: WidgetAppearance
     @Parameter(title: "Material", default: .app) var material: WidgetMaterial

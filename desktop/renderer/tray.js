@@ -1,5 +1,6 @@
 import { providerMark } from './analytics.js'
 import { button, element as e, empty, number, panel, picker, quotaWindows, reorderList } from './dom.js'
+import { hostAccountPicker, hostLabel, hostOrigin, hostPicker, refreshHostView, selectedHostViews } from './host-ui.js'
 
 function compact(value, locale) {
   return Number.isFinite(value) ? new Intl.NumberFormat(locale, { notation: 'compact', maximumFractionDigits: 1 }).format(value) : '—'
@@ -38,8 +39,20 @@ function renderPlans(ctx) {
   const providers = new Map((ctx.data.providers || []).map(item => [item.id, item.name]))
   const name = id => providers.get(id) || id
   const quotas = ctx.data.planQuota?.length ? ctx.data.planQuota : ctx.data.quotas || []
-  let rows = quotas.filter(row => row.windows?.length && enabled(row.provider))
-  if (codex.length && !rows.some(row => row.provider === 'codex')) {
+  const origin = hostOrigin(ctx, 'menuPlans')
+  const scoped = ctx.data.menuAccounts
+  const known = scoped?.filter(row => row.status?.windows?.length && row.quotaEnabled &&
+    (menu.visibleProviders == null || menu.visibleProviders.includes(row.provider))) || []
+  const grouped = new Map()
+  for (const row of known) {
+    if (!grouped.has(row.provider)) grouped.set(row.provider, [])
+    grouped.get(row.provider).push(row)
+  }
+  let rows = scoped ? Array.from(grouped.values(), accounts => {
+    const account = accounts.find(item => item.isSelected) || accounts[0]
+    return { ...account.status, origin: account.origin }
+  }) : quotas.filter(row => row.windows?.length && enabled(row.provider))
+  if (!scoped && codex.length && !rows.some(row => row.provider === 'codex')) {
     const account = codex.find(item => item.isSelected) || codex[0]
     rows.push({ ...account.status, provider: 'codex' })
   }
@@ -64,17 +77,28 @@ function renderPlans(ctx) {
         e('div', { class: 'provider-head' }, providerMark(row.provider, { monochrome: ctx.settings.logoStyle === 'monochrome' }), e('strong', {}, title),
           row.planName && e('span', { class: 'muted' }, row.planName)),
         e('span', { class: 'muted' }, open ? '‹' : '›')),
+      origin !== 'local' && row.origin && e('small', { class: 'muted' }, hostLabel(row.origin, t)),
       menu.density === 'detailed' ? quotaWindows(row, t, ctx.language) : span(row, ctx)),
       (menu.order || 'configured') === 'configured' && e('button', {
         class: 'button quiet icon-only', draggable: true, 'data-drag': 'true', 'aria-label': t('Drag to reorder', '拖动以排序')
       }, '≡'))
   }))
-  if (!rows.length) entries.append(empty(t('No tracked plan quotas yet.', '暂无已追踪的套餐配额。')))
+  if (!rows.length) {
+    entries.append(empty(t('No tracked plan quotas yet.', '暂无已追踪的套餐配额。')))
+    for (const view of selectedHostViews(ctx, 'menuPlans')) {
+      if (view.origin !== 'local' && !view.reading) entries.append(e('small', { class: 'muted' },
+        hostLabel(view.origin, t) + ' · ' + t('Host readings unavailable', '主机数据不可用')))
+    }
+  }
   if ((menu.order || 'configured') === 'configured') {
     reorderList(entries, ids => ctx.perform(() => ctx.patch({ menuBarOptions: { customOrder: ids } })))
   }
   if (!detail) return entries
   const details = panel(name(detail.provider),
+    scoped ? grouped.get(detail.provider).map(account => e('section', { class: 'stack' },
+      origin !== 'local' && e('small', { class: 'muted' }, hostLabel(account.origin, t)),
+      grouped.get(detail.provider).length > 1 && e('strong', {}, account.label || name(account.provider)),
+      quotaWindows(account.status, t, ctx.language), hostAccountPicker(ctx, account))) :
     detail.provider === 'codex' && codex.length > 1 ? codex.map(account => e('section', { class: 'stack' },
       e('strong', {}, account.label), quotaWindows(account.status, t, ctx.language)))
       : quotaWindows(detail, t, ctx.language),
@@ -189,6 +213,7 @@ export function renderTray(root, ctx) {
   const t = ctx.t
   const prefs = ctx.settings.menuBarOptions || {}
   const tab = prefs.showPlanQuota === false ? 'tokens' : prefs.menuTab || 'plans'
+  const planOrigin = hostOrigin(ctx, 'menuPlans')
   const setTab = value => {
     if (value === 'tokens') ctx.command('trayWidth', 'compact').catch(ctx.error)
     ctx.perform(() => ctx.patch({ menuBarOptions: { menuTab: value } }))
@@ -196,13 +221,15 @@ export function renderTray(root, ctx) {
   root.replaceChildren(e('div', { class: 'tray-content' },
     e('header', { class: 'tray-header' }, e('h1', {}, tab === 'plans' ? t('Account quotas', '账户配额') : t('Token usage', 'Token 用量')),
       e('div', { class: 'form-actions' },
-        button('↻', () => ctx.perform(() => ctx.request('refresh', { kind: 'all' })), 'quiet icon-only',
+        button('↻', () => ctx.perform(() => tab === 'plans' && planOrigin !== 'local' ? refreshHostView(ctx, 'menuPlans')
+          : ctx.request('refresh', { kind: 'all' })), 'quiet icon-only',
           { 'aria-label': t('Refresh', '刷新'), disabled: ctx.syncing }),
         button('⚙', () => ctx.command('show', 'settings'), 'quiet icon-only', { 'aria-label': t('Settings', '设置') }))),
     prefs.showPlanQuota !== false && e('div', { class: 'segmented' }, [['plans', t('Plans', '套餐')], ['tokens', t('Tokens', '用量')]].map(([id, label]) =>
       button(label, () => setTab(id), '', { 'aria-pressed': tab === id ? 'true' : 'false' }))),
     tab === 'plans' ? [
       e('div', { class: 'control-row' },
+        hostPicker(ctx, 'menuPlans'),
         picker(t('Quota sort', '配额排序'), prefs.order || 'configured', [['configured', t('Custom', '自定义')], ['mostUsed', t('Most used', '已用最多')],
           ['nearestReset', t('Next reset', '最早重置')], ['name', t('Name', '名称')]],
         value => ctx.perform(() => ctx.patch({ menuBarOptions: { order: value } }))),

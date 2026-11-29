@@ -62,6 +62,75 @@ def secret(value):
     return None
 
 
+def account_identity_key(login=None, account_id=None):
+    email = secret(login)
+    if email and len(email) <= 254 and re.fullmatch(r"[^\s@]+@[^\s@]+", email):
+        identity = "login:" + email.lower()
+    else:
+        account_id = secret(account_id)
+        if not account_id or not re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", account_id):
+            return None
+        identity = "id:" + account_id.lower()
+    return sha256(identity.encode("utf-8")).hexdigest()
+
+
+def hosted_token_claims(value):
+    token = secret(value)
+    if not token or not re.fullmatch(r"[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+", token):
+        return {}
+    payload = token.split(".")[1]
+    try:
+        claims = obj(json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4))))
+    except (ValueError, UnicodeError, binascii.Error):
+        return {}
+    expiry = number(claims.get("exp"))
+    return {} if expiry is not None and expiry <= time.time() else claims
+
+
+def hosted_account_identity(provider, env):
+    if env.get("TOKEN_USAGE_PROFILE_AUTHENTICATION") not in (None, "", "native"):
+        return None, None
+    home = Path(env.get("USERPROFILE" if os.name == "nt" else "HOME") or Path.home())
+    if provider == "claude":
+        folder = Path(env.get("CLAUDE_CONFIG_DIR") or home / ".claude").expanduser()
+        identity = obj(optional_object(folder / ".claude.json").get("oauthAccount"))
+        if not identity and not env.get("TOKEN_USAGE_PROFILE_AUTHENTICATION"):
+            identity = obj(optional_object(home / ".claude.json").get("oauthAccount"))
+        return account_identity_key(identity.get("emailAddress"), identity.get("accountUuid")), secret(identity.get("displayName"))
+    if provider == "codex":
+        folder = Path(env.get("CODEX_HOME") or home / ".codex").expanduser()
+        tokens = obj(optional_object(folder / "auth.json").get("tokens"))
+        if identity := hosted_token_claims(tokens.get("id_token")):
+            email = secret(identity.get("email"))
+            label = email[0] + "•••@•••" if email and email[0].isalnum() else None
+            return account_identity_key(email if identity.get("email_verified") is not False else None, tokens.get("account_id")), label
+    if provider == "cursor" and not env.get("CURSOR_USAGE_COOKIE"):
+        configs = (Path(env.get("CURSOR_CONFIG_DIR") or home / ".cursor"),
+                   Path(env.get("XDG_CONFIG_HOME") or home / ".config") / "cursor")
+        for folder in configs:
+            auth = optional_object(folder / "auth.json")
+            if hosted_token_claims(auth.get("accessToken") or auth.get("access_token")).get("sub"):
+                email = secret(auth.get("email"))
+                return account_identity_key(email), email
+        database = cursor_ide_directory(env) / "state.vscdb"
+        if database.is_file():
+            try:
+                with closing(sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True, timeout=.3)) as connection:
+                    rows = dict(connection.execute("SELECT key, substr(value, 1, 24001) FROM ItemTable "
+                                                   "WHERE key IN ('cursorAuth/accessToken', 'cursorAuth/cachedEmail')"))
+                token = rows.get("cursorAuth/accessToken")
+                if isinstance(token, bytes):
+                    token = token.decode("utf-8", "replace")
+                if isinstance(token, str) and (token.startswith("cursor-safe-storage:") or hosted_token_claims(token).get("sub")):
+                    email = rows.get("cursorAuth/cachedEmail")
+                    if isinstance(email, bytes):
+                        email = email.decode("utf-8", "replace")
+                    return account_identity_key(email), secret(email)
+            except (OSError, ValueError, sqlite3.Error):
+                pass
+    return None, None
+
+
 def cookie_header(value, name):
     value = secret(value)
     if value and value.lower().startswith("cookie:"):

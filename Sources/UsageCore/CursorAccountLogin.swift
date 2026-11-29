@@ -146,6 +146,9 @@ enum CursorAccountLogin {
     }
 
     static func visibleSignIn(home: URL, environment: [String: String]) -> (signedIn: Bool, name: String?) {
+        if CodingPlanQuotaProbe.cookieHeader(environment["CURSOR_USAGE_COOKIE"], requiring: sessionCookie) != nil {
+            return (true, nil)
+        }
         let context = ScanContext(home: home, environment: environment)
         let configs = [context.directory(".cursor", environment: "CURSOR_CONFIG_DIR"),
                        context.directory(".config", environment: "XDG_CONFIG_HOME").appending(path: "cursor")]
@@ -161,9 +164,6 @@ enum CursorAccountLogin {
         if let token = desktop.storedToken {
             if token.hasPrefix(safeStoragePrefix) { return (true, desktop.email) }
             if case .active = parseToken(token, plan: desktop.plan) { return (true, desktop.email) }
-        }
-        if CodingPlanQuotaProbe.cookieHeader(environment["CURSOR_USAGE_COOKIE"], requiring: sessionCookie) != nil {
-            return (true, nil)
         }
         return (false, nil)
     }

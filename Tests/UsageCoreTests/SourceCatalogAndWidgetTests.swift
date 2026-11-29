@@ -1,6 +1,7 @@
 import Foundation
 import Testing
 @testable import UsageCore
+import WidgetData
 
 @Test func sourceChoicesKeepDetectionAndManualPathsIndependent() throws {
     var settings = AppSettings()
@@ -95,7 +96,7 @@ import Testing
     #expect(reading.status[.qoder] == nil)
 }
 
-@Test func widgetSnapshotKeepsOnlyLocalAggregatesAndTrackedQuota() throws {
+@Test func widgetSnapshotKeepsHostScopedAggregatesAndTrackedQuota() throws {
     var snapshot = UsageSnapshot()
     var calendar = Calendar(identifier: .gregorian)
     calendar.timeZone = .gmt
@@ -113,16 +114,51 @@ import Testing
     ], checkedAt: now, message: "sensitive-diagnostic", planName: "Plus")]
     try snapshot.settings.setQuotaAccountAlias("Personal", for: .codex, profileID: nil)
     let widget = snapshot.widgetSnapshot(now: now, calendar: calendar)
-    #expect(widget.days.map(\.total) == [5])
-    #expect(widget.days.map(\.conversationCount) == [1])
-    #expect(widget.models.map(\.model) == ["measured-model"])
+    #expect(widget.remoteHosts == ["remote-test"])
+    #expect(widget.days.filter { UsageWidgetSnapshot.includes($0.origin, in: "local") }.map(\.total) == [5])
+    #expect(widget.days.filter { UsageWidgetSnapshot.includes($0.origin, in: "remote:remote-test") }.map(\.total) == [900])
+    #expect(widget.days.filter { UsageWidgetSnapshot.includes($0.origin, in: "all") }.compactMap(\.total).reduce(0, +) == 905)
+    #expect(widget.days.map(\.conversationCount) == [1, 1])
+    #expect(widget.models.map(\.model) == ["measured-model", "remote-model"])
     #expect(widget.accounts.first?.windows.first?.remainingPercent == 75)
     #expect(widget.accounts.first?.accountName == nil)
     let encoded = String(decoding: try JSONEncoder().encode(widget), as: UTF8.self)
     #expect(!encoded.contains("sensitive"))
-    #expect(!encoded.contains("remote"))
+    #expect(!encoded.contains("remote-identity"))
+    #expect(!encoded.contains("remote-event"))
     #expect(!encoded.contains("outside-window"))
     #expect(!encoded.contains("Personal"))
+}
+
+@Test func widgetQuotaUsesPreferredHostWhileKeepingIndividualHostWindows() throws {
+    func account(_ used: Double) -> AccountStatus {
+        AccountStatus(provider: .cursor, executablePath: nil,
+                      windows: [QuotaWindow(name: "Plan", usedPercent: used, resetsAt: nil)], checkedAt: nil, message: nil)
+    }
+    var snapshot = UsageSnapshot()
+    let digest = HostAccountIdentity.digest("widget@example.com")
+    snapshot.accounts = [account(10)]
+    snapshot.accountIdentities[.cursor] = [
+        UsageAccountIdentity(provider: .cursor, profileID: nil, isSelected: true, profileName: nil,
+                             loginName: "widget@example.com", hostIdentity: digest),
+    ]
+    snapshot.settings.remoteHosts = [try RemoteHost(destination: "box")]
+    snapshot.remoteHostSettings["box"] = RemoteHostSettings(
+        sources: [:], polling: [:], accounts: [RemoteAccountReading(status: account(30), identityKey: digest)], checkedAt: nil
+    )
+
+    let initial = snapshot.widgetSnapshot()
+    #expect(initial.quotaAccounts(for: "all").map(\.origin) == [nil])
+    #expect(initial.quotaAccounts(for: "local").first?.windows.first?.usedPercent == 10)
+    #expect(initial.quotaAccounts(for: "remote:box").first?.windows.first?.usedPercent == 30)
+
+    let key = try #require(HostAccountIdentity.key(digest, provider: .cursor))
+    snapshot.settings.setPreferredHost(.remote("box"), for: key)
+    let widget = snapshot.widgetSnapshot()
+    let restored = try JSONDecoder().decode(UsageWidgetSnapshot.self, from: JSONEncoder().encode(widget))
+    #expect(restored.quotaAccounts(for: "all").map(\.origin) == ["box"])
+    #expect(restored.quotaAccounts(for: "all").first?.windows.first?.usedPercent == 30)
+    #expect(restored.quotaAccounts(for: "remote:offline").isEmpty)
 }
 
 @Test func widgetPlanNamesFollowMultipleAccountsAndAliases() throws {

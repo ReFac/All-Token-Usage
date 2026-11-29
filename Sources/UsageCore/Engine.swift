@@ -8,6 +8,8 @@ public actor UsageEngine {
     private var overrideContexts: [Provider: (String, ScanContext)] = [:]
     private var usageAt: [Provider: Date] = [:]
     private var accountAt: [Provider: Date] = [:]
+    private var remoteUsageAt: [String: [Provider: Date]] = [:]
+    private var hostSettingsAt: [String: Date] = [:]
     private var profileContexts: [String: ScanContext] = [:]
     private var lastInstallationCheck: Date?
     private var history: (revision: DiskStore.FileRevision, records: [UsageRecord])?
@@ -32,6 +34,8 @@ public actor UsageEngine {
         var cursorImportedUsage: CursorAccountUsage?
         var cursorAccountUsageMessage: String?
         var remoteStatus: [String: String] = [:]
+        var hostSettings: [String: RemoteHostSettings]?
+        var hostSettingsStatus: [String: String]?
         var scannedAt: Date?
     }
 
@@ -77,6 +81,15 @@ public actor UsageEngine {
             }
             if SourceCatalog.quotaProviders.contains(provider), let interval = intervals.quotaSeconds {
                 nextPoll = min(nextPoll, (accountAt[provider] ?? now).addingTimeInterval(Double(interval)))
+            }
+        }
+        for host in snapshot.settings.remoteHosts.map(\.destination) {
+            let observed = snapshot.remoteHostSettings[host]
+            nextPoll = min(nextPoll, (hostSettingsAt[host] ?? now).addingTimeInterval(Self.metadataInterval(observed)))
+            for provider in Provider.usageProviders where !snapshot.isSourceRemoved(provider, origin: host) {
+                if let interval = snapshot.polling(for: provider, on: .remote(host)).usageSeconds {
+                    nextPoll = min(nextPoll, (remoteUsageAt[host]?[provider] ?? now).addingTimeInterval(Double(interval)))
+                }
             }
         }
         return snapshot
@@ -144,6 +157,9 @@ public actor UsageEngine {
         snapshot.remoteStatus = observed.remoteStatus.filter { key, _ in
             snapshot.settings.remoteHosts.contains { $0.destination == key }
         }
+        let configured = Set(snapshot.settings.remoteHosts.map(\.destination))
+        snapshot.remoteHostSettings = (observed.hostSettings ?? [:]).filter { configured.contains($0.key) }
+        snapshot.remoteHostSettingsErrors = (observed.hostSettingsStatus ?? [:]).filter { configured.contains($0.key) }
         snapshot.scannedAt = observed.scannedAt
         loadedRevisions = revisions
         return snapshot
@@ -207,11 +223,14 @@ public actor UsageEngine {
     public func tick(
         force: Bool = false, provider: Provider? = nil, fetch: CheckKind = .all,
         allowCursorKeychainPrompt: Bool = false, checkPricing: Bool = true,
+        origin: UsageOrigin = .all,
         onStart: (@MainActor @Sendable () -> Void)? = nil
     ) async throws -> UsageSnapshot {
         let settings = try store.read("settings.json", default: AppSettings())
         let now = Date()
-        let all = (provider.map { [$0] } ?? Provider.allCases).filter { settings.sourcePreference(for: $0).mode != .removed }
+        let requested = provider.map { [$0] } ?? Provider.allCases
+        let scansLocal = origin.includes(nil)
+        let all = scansLocal ? requested.filter { settings.sourcePreference(for: $0).mode != .removed } : []
         activeHooks = SourceCatalog.hookProviders.filter {
             settings.sourcePreference(for: $0).mode != .removed && settings.polling(for: $0).usageSeconds != nil
         }
@@ -224,9 +243,23 @@ public actor UsageEngine {
         }
         for provider in usage { usageAt[provider] = now }
         for provider in quotas { accountAt[provider] = now }
-        if !usage.isEmpty || !quotas.isEmpty { await onStart?() }
+        let observedHosts = try store.read("observations.json", default: Observations()).hostSettings ?? [:]
+        let remotePlans: [RemotePlan] = settings.remoteHosts.filter { origin.includes($0.destination) }.compactMap { host in
+            let key = host.destination
+            let observed = observedHosts[key]
+            let usage = fetch == .quota ? [] : requested.filter {
+                let polling = observed?.polling[$0.rawValue] ?? PollingSettings()
+                return Provider.usageProviders.contains($0) && observed?.sources[$0.rawValue]?.preference.mode != .removed
+                    && (force || Self.due(remoteUsageAt[key]?[$0], interval: polling.usageSeconds, now: now))
+            }
+            for provider in usage { remoteUsageAt[key, default: [:]][provider] = now }
+            let metadataDue = fetch != .usage
+                && (force || now.timeIntervalSince(hostSettingsAt[key] ?? .distantPast) >= Self.metadataInterval(observed))
+            if metadataDue { hostSettingsAt[key] = now }
+            return usage.isEmpty && !metadataDue ? nil : RemotePlan(host: host, providers: usage, readsMetadata: metadataDue)
+        }
+        if !usage.isEmpty || !quotas.isEmpty || !remotePlans.isEmpty { await onStart?() }
 
-        let hosts = settings.remoteHosts
         let home = paths.home
         let environment = context.environment
         let accountSelections = Dictionary(uniqueKeysWithValues: quotas.map { provider in
@@ -250,7 +283,7 @@ public actor UsageEngine {
         )
         async let codexAccountResults = quotas.contains(.codex) ? checkCodexAccounts(checkedAt: now) : []
         async let remoteResults = Self.readRemote(
-            hosts, providers: usage, sshConfig: environment["TOKEN_USAGE_SSH_CONFIG"]
+            remotePlans, sshConfig: environment["TOKEN_USAGE_SSH_CONFIG"]
         )
 
         var incoming: [UsageRecord] = []
@@ -259,7 +292,7 @@ public actor UsageEngine {
         let builtIn: Set<Provider> = [.codex, .claude, .antigravity, .grok, .cursor, .opencode, .zcode, .kimi]
         let extendedUsage = usage.filter { !builtIn.contains($0) }
         var installOnly: [Provider] = []
-        if provider == nil, fetch != .quota, lastInstallationCheck.map({ now.timeIntervalSince($0) >= 900 }) ?? true {
+        if scansLocal, provider == nil, fetch != .quota, lastInstallationCheck.map({ now.timeIntervalSince($0) >= 900 }) ?? true {
             installOnly = all.filter { !builtIn.contains($0) && !extendedUsage.contains($0) && Provider.usageProviders.contains($0) }
             lastInstallationCheck = now
         }
@@ -301,7 +334,8 @@ public actor UsageEngine {
             )
             if let cursorReading { incoming += cursorReading.records }
         }
-        let remote = await remoteResults
+        let hostUpdates = await remoteResults
+        let remote = hostUpdates.flatMap(\.scans)
         var remoteErrors: [String: [String]] = [:]
         for result in remote {
             incoming += result.records
@@ -310,7 +344,7 @@ public actor UsageEngine {
             }
         }
         if !incoming.isEmpty { _ = try merge(incoming) }
-        if !usage.isEmpty || !fetched.isEmpty || !codex.isEmpty || !installOnly.isEmpty {
+        if !usage.isEmpty || !fetched.isEmpty || !codex.isEmpty || !installOnly.isEmpty || !hostUpdates.isEmpty {
             _ = try store.mutate("observations.json", default: Observations()) { observations in
                 if !codex.isEmpty {
                     let activeIDs = Set(((try? AccountProfiles.list(.codex, paths: paths)) ?? []).map(\.id) + ["default"])
@@ -365,7 +399,8 @@ public actor UsageEngine {
                 for host in Set(remote.map(\.host)) {
                     observations.remoteStatus[host] = remoteErrors[host]?.sorted().joined(separator: "\n") ?? "Connected"
                 }
-                if !usage.isEmpty {
+                Self.saveRemoteMetadata(hostUpdates, in: &observations)
+                if !usage.isEmpty || !remote.isEmpty {
                     observations.scannedAt = max(observations.scannedAt ?? .distantPast, now)
                 }
             }
@@ -373,7 +408,7 @@ public actor UsageEngine {
 
         let existing = try store.read("prices.json", default: PricingCatalog())
         let refreshAfter = max(priceAttemptAt ?? .distantPast, existing.lastAttemptAt ?? .distantPast)
-        if checkPricing && settings.refreshPricesAutomatically && provider == nil && fetch == .all
+        if scansLocal && checkPricing && settings.refreshPricesAutomatically && provider == nil && fetch == .all
             && now.timeIntervalSince(refreshAfter) >= 86_400 {
             if usage.isEmpty && quotas.isEmpty { await onStart?() }
             return try await refreshPricing()
@@ -382,6 +417,21 @@ public actor UsageEngine {
     }
 
     public enum CheckKind: Sendable { case all, usage, quota }
+
+    /// Refresh the selected SSH host settings independently of any local account or usage collector.
+    public func refreshHostSettings(origin: UsageOrigin = .all) async throws -> UsageSnapshot {
+        let settings = try loadSettings()
+        let hosts = settings.remoteHosts.filter { origin.includes($0.destination) }
+        guard !hosts.isEmpty else { return try load() }
+        let now = Date()
+        for host in hosts { hostSettingsAt[host.destination] = now }
+        let plans = hosts.map { RemotePlan(host: $0, providers: [], readsMetadata: true) }
+        let updated = await Self.readRemote(plans, sshConfig: context.environment["TOKEN_USAGE_SSH_CONFIG"])
+        _ = try store.mutate("observations.json", default: Observations()) {
+            Self.saveRemoteMetadata(updated, in: &$0)
+        }
+        return try load()
+    }
 
     public func prepareCodexReset(profileID: String?) async throws -> CodexResetReview {
         let profile = try codexProfile(profileID)
@@ -542,16 +592,50 @@ public actor UsageEngine {
         }
     }
 
-    private static func readRemote(
-        _ hosts: [RemoteHost], providers: [Provider], sshConfig: String?
-    ) async -> [RemoteScanResult] {
-        guard !hosts.isEmpty, !providers.isEmpty else { return [] }
-        return await withTaskGroup(of: [RemoteScanResult].self, returning: [RemoteScanResult].self) { group in
-            for host in hosts {
-                group.addTask { await RemoteUsage.fetch(host, providers: providers, sshConfig: sshConfig) }
+    private struct RemotePlan: Sendable {
+        let host: RemoteHost
+        let providers: [Provider]
+        let readsMetadata: Bool
+    }
+
+    private static func metadataInterval(_ settings: RemoteHostSettings?) -> TimeInterval {
+        let remote = settings?.polling.compactMap { key, value -> Int? in
+            guard let provider = Provider(rawValue: key), SourceCatalog.quotaProviders.contains(provider),
+                  settings?.sources[key]?.preference.mode != .removed, let interval = value.quotaSeconds,
+                  PollingSettings.allowedSeconds.contains(interval) else { return nil }
+            return interval
+        }.min()
+        return Double(min(remote ?? PollingSettings.defaultIntervalSeconds, PollingSettings.defaultIntervalSeconds))
+    }
+
+    private static func saveRemoteMetadata(_ results: [RemoteHostUpdate], in observations: inout Observations) {
+        for result in results {
+            guard let metadata = result.metadata else { continue }
+            switch metadata {
+            case .reading(let settings):
+                var cache = observations.hostSettings ?? [:]
+                if (cache[result.host]?.checkedAt ?? .distantPast) <= (settings.checkedAt ?? .distantPast) {
+                    cache[result.host] = settings
+                    observations.hostSettings = cache
+                }
+                observations.hostSettingsStatus?.removeValue(forKey: result.host)
+            case .unavailable(let message):
+                var errors = observations.hostSettingsStatus ?? [:]
+                errors[result.host] = message
+                observations.hostSettingsStatus = errors
             }
-            var results: [RemoteScanResult] = []
-            for await result in group { results += result }
+        }
+    }
+
+    private static func readRemote(_ plans: [RemotePlan], sshConfig: String?) async -> [RemoteHostUpdate] {
+        return await withTaskGroup(of: RemoteHostUpdate.self, returning: [RemoteHostUpdate].self) { group in
+            for plan in plans {
+                group.addTask {
+                    await RemoteUsage.fetch(plan.host, providers: plan.providers, readMetadata: plan.readsMetadata, sshConfig: sshConfig)
+                }
+            }
+            var results: [RemoteHostUpdate] = []
+            for await result in group { results.append(result) }
             return results
         }
     }

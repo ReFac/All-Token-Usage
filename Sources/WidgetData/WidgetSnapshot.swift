@@ -12,9 +12,10 @@ public struct UsageWidgetDay: Codable, Equatable, Sendable {
     public let totalEvents: Int
     public let cost: Double?
     public let pricedEvents: Int
+    public let origin: String?
 
     public init(day: Date, provider: String, total: Int64?, input: Int64?, output: Int64?, events: Int,
-                conversationCount: Int, totalEvents: Int, cost: Double?, pricedEvents: Int) {
+                conversationCount: Int, totalEvents: Int, cost: Double?, pricedEvents: Int, origin: String? = nil) {
         self.day = day
         self.provider = provider
         self.total = total
@@ -25,6 +26,7 @@ public struct UsageWidgetDay: Codable, Equatable, Sendable {
         self.totalEvents = totalEvents
         self.cost = cost
         self.pricedEvents = pricedEvents
+        self.origin = origin
     }
 }
 
@@ -37,9 +39,10 @@ public struct UsageWidgetModelDay: Codable, Equatable, Sendable {
     public let totalEvents: Int
     public let cost: Double?
     public let pricedEvents: Int
+    public let origin: String?
 
     public init(day: Date, provider: String, model: String?, total: Int64?, events: Int, totalEvents: Int,
-                cost: Double?, pricedEvents: Int) {
+                cost: Double?, pricedEvents: Int, origin: String? = nil) {
         self.day = day
         self.provider = provider
         self.model = model
@@ -48,6 +51,7 @@ public struct UsageWidgetModelDay: Codable, Equatable, Sendable {
         self.totalEvents = totalEvents
         self.cost = cost
         self.pricedEvents = pricedEvents
+        self.origin = origin
     }
 }
 
@@ -77,13 +81,16 @@ public struct UsageWidgetAccount: Codable, Equatable, Sendable {
     public let accountName: String?
     public let windows: [UsageWidgetWindow]
     public let checkedAt: Date?
+    public let origin: String?
 
-    public init(provider: String, planName: String?, windows: [UsageWidgetWindow], checkedAt: Date?, accountName: String? = nil) {
+    public init(provider: String, planName: String?, windows: [UsageWidgetWindow], checkedAt: Date?, accountName: String? = nil,
+                origin: String? = nil) {
         self.provider = provider
         self.planName = planName
         self.accountName = accountName
         self.windows = windows
         self.checkedAt = checkedAt
+        self.origin = origin
     }
 }
 
@@ -96,9 +103,12 @@ public struct UsageWidgetSnapshot: Codable, Equatable, Sendable {
     public let days: [UsageWidgetDay]
     public let models: [UsageWidgetModelDay]
     public let accounts: [UsageWidgetAccount]
+    public let remoteHosts: [String]?
+    public let quotaScopes: [String: [UsageWidgetAccount]]?
 
     public init(generatedAt: Date, days: [UsageWidgetDay], models: [UsageWidgetModelDay], accounts: [UsageWidgetAccount],
-                glass: Bool? = nil, darkAppearance: Bool? = nil, language: String? = nil) {
+                glass: Bool? = nil, darkAppearance: Bool? = nil, language: String? = nil,
+                remoteHosts: [String]? = nil, quotaScopes: [String: [UsageWidgetAccount]]? = nil) {
         self.glass = glass
         self.darkAppearance = darkAppearance
         self.language = language
@@ -106,6 +116,17 @@ public struct UsageWidgetSnapshot: Codable, Equatable, Sendable {
         self.days = days
         self.models = models
         self.accounts = accounts
+        self.remoteHosts = remoteHosts
+        self.quotaScopes = quotaScopes
+    }
+
+    public func quotaAccounts(for scope: String) -> [UsageWidgetAccount] {
+        if scope == "local" { return accounts }
+        return quotaScopes?[scope] ?? (scope == "all" ? accounts : [])
+    }
+
+    public static func includes(_ origin: String?, in scope: String) -> Bool {
+        scope == "all" || (origin.map { "remote:" + $0 } ?? "local") == scope
     }
 
     public static func storageDirectory(home: URL? = nil, bundle: Bundle = .main) -> URL {

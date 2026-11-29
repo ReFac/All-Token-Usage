@@ -6,8 +6,15 @@ public struct QuotaMenuAccount: Identifiable, Sendable {
     public let profileID: String?
     public let label: String?
     public let canRename: Bool
+    public let host: UsageOrigin
+    public let availableHosts: [UsageOrigin]
+    public let identityKey: String?
+    public let isSelected: Bool
 
-    public var id: String { status.provider.rawValue + ":" + (codex?.id ?? profileID ?? "") }
+    public var id: String {
+        let localID = status.provider.rawValue + ":" + (codex?.id ?? profileID ?? "")
+        return host == .local ? localID : host.storageValue + ":" + localID
+    }
 }
 
 public struct QuotaMenuGroup: Identifiable, Sendable {
@@ -15,44 +22,41 @@ public struct QuotaMenuGroup: Identifiable, Sendable {
     public let rows: [QuotaMenuAccount]
 
     public var id: Provider { provider }
-    public var preferred: QuotaMenuAccount? { rows.first { $0.codex?.isSelected == true } ?? rows.first }
+    public var preferred: QuotaMenuAccount? { rows.first(where: \.isSelected) ?? rows.first }
 }
 
 public enum QuotaMenuData {
-    public static func rows(for provider: Provider, snapshot: UsageSnapshot, settings: AppSettings) -> [QuotaMenuAccount] {
-        func row(status: AccountStatus, profileID: String?, codex: CodexAccountQuota? = nil) -> QuotaMenuAccount {
-            let identity = snapshot.accountIdentity(for: provider, profileID: profileID)
-            let showsName = snapshot.showsAccountNames(for: provider) && identity != nil
-            return QuotaMenuAccount(
-                status: status, codex: codex, profileID: profileID,
-                label: showsName ? identity?.name(settings: settings, language: settings.language) : nil,
-                canRename: showsName
-            )
-        }
-        if provider == .codex {
-            let checked = snapshot.codexAccounts.filter { !$0.status.windows.isEmpty }
-            if !checked.isEmpty {
-                return checked.map { row(status: $0.status, profileID: $0.profileID, codex: $0) }
-            }
-        }
-        guard let status = snapshot.accounts.first(where: { $0.provider == provider && !$0.windows.isEmpty }) else { return [] }
-        return [row(status: status, profileID: snapshot.activeAccountProfiles[provider]?.id)]
+    private static func row(_ entry: HostedAccount) -> QuotaMenuAccount {
+        QuotaMenuAccount(status: entry.status, codex: entry.codex, profileID: entry.profileID,
+                         label: entry.label, canRename: entry.canRename && entry.label != nil,
+                         host: entry.host, availableHosts: entry.availableHosts, identityKey: entry.identityKey,
+                         isSelected: entry.isSelected)
     }
 
-    public static func trackedGroups(snapshot: UsageSnapshot, settings: AppSettings) -> [QuotaMenuGroup] {
-        settings.orderedProviders.compactMap { provider in
-            guard settings.sourcePreference(for: provider).mode != .removed, settings.polling(for: provider).quotaSeconds != nil
-            else { return nil }
-            let eligible = rows(for: provider, snapshot: snapshot, settings: settings)
-            return eligible.isEmpty ? nil : QuotaMenuGroup(provider: provider, rows: eligible)
+    public static func rows(
+        for provider: Provider, snapshot: UsageSnapshot, settings: AppSettings, origin: UsageOrigin = .local
+    ) -> [QuotaMenuAccount] {
+        snapshot.hostedAccounts(for: origin, settings: settings, filtersQuota: true, requiresPolling: false)
+            .filter { $0.provider == provider }.map(row)
+    }
+
+    public static func trackedGroups(
+        snapshot: UsageSnapshot, settings: AppSettings, origin: UsageOrigin = .local
+    ) -> [QuotaMenuGroup] {
+        let rows = snapshot.hostedAccounts(for: origin, settings: settings, filtersQuota: true, requiresPolling: true)
+        let grouped = Dictionary(grouping: rows, by: \.provider)
+        return settings.orderedProviders.compactMap { provider in
+            grouped[provider].map { QuotaMenuGroup(provider: provider, rows: $0.map(row)) }
         }
     }
 
-    public static func groups(snapshot: UsageSnapshot, settings preferences: AppSettings, now: Date) -> [QuotaMenuGroup] {
+    public static func groups(
+        snapshot: UsageSnapshot, settings preferences: AppSettings, now: Date, origin: UsageOrigin = .local
+    ) -> [QuotaMenuGroup] {
         let settings = preferences.menuBar
         guard settings.showsPlanQuota else { return [] }
         let permitted = settings.visibleProviders.map(Set.init)
-        let groups = trackedGroups(snapshot: snapshot, settings: preferences).filter {
+        let groups = trackedGroups(snapshot: snapshot, settings: preferences, origin: origin).filter {
             permitted?.contains($0.provider) ?? true
         }
         let order = Dictionary(uniqueKeysWithValues: preferences.orderedMenuBarProviders.enumerated().map { ($1, $0) })

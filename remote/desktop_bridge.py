@@ -1,6 +1,7 @@
 """Private desktop protocol backed by the same data and collectors as the portable CLI."""
 
 import contextlib
+from concurrent.futures import ThreadPoolExecutor
 import datetime as dt
 import io
 import json
@@ -207,6 +208,19 @@ def settings_patch(edit, patch):
             edit[key] = id_list(value, usage.PROVIDERS, "provider order")
         elif key == "claudeSwitchPreference":
             edit[key] = enum_value(value, ("ask", "nextLaunch"), "Claude Code account switching")
+        elif key in ("hostViewOrigins", "quotaAccountHostPreferences"):
+            current = dict(edit.get(key) or {})
+            configured = {"remote:" + item["destination"] for item in edit.get("remoteHosts", [])}
+            for field, item in object_value(value, key).items():
+                origin = origin_value(item)
+                if origin.startswith("remote:") and origin not in configured:
+                    raise ValueError("Choose a configured SSH host.")
+                if key == "hostViewOrigins":
+                    enum_value(field, ("settings", "menuPlans", "widgets"), "host selection surface")
+                elif origin == "all" or not re.fullmatch(r"[a-z0-9-]+:[0-9a-f]{64}", field):
+                    raise ValueError("Choose a configured host for this account.")
+                current[field] = origin
+            edit[key] = current
         elif key == "polling":
             polling = edit.setdefault("polling", {})
             for provider, fields in object_value(value, "polling").items():
@@ -310,6 +324,7 @@ class DesktopBridge:
         self.session_cache_results = []
         self.tray_cache = None
         self.tray_report_cache = None
+        self.local_host_cache = None
         self.reviews = {}
 
     def revision(self, filename):
@@ -363,7 +378,7 @@ class DesktopBridge:
             raise ValueError("Invalid desktop operation.")
         operations = {"snapshot": self.snapshot, "conversations": self.conversations, "refresh": self.refresh,
                       "settings": self.settings, "sources": self.sources, "accounts": self.accounts,
-                      "quota": self.quota, "ssh": self.ssh, "pricing": self.pricing,
+                      "quota": self.quota, "ssh": self.ssh, "pricing": self.pricing, "hostSettings": self.host_settings,
                       "transfer": self.transfer, "reset": self.reset, "cursor": self.cursor, "tray": self.tray}
         if method not in operations:
             raise ValueError("Unknown desktop operation.")
@@ -406,6 +421,11 @@ class DesktopBridge:
         sources = self.source_rows(state, config, order)
         hosts = [{"destination": item["destination"], "status": state["remoteStatus"].get(item["destination"])}
                  for item in config["remoteHosts"]]
+        wants_host_settings = bool_value(params.get("hostViews", False), "include host settings")
+        menu_origin = (config.get("hostViewOrigins") or {}).get("menuPlans", "local")
+        host_views = self.host_views(state, config, sources, cursor_credentials) if wants_host_settings or menu_origin != "local" else []
+        management_accounts = self.host_accounts(host_views, config, (config.get("hostViewOrigins") or {}).get("settings", "local"))
+        menu_accounts = self.host_accounts(host_views, config, menu_origin)
         codex_accounts = self.codex_accounts()
         return {
             "revision": str(hash(tuple(self.revision(name) for name in
@@ -425,15 +445,17 @@ class DesktopBridge:
                           for provider in order],
             "planQuota": usage.plan_allowance(config, quotas) if not origin.startswith("remote:") else [],
             "sources": sources, "hosts": hosts, "profiles": self.profiles(),
+            "hostViews": host_views if wants_host_settings else [], "hostedAccounts": management_accounts,
+            "menuAccounts": menu_accounts,
             "codexAccounts": codex_accounts,
-            "trayLabel": self.tray_label(config, catalog, quota_rows, codex_accounts),
+            "trayLabel": self.tray_label(config, catalog, quota_rows, codex_accounts, menu_accounts),
             "scannedAt": usage.read_storage_date(state.get("scannedAt")),
             "cursorUsage": self.cursor_report(cursor_report),
             "cursorImportedUsage": self.cursor_report(state.get("cursorImportedUsage")),
             "cursorMessage": cursor_message,
         }
 
-    def tray_label(self, config, catalog, quotas, codex_accounts):
+    def tray_label(self, config, catalog, quotas, codex_accounts, menu_accounts):
         menu = {**usage.MENU_DEFAULTS, **(config.get("menuBarOptions") or {})}
         label = menu["label"]
         if label in ("tokensToday", "spendToday", "spendTotal"):
@@ -471,6 +493,18 @@ class DesktopBridge:
             return f"{100 - percent if remaining else percent:g}%"
 
         for provider in order:
+            if menu_accounts is not None:
+                matches = [(row, portion(row["status"]["windows"])) for row in menu_accounts
+                           if row["provider"] == provider and row["quotaEnabled"]]
+                matches = [(row, value) for row, value in matches if value is not None]
+                if not matches or names is not None and provider not in names:
+                    continue
+                if len(matches) > 1 and menu.get("showMultipleAccountLabels"):
+                    return " · ".join(f"{row.get('label') or row['origin'].removeprefix('remote:')} {value}"
+                                      for row, value in matches[:2])
+                row, value = next((item for item in matches if item[0].get("isSelected")), matches[0])
+                host = " · " + row["origin"][7:] if row["origin"].startswith("remote:") else ""
+                return f"{usage.NAMES[provider]} {value}{host}"
             limits = quotas.get(provider)
             if not limits or names is not None and provider not in names or not usage.polling_for(config, provider).get("quotaSeconds"):
                 continue
@@ -550,8 +584,8 @@ class DesktopBridge:
 
     def source_rows(self, state, config, order):
         options = config.get("sourceOptions") or {}
-        providers_seen = {row["provider"] for row in self.records()}
-        providers_seen.update(row["provider"] for row in state.get("inventory") or [])
+        providers_seen = {row["provider"] for row in self.records() if not row.get("origin")}
+        providers_seen.update(row["provider"] for row in state.get("inventory") or [] if not row.get("origin"))
         for key, row in state["sources"].items():
             if row.get("detected") or row.get("files") or row.get("events"):
                 providers_seen.add(key)
@@ -563,6 +597,105 @@ class DesktopBridge:
                  "supportsHooks": name in usage.extended_hooks.PROVIDERS,
                  "polling": usage.polling_for(config, name)}
                 for name in order]
+
+    def host_settings(self, params):
+        origin = origin_value(params.get("origin", "all"))
+        if origin == "local":
+            return {}
+        hosts = [item["destination"] for item in self.store.settings()["remoteHosts"]
+                 if origin in ("all", "remote:" + item["destination"])]
+        if origin != "all" and not hosts:
+            raise ValueError("Choose a configured SSH host.")
+        refresh = bool_value(params.get("refresh", False), "refresh host quotas")
+        previous = self.store.observations()
+        age = (dt.datetime.now(dt.timezone.utc) - usage.REFERENCE).total_seconds()
+        if not refresh:
+            readings = previous.get("hostSettings") or {}
+            hosts = [host for host in hosts if not readings.get(host)
+                     or age - (readings[host].get("checkedAt") or 0) >= 60]
+        if not hosts:
+            return {}
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            results = dict(zip(hosts, pool.map(lambda host: usage.fetch_host_settings(host, refresh), hosts)))
+        def save(state):
+            current = {item["destination"] for item in self.store.settings()["remoteHosts"]}
+            readings = state.setdefault("hostSettings", {})
+            statuses = state.setdefault("hostSettingsStatus", {})
+            for host, (reading, status) in results.items():
+                if host not in current:
+                    continue
+                statuses[host] = status
+                if reading is not None:
+                    readings[host] = reading
+        self.store.mutate("observations.json", {}, save)
+        return {host: status for host, (_, status) in results.items()}
+
+    def host_views(self, state, config, sources, cursor_credentials):
+        key = (*[self.revision(name) for name in ("usage.json", "observations.json", "settings.json", "accounts.json")],
+               cursor_credentials[1])
+        if self.local_host_cache and self.local_host_cache[0] == key:
+            local = self.local_host_cache[1]
+        else:
+            local = usage.host_settings(self.store, state=state, cursor_credentials=cursor_credentials,
+                                        local_sources={row["provider"]: row for row in sources})
+            self.local_host_cache = key, local
+        readings = state.get("hostSettings") or {}
+        statuses = state.get("hostSettingsStatus") or {}
+        inferred = {}
+        for row in self.records():
+            if row.get("origin"):
+                counters = inferred.setdefault(row["origin"], {})
+                counters[row["provider"]] = counters.get(row["provider"], 0) + 1
+        for row in state.get("inventory") or []:
+            if row.get("origin"):
+                inferred.setdefault(row["origin"], {}).setdefault(row["provider"], 0)
+        views = [{"origin": "local", "reading": local}]
+        for entry in config["remoteHosts"]:
+            host = entry["destination"]
+            reading = readings.get(host)
+            evidence = inferred.get(host, {})
+            inferred_sources = {}
+            for provider, count in evidence.items():
+                prior = (reading or {}).get("sources", {}).get(provider, {})
+                inferred_sources[provider] = {"files": 0, "failures": 0,
+                                              "preference": {"mode": "automatic"},
+                                              **prior, "provider": provider, "detected": True,
+                                              "events": max(prior.get("events", 0), count)}
+            views.append({"origin": "remote:" + host, "reading": reading, "error": statuses.get(host),
+                          "sources": {**(reading or {}).get("sources", {}), **inferred_sources}})
+        return views
+
+    @staticmethod
+    def host_accounts(host_views, config, origin):
+        if not host_views:
+            return None
+        selected = [view for view in host_views if origin in ("all", view["origin"])]
+        if not selected:
+            selected = host_views[:1]
+        groups = {}
+        preferences = config.get("quotaAccountHostPreferences") or {}
+        for view in selected:
+            reading = view["reading"] or {}
+            for index, account in enumerate(reading.get("accounts", [])):
+                provider = account["provider"]
+                bucket = (provider + ":" + account["identityKey"] if account.get("identityKey")
+                          else f"{view['origin']}:{provider}:{index}")
+                polling = (reading.get("polling") or {}).get(provider, {})
+                status = account["status"]
+                ui_windows = [{**window, "resetsAt": usage.read_storage_date(window.get("resetsAt"))}
+                              for window in status["windows"]]
+                groups.setdefault(bucket, []).append({
+                    **account, "id": bucket, "origin": view["origin"], "status": {**status, "windows": ui_windows},
+                    "quotaEnabled": polling.get("quotaSeconds", usage.DEFAULT_POLLING_SECONDS) is not None,
+                })
+        accounts = []
+        for key, group in groups.items():
+            hosts = list(dict.fromkeys(row["origin"] for row in group))
+            origin = preferences.get(key) if preferences.get(key) in hosts else hosts[0]
+            copies = [row for row in group if row["origin"] == origin]
+            chosen = next((row for row in copies if row["isSelected"]), copies[0])
+            accounts.append({**chosen, "availableHosts": hosts})
+        return accounts
 
     def conversations(self, params):
         config = self.store.settings()

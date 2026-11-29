@@ -44,8 +44,7 @@ public struct MenuTokenAnalytics: Sendable {
         var weeklyRecords: [UsageRecord] = []
         var monthlyRecords: [UsageRecord] = []
 
-        let removed = Set(Provider.allCases.filter { snapshot.settings.sourcePreference(for: $0).mode == .removed })
-        for row in snapshot.records where origin.includes(row) && !removed.contains(row.provider) {
+        for row in snapshot.records where origin.includes(row) && !snapshot.isSourceRemoved(row.provider, origin: row.origin) {
             let tokens = row.tokens.resolvedTotal
             byRange[.total, default: [:]][row.model, default: MeasuredCount()].append(tokens)
             guard let time = row.timestamp, time <= now else { continue }

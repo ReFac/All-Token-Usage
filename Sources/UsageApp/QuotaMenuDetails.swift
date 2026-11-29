@@ -124,6 +124,7 @@ private struct QuotaFlyoutContent: View {
     let reset: (() -> Void)?
     let activate: (() -> Void)?
     let rename: (() -> Void)?
+    let chooseHost: ((UsageOrigin) -> Void)?
     @Environment(\.appPalette) private var palette
 
     var body: some View {
@@ -142,7 +143,8 @@ private struct QuotaFlyoutContent: View {
                     } else {
                         Text(title).font(.headline).lineLimit(1)
                     }
-                    let detail = [row.label == nil ? nil : account.provider.name, account.planName]
+                    let detail = [row.label == nil ? nil : account.provider.name, account.planName,
+                                  chooseHost == nil && row.host != .local ? row.host.title(language) : nil]
                         .compactMap { $0 }.filter { !$0.isEmpty }
                     if !detail.isEmpty {
                         Text(detail.joined(separator: " · ")).font(.caption).foregroundStyle(.secondary).lineLimit(1)
@@ -157,6 +159,9 @@ private struct QuotaFlyoutContent: View {
             Divider()
             ScrollView {
                 VStack(alignment: .leading, spacing: 10) {
+                    if let chooseHost {
+                        QuotaAccountHostPicker(row: row, language: language, select: chooseHost)
+                    }
                     ForEach(Array(account.windows.enumerated()), id: \.offset) { _, window in
                         QuotaPeriodRow(quota: window, provider: account.provider, language: language,
                                        measure: measure, now: now, showsLimit: true)
@@ -214,7 +219,8 @@ final class QuotaFlyout {
     func show(
         at view: NSView, account: QuotaMenuAccount, language: AppLanguage, measure: MenuBarMeasure, now: Date,
         colorScheme: ColorScheme, logoStyle: ProviderLogoStyle, surface: SurfaceAppearance = .standard, close: @escaping () -> Void,
-        reset: (() -> Void)?, activate: (() -> Void)?, rename: (() -> Void)?
+        reset: (() -> Void)?, activate: (() -> Void)?, rename: (() -> Void)?,
+        chooseHost: ((UsageOrigin) -> Void)?
     ) {
         guard let parent = view.window, let screen = parent.screen ?? NSScreen.main else { return }
         if anchor !== view {
@@ -224,10 +230,11 @@ final class QuotaFlyout {
         }
         let visible = screen.visibleFrame
         let extra = (account.codex?.availableCredits == nil ? 0 : 55) + (activate == nil ? 0 : 38)
+            + (chooseHost == nil ? 0 : 34)
         let height = min(420, visible.height, CGFloat(82 + 72 * account.status.windows.count + extra))
         let size = NSSize(width: min(286, visible.width), height: height)
         let body = QuotaFlyoutContent(row: account, language: language, measure: measure, now: now, size: size,
-                                      close: close, reset: reset, activate: activate, rename: rename)
+                                      close: close, reset: reset, activate: activate, rename: rename, chooseHost: chooseHost)
             .environment(\.providerLogoStyle, logoStyle)
             .environment(\.usageSurfaceStyle, surface)
             .environment(\.colorScheme, colorScheme)
@@ -320,6 +327,22 @@ final class QuotaFlyout {
             }
             ancestor = current.superview
         }
+    }
+}
+
+struct QuotaAccountHostPicker: View {
+    let row: QuotaMenuAccount
+    let language: AppLanguage
+    let select: (UsageOrigin) -> Void
+
+    var body: some View {
+        Picker(language.text("Quota host", "配额主机"), selection: Binding(get: { row.host }, set: { select($0) })) {
+            ForEach(row.availableHosts, id: \.self) { origin in
+                Text(origin.title(language)).tag(origin)
+            }
+        }
+        .font(.caption)
+        .controlSize(.small)
     }
 }
 

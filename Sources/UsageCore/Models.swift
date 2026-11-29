@@ -265,6 +265,8 @@ public struct UsageSnapshot: Sendable {
     public var accountIdentities: [Provider: [UsageAccountIdentity]] = [:]
     public var activeAccountProfiles: [Provider: AccountProfile] = [:]
     public var remoteStatus: [String: String] = [:]
+    public var remoteHostSettings: [String: RemoteHostSettings] = [:]
+    public var remoteHostSettingsErrors: [String: String] = [:]
 
     public init() {}
 
@@ -275,6 +277,7 @@ public struct UsageSnapshot: Sendable {
     public var lastSyncedAt: Date? {
         var dates = accounts.compactMap(\.checkedAt)
         dates += codexAccounts.compactMap(\.status.checkedAt)
+        dates += remoteHostSettings.values.compactMap(\.checkedAt)
         dates += pricing.sources.compactMap(\.fetchedAt)
         if let scannedAt { dates.append(scannedAt) }
         return dates.max()

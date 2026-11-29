@@ -19,7 +19,7 @@ const iconPath = packaged ? join(process.resourcesPath, 'icons', 'icon.png') : j
 const collector = new CollectorWorker(packaged)
 const monitor = new CollectorWorker(packaged)
 const pages = new Set(['overview', 'conversations', 'models', 'sources', 'accounts', 'settings', 'remote', 'pricing'])
-const operations = new Set(['snapshot', 'refresh', 'settings', 'sources', 'conversations', 'accounts', 'quota', 'ssh', 'pricing', 'transfer', 'reset', 'cursor', 'tray'])
+const operations = new Set(['snapshot', 'refresh', 'settings', 'sources', 'conversations', 'accounts', 'quota', 'ssh', 'pricing', 'transfer', 'reset', 'cursor', 'tray', 'hostSettings'])
 const selectedFiles = new Map()
 const hostPattern = /^(?:[A-Za-z0-9_.-]+@)?(?:[A-Za-z0-9][A-Za-z0-9_.-]*|\[[0-9a-fA-F:]+\])$/
 let dashboard
@@ -335,6 +335,11 @@ function installHandlers() {
       throw new Error('Unknown collector request.')
     }
     if (method === 'refresh') return refresh(params)
+    if (method === 'hostSettings') {
+      const result = await monitor.request(method, params, 240_000)
+      if (Object.keys(result).length) emit('data')
+      return result
+    }
     if (method === 'transfer') {
       const bucket = selectedFiles.get(event.sender.id)
       if (!['import', 'export'].includes(params.action) || !bucket?.[params.action] || bucket[params.action] !== params.path) {

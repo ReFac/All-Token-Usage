@@ -3,6 +3,7 @@ import UsageCore
 
 struct DashboardQuotaPanel: View {
     let model: UsageAppModel
+    let origin: UsageOrigin
     let accounts: [QuotaMenuAccount]
     @Binding var measure: MenuBarMeasure
     private var language: AppLanguage { model.language }
@@ -11,7 +12,7 @@ struct DashboardQuotaPanel: View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
                 Text(language.text("Coding plan quota", "编程套餐配额")).font(.headline)
-                Text(language.text("This Mac", "本机")).font(.caption).foregroundStyle(.secondary)
+                Text(origin.title(language)).font(.caption).foregroundStyle(.secondary)
                 Spacer()
                 if !accounts.isEmpty {
                     Picker(language.text("Quota highlight", "配额高亮"), selection: $measure) {
@@ -49,10 +50,18 @@ struct DashboardQuotaPanel: View {
                             Text(name).font(.caption)
                         }
                     }
+                    if origin == .all && row.availableHosts.count < 2 {
+                        Text(row.host.title(language)).font(.caption2).foregroundStyle(.secondary)
+                    }
                 }
                 Spacer(minLength: 0)
                 if let plan = account.planName {
                     Text(plan).font(.caption).foregroundStyle(.secondary).lineLimit(1).help(plan)
+                }
+            }
+            if origin == .all, row.availableHosts.count > 1, let key = row.identityKey {
+                QuotaAccountHostPicker(row: row, language: language) { selected in
+                    model.chooseQuotaAccountHost(key: key, origin: selected)
                 }
             }
             ForEach(Array(account.windows.enumerated()), id: \.offset) { _, quota in

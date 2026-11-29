@@ -53,7 +53,7 @@ struct UsageWidgetView: View {
             }
         }
         .environment(\.colorScheme, surfaceScheme)
-        .widgetURL(layout.deepLink(provider: entry.provider))
+        .widgetURL(layout.deepLink(provider: entry.provider, host: entry.host))
     }
 
     private var header: some View {
@@ -64,15 +64,17 @@ struct UsageWidgetView: View {
         case .models: (l.text("Top models", "模型排行"), "chart.bar.doc.horizontal")
         case .quota: (l.text("Plan quota", "套餐配额"), "gauge.with.dots.needle.50percent")
         }
+        let scope = entry.host.id == WidgetHostEntity.local.id ? nil : entry.host.title(l)
         return HStack(spacing: 5) {
             Image(systemName: parts.1)
                 .foregroundStyle(palette.accent)
                 .widgetAccentable()
                 .accessibilityHidden(true)
             Text(parts.0).fontWeight(.semibold).lineLimit(1).layoutPriority(1)
-            if !compact {
+            if !compact || scope != nil {
                 Spacer(minLength: 2)
-                Text(providerTitle).foregroundStyle(palette.secondary).lineLimit(1)
+                let details = [compact ? nil : providerTitle, scope].compactMap { $0 }.joined(separator: " · ")
+                Text(details).foregroundStyle(palette.secondary).lineLimit(1)
             }
         }
         .font(.system(size: compact ? 12 : 13, weight: .medium))
@@ -227,7 +229,8 @@ struct UsageWidgetView: View {
         let percent = value.formatted(.percent.precision(.fractionLength(0...1)).locale(l.locale))
         let label = quotaName(window.name)
         let owner = account.accountName ?? (entry.provider == nil ? widgetProviderName(account.provider) : nil)
-        let title = owner.map { $0 + " · " + label } ?? label
+        let host = entry.host.id == "all" ? account.origin : nil
+        let title = [owner, label].compactMap { $0 }.joined(separator: " · ")
         return VStack(alignment: .leading, spacing: 3) {
             HStack(spacing: 4) {
                 Text(verbatim: title).lineLimit(1).layoutPriority(1)
@@ -236,8 +239,11 @@ struct UsageWidgetView: View {
                     .monospacedDigit().fixedSize().foregroundStyle(palette.secondary)
             }
             allowanceBar(value: value, color: color).frame(height: 4)
-            if expanded || !compact || window.resetsAt != nil {
+            if host != nil || expanded || !compact || window.resetsAt != nil {
                 HStack(spacing: 3) {
+                    if let host {
+                        Text(host).lineLimit(1)
+                    }
                     if let amount = window.remainingAmount, !compact {
                         Text(quotaAmount(amount, unit: window.unit)).lineLimit(1)
                     }

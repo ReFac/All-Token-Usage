@@ -8,54 +8,82 @@ struct RemoteScanResult: Sendable {
     var error: String?
 }
 
+struct RemoteHostUpdate: Sendable {
+    enum Metadata: Sendable {
+        case reading(RemoteHostSettings)
+        case unavailable(String)
+    }
+
+    let host: String
+    let scans: [RemoteScanResult]
+    let metadata: Metadata?
+}
+
 enum RemoteUsage {
     static func fetch(
-        _ host: RemoteHost, providers: [Provider], sshConfig: String?
-    ) async -> [RemoteScanResult] {
-        guard !providers.isEmpty else { return [] }
-        // Revalidate a destination read from disk before passing it as a process argument.
-        guard let remote = try? RemoteHost(destination: host.destination) else {
-            return providers.map { RemoteScanResult(host: host.destination, provider: $0, error: "Invalid SSH destination") }
-        }
-        let configuration: [String]
-        let runner: RemoteCommand
+        _ host: RemoteHost, providers: [Provider], readMetadata: Bool, sshConfig: String?
+    ) async -> RemoteHostUpdate {
         do {
-            configuration = try Self.configuration(sshConfig)
+            // Revalidate a destination read from disk before passing it as a process argument.
+            let remote = try RemoteHost(destination: host.destination)
+            let configuration = try Self.configuration(sshConfig)
+            let runner: RemoteCommand
             if let payload = RemotePayload.load() {
                 runner = try await prepare(host: remote, configuration: configuration, payload: payload)
             } else {
                 runner = RemoteCommand(prefix: ["token-usage-agent"])
             }
-        } catch {
-            return providers.map {
-                RemoteScanResult(host: remote.destination, provider: $0, error: error.localizedDescription)
+            let transport: Transport = { command in
+                try await connect(host: remote, configuration: configuration, command: command, timeout: 90)
             }
+            async let scans = readings(host: remote.destination, providers: providers, runner: runner, transport: transport)
+            async let metadata = readMetadata ? fetchMetadata(runner: runner, transport: transport) : nil
+            return await RemoteHostUpdate(host: remote.destination, scans: scans, metadata: metadata)
+        } catch {
+            let scans = providers.map { RemoteScanResult(host: host.destination, provider: $0, error: error.localizedDescription) }
+            return RemoteHostUpdate(host: host.destination, scans: scans, metadata: readMetadata ? .unavailable(error.localizedDescription) : nil)
         }
-        let transport: Transport = { command in
-            try await connect(host: remote, configuration: configuration, command: command, timeout: 90)
+    }
+
+    static func fetchMetadata(runner: RemoteCommand, transport: @escaping Transport) async -> RemoteHostUpdate.Metadata {
+        do {
+            let response = try await transport(runner.prefix + ["metadata", "--refresh"])
+            guard response.status == 0 else {
+                return .unavailable("The SSH collector could not provide host settings.")
+            }
+            let settings = try JSONDecoder().decode(RemoteHostSettings.self, from: response.output)
+            return .reading(settings)
+        } catch {
+            return .unavailable("The SSH collector could not provide host settings.")
         }
-        if providers.count == 1, let provider = providers.first {
-            return [await reading(host: remote.destination, provider: provider, runner: runner, transport: transport)]
-        }
-        async let inventory = providers.contains(.cursor) ? fetchInventory(host: remote.destination, runner: runner, transport: transport) : nil
+    }
+
+    private static func readings(
+        host: String, providers: [Provider], runner: RemoteCommand, transport: @escaping Transport
+    ) async -> [RemoteScanResult] {
+        guard !providers.isEmpty else { return [] }
         do {
             let result = try await transport(runner.prefix + ["batch"] + providers.map(\.rawValue))
+            if result.status == 2, providers.count == 1, let provider = providers.first {
+                // Older server collectors only support a single-source scan.
+                return [await reading(host: host, provider: provider, runner: runner, transport: transport)]
+            }
             guard result.status == 0, let rows = try JSONSerialization.jsonObject(with: result.output) as? [String: [String: Any]] else {
                 throw UsageError.operation("The remote collector could not return the requested sources.")
             }
-            let metadata = await inventory
+            let metadata = providers.contains(.cursor) ? await fetchInventory(host: host, runner: runner, transport: transport) : nil
             return providers.map { id in
-                var reading = RemoteScanResult(host: remote.destination, provider: id)
+                var reading = RemoteScanResult(host: host, provider: id)
                 if let entry = rows[id.rawValue], let array = entry["records"] as? [[String: Any]],
                    let events = try? Interchange.decode(JSONSerialization.data(withJSONObject: array)) {
-                    reading.records = events.filter { $0.provider == id }.map { $0.withMetadata(origin: remote.destination) }
+                    reading.records = events.filter { $0.provider == id }.map { $0.withMetadata(origin: host) }
                     if (entry["failures"] as? Int ?? 0) > 0 { reading.error = "Some sources could not be read." }
                 } else { reading.error = "Invalid remote source data." }
                 if id == .cursor { reading.inventory = metadata }
                 return reading
             }
         } catch {
-            return providers.map { RemoteScanResult(host: remote.destination, provider: $0, error: error.localizedDescription) }
+            return providers.map { RemoteScanResult(host: host, provider: $0, error: error.localizedDescription) }
         }
     }
 

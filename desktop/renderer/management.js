@@ -57,33 +57,39 @@ async function selectSource(ctx, source) {
     provider: source.provider, path: selected || '-' })
 }
 
-function sourceCard(ctx, source) {
+function sourceCard(ctx, source, view) {
   const t = ctx.t
+  const origin = view?.origin || 'local'
+  const remote = origin !== 'local'
   const removed = source.preference?.mode === 'removed'
-  const quota = ctx.data.quotas?.find(row => row.provider === source.provider)
+  const displayed = ctx.data.hostedAccounts?.filter(row => row.provider === source.provider && row.origin === origin)
+  const quota = displayed?.find(row => row.isSelected)?.status || displayed?.[0]?.status ||
+    (!remote && hostOrigin(ctx) === 'local' ? ctx.data.quotas?.find(row => row.provider === source.provider) : null)
   const controls = e('div', { class: 'form-actions' })
-  if (removed) {
+  if (!remote && removed) {
     controls.append(action(ctx, t('Restore', '恢复'), () =>
       ctx.request('sources', { action: 'restore', provider: source.provider })))
-  } else {
+  } else if (!remote) {
     controls.append(
       action(ctx, source.detected ? t('Source path', '来源路径') : t('Add manually', '手动添加'), () => selectSource(ctx, source)),
       action(ctx, t('Refresh', '刷新'), () => ctx.request('refresh', { provider: source.provider, kind: 'all' })),
       action(ctx, t('Remove', '移除'), () => ctx.request('sources', { action: 'remove', provider: source.provider }), 'quiet'))
   }
-  const grip = e('button', {
+  const grip = !remote && e('button', {
     class: 'button quiet icon-only', draggable: true, 'data-drag': 'true',
     title: t('Drag to reorder', '拖动以排序'), 'aria-label': t('Drag to reorder', '拖动以排序')
   }, '≡')
   return e('article', { class: 'panel source-card', 'data-sort-id': source.provider },
     e('header', { class: 'panel-header' }, providerTitle(source.provider, source.name, ctx.settings), grip),
+    remote && e('small', { class: 'muted' }, hostLabel(origin, t)),
     e('div', { class: 'quota-value' },
       e('span', { class: source.failures ? 'warning' : 'muted' }, sourceStatus(source, t)),
       e('span', { class: 'mono muted' }, number(source.events, ctx.language) + ' ' + t('events', '个事件'))),
-    (source.preference?.path || quota?.executablePath) && e('div', { class: 'source-path mono' }, source.preference?.path || quota.executablePath),
+    (source.preference?.path || source.executablePath || quota?.executablePath) &&
+      e('div', { class: 'source-path mono' }, source.preference?.path || source.executablePath || quota.executablePath),
     source.note && e('p', { class: 'muted' }, source.note),
-    controls,
-    !removed && (source.supportsHooks || source.provider === 'cursor') && e('details', {},
+    !remote && controls,
+    !remote && !removed && (source.supportsHooks || source.provider === 'cursor') && e('details', {},
       e('summary', {}, t('Usage capture', '用量采集')),
       e('div', { class: 'form-actions' }, ['status', 'enable', 'disable'].map((value, index) =>
         action(ctx, [t('Status', '状态'), t('Enable', '启用'), t('Disable', '关闭')][index], async () => {
@@ -92,17 +98,21 @@ function sourceCard(ctx, source) {
           })
           ctx.notify(result.message || result.status || (result.enabled ? t('Enabled', '已启用') : t('Disabled', '未启用')))
         })))),
-    source.provider === 'cursor' && !removed && e('div', { class: 'form-actions' },
+    !remote && source.provider === 'cursor' && !removed && e('div', { class: 'form-actions' },
       action(ctx, t('Import Cursor usage CSV…', '导入 Cursor 用量 CSV…'), () => ctx.transfer('import', 'cursor')),
       action(ctx, t('Refresh Cursor account usage', '刷新 Cursor 账户用量'), () => ctx.request('cursor', { action: 'refresh' }))),
     quota?.windows?.length ? quotaWindows(quota, t, ctx.language, ctx.settings.menuBarOptions?.measure)
-      : quota?.message && e('p', { class: 'muted' }, quota.message))
+      : remote ? e('p', { class: 'muted' }, t('Account details unavailable on', '此主机无法显示账户') + ' · ' + hostLabel(origin, t))
+        : quota?.message && e('p', { class: 'muted' }, quota.message),
+    (displayed || []).map(row => hostAccountPicker(ctx, row)))
 }
 
 function sourcesPage(ctx) {
   const t = ctx.t
   const rows = ctx.data.sources || []
-  const grid = e('div', { class: 'source-grid' })
+  const views = selectedHostViews(ctx)
+  const origin = hostOrigin(ctx)
+  const list = e('div', { class: 'stack' })
   const search = input(t('Search data sources', '搜索数据源'), ctx.ui.sourceSearch || '')
   search.classList.add('search')
   search.placeholder = t('Search sources', '搜索数据源')
@@ -110,23 +120,35 @@ function sourcesPage(ctx) {
   search.addEventListener('input', () => { ctx.update({ ui: { sourceSearch: search.value } }); render() })
   function render() {
     const query = search.value.trim().toLowerCase()
-    const shown = rows.filter(item => (showAll.checked || (item.preference?.mode !== 'removed' && (item.detected || item.preference?.mode === 'added'))) &&
-      (!query || (item.name + ' ' + item.provider).toLowerCase().includes(query)))
-    grid.replaceChildren(...shown.map(row => sourceCard(ctx, row)))
-    if (!shown.length) grid.append(empty(t('No matching sources. Show the catalog to add a source.', '没有符合条件的数据源，可打开完整目录手动添加。')))
+    const scopes = views.length ? views : origin === 'local' ? [{ origin }] : []
+    list.replaceChildren(...scopes.map(view => {
+      const local = view.origin === 'local'
+      const providers = new Map((ctx.data.providers || []).map(row => [row.id, row.name]))
+      const available = local ? rows : Object.values(view.sources || {}).map(row => ({
+        ...row, name: providers.get(row.provider) || row.provider
+      }))
+      const shown = available.filter(item => ((local && showAll.checked) ||
+        (item.preference?.mode !== 'removed' && (item.detected || item.preference?.mode === 'added'))) &&
+        (!query || (item.name + ' ' + item.provider).toLowerCase().includes(query)))
+      const grid = e('div', { class: 'source-grid' }, shown.map(row => sourceCard(ctx, row, view)))
+      if (!shown.length && (local || view.reading)) grid.append(empty(t('No matching sources.', '没有符合条件的数据源。')))
+      if (local) reorderList(grid, visible => {
+        const set = new Set(visible)
+        let index = 0
+        ctx.perform(() => ctx.patch({ providerOrder: rows.map(row => set.has(row.provider) ? visible[index++] : row.provider) }))
+      })
+      return e('section', { class: 'stack' },
+        origin === 'all' && e('h2', {}, hostLabel(view.origin, t)),
+        !local && hostNotice(ctx, view), grid)
+    }))
   }
-  reorderList(grid, visible => {
-    const set = new Set(visible)
-    const order = [...rows.map(row => row.provider)]
-    let index = 0
-    ctx.perform(() => ctx.patch({ providerOrder: order.map(id => set.has(id) ? visible[index++] : id) }))
-  })
   render()
   return [
     heading(t('Data sources', '数据源'), t('CLI detection, provider quotas and capture settings.', '管理 CLI 检测、账户配额和采集设置。'),
-      action(ctx, t('Refresh all', '全部刷新'), () => ctx.request('refresh', { kind: 'all' }))),
-    e('div', { class: 'control-row' }, search, e('label', { class: 'control-row' }, showAll, t('Show full catalog', '显示完整目录'))),
-    grid
+      action(ctx, t('Refresh all', '全部刷新'), () => origin === 'local' ? ctx.request('refresh', { kind: 'all' }) : refreshHostView(ctx))),
+    e('div', { class: 'control-row' }, hostPicker(ctx), search,
+      !origin.startsWith('remote:') && e('label', { class: 'control-row' }, showAll, t('Show full catalog', '显示完整目录'))),
+    list
   ]
 }
 
@@ -283,12 +305,47 @@ function accountCard(ctx, provider, profiles) {
 
 function accountsPage(ctx) {
   const t = ctx.t
+  const origin = hostOrigin(ctx)
   const search = input(t('Search accounts', '搜索账户'), ctx.ui.accountsSearch || '')
   search.classList.add('search')
   search.placeholder = t('Search accounts and providers', '搜索账户及服务商')
   const grid = e('div', { class: 'stack' })
+  const providers = new Map((ctx.data.providers || []).map(row => [row.id, row.name]))
+  const remoteViews = selectedHostViews(ctx).filter(row => row.origin !== 'local')
+  const hosted = ctx.data.hostedAccounts || []
   function render() {
     const needle = search.value.trim().toLowerCase()
+    if (origin !== 'local') {
+      const allRows = hosted.concat(remoteViews.flatMap(view => {
+        const reading = view.reading
+        const defined = new Set((reading?.accounts || []).map(row => row.provider))
+        return Object.values(view.sources || {}).filter(row =>
+          row.detected && row.preference?.mode !== 'removed' && !defined.has(row.provider)).map(row =>
+          ({ provider: row.provider, origin: view.origin, status: { windows: [] } }))
+      }))
+      const matches = allRows.filter(row => !needle ||
+        [providers.get(row.provider), row.provider, row.label, hostLabel(row.origin, t)].some(name => name?.toLowerCase().includes(needle)))
+      const counts = new Map()
+      for (const row of allRows.filter(row => row.identityKey || row.status.windows?.length)) {
+        counts.set(row.provider, (counts.get(row.provider) || 0) + 1)
+      }
+      const hostHeadings = remoteViews.map(view => {
+        const notice = hostNotice(ctx, view)
+        return notice && panel(hostLabel(view.origin, t), notice)
+      })
+      grid.replaceChildren(...hostHeadings.filter(Boolean), ...matches.map(row => {
+        const name = providers.get(row.provider) || row.provider
+        const host = hostLabel(row.origin, t)
+        return e('section', { class: 'panel stack' },
+          providerTitle(row.provider, name, ctx.settings),
+          e('small', { class: 'muted' }, host + (row.label && counts.get(row.provider) > 1 ? ' · ' + row.label : '')),
+          row.status.windows?.length ? quotaWindows(row.status, t, ctx.language, ctx.settings.menuBarOptions?.measure)
+            : e('p', { class: 'muted' }, row.status.message || t('Account details unavailable on this host.', '此主机无法显示账户详情。')),
+          hostAccountPicker(ctx, row))
+      }))
+      if (!matches.length && !hostHeadings.some(Boolean)) grid.append(empty(t('No matching accounts.', '没有符合条件的账户。')))
+      return
+    }
     const sections = []
     for (const provider of ctx.data.providers || []) {
       const profiles = (ctx.data.profiles?.profiles || []).filter(profile => profile.provider === provider.id)
@@ -307,14 +364,36 @@ function accountsPage(ctx) {
   }
   render()
   search.addEventListener('input', () => { ctx.update({ ui: { accountsSearch: search.value } }); render() })
-  return [heading(t('Manage accounts', '管理账户'), t('Switch providers and configure plan quotas.', '切换账户并配置套餐配额。')), search, grid]
+  return [heading(t('Manage accounts', '管理账户'), t('Switch providers and configure plan quotas.', '切换账户并配置套餐配额。'),
+    origin !== 'local' && action(ctx, t('Refresh host readings', '刷新主机数据'), () => refreshHostView(ctx))),
+    e('div', { class: 'control-row' }, hostPicker(ctx), search), grid]
 }
 
 function pollingPanel(ctx) {
   const t = ctx.t
   const available = ctx.data.providers || []
+  const origin = hostOrigin(ctx)
   const choice = picker(t('CLI', 'CLI'), ctx.ui.pollingProvider || 'all',
     [['all', t('All CLIs', '所有 CLI')], ...available.map(row => [row.id, row.name])])
+  if (origin !== 'local') {
+    choice.addEventListener('change', () => ctx.update({ ui: { pollingProvider: choice.value } }, true))
+    const names = new Map(available.map(row => [row.id, row.name]))
+    const details = selectedHostViews(ctx).map(view => {
+      const reading = view.reading
+      const choices = choice.value === 'all' ? Object.entries(reading?.polling || {}).filter(([id, fields]) =>
+        reading.sources?.[id]?.detected || reading.sources?.[id]?.preference?.mode === 'added' ||
+        fields.usageSeconds !== 900 || fields.quotaSeconds !== 900) : reading ? [[choice.value, reading.polling?.[choice.value] || {}]] : []
+      const minutes = seconds => seconds === null ? t('Off', '已关闭') : number((seconds ?? 900) / 60, ctx.language) + ' ' + t('min', '分钟')
+      return panel(hostLabel(view.origin, t), hostNotice(ctx, view), choices.map(([id, fields]) =>
+        e('div', { class: 'row' }, e('strong', {}, names.get(id) || id),
+          e('div', { class: 'stack' },
+            e('span', {}, t('Token usage', 'Token 用量') + ' · ' + minutes(fields.usageSeconds)),
+            e('span', {}, t('Account quotas', '账户配额') + ' · ' + minutes(fields.quotaSeconds))))),
+        reading && !choices.length && e('p', { class: 'muted' }, t('No detected or configured providers.', '没有已检测或已配置的服务商。')))
+    })
+    return panel(t('Polling intervals', '检测频率'), formRow(t('Host', '主机'), hostPicker(ctx)), formRow(t('CLI', 'CLI'), choice),
+      action(ctx, t('Refresh host readings', '刷新主机数据'), () => refreshHostView(ctx)), details)
+  }
   const usageField = input(t('Usage interval in minutes', '用量间隔（分钟）'))
   const quotaField = input(t('Quota interval in minutes', '配额间隔（分钟）'))
   const value = id => ctx.settings.polling?.[id] || {}
@@ -327,6 +406,7 @@ function pollingPanel(ctx) {
   choice.addEventListener('change', () => { ctx.update({ ui: { pollingProvider: choice.value } }); reset() })
   reset()
   return panel(t('Polling intervals', '检测频率'),
+    formRow(t('Host', '主机'), hostPicker(ctx)),
     formRow(t('CLI', 'CLI'), choice),
     formRow(t('Token usage · minutes', 'Token 用量 · 分钟'), usageField),
     formRow(t('Account quotas · minutes', '账户配额 · 分钟'), quotaField),
@@ -525,3 +605,4 @@ export function renderManagement(root, page, ctx) {
   const render = { sources: sourcesPage, accounts: accountsPage, settings: settingsPage, remote: remotePage, pricing: pricingPage }[page]
   root.replaceChildren(e('div', { class: 'page', 'data-page': page }, render(ctx)))
 }
+import { hostAccountPicker, hostLabel, hostNotice, hostOrigin, hostPicker, refreshHostView, selectedHostViews } from './host-ui.js'

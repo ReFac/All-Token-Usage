@@ -99,6 +99,7 @@ struct WidgetNavigation: Identifiable {
     let id = UUID()
     let provider: Provider?
     let quota: Bool
+    let origin: UsageOrigin
 }
 
 private actor WidgetPublisher {
@@ -110,6 +111,7 @@ private actor WidgetPublisher {
         publishedRevision = revision
         let next = snapshot.widgetSnapshot()
         guard next.days != previous?.days || next.models != previous?.models || next.accounts != previous?.accounts
+                || next.remoteHosts != previous?.remoteHosts || next.quotaScopes != previous?.quotaScopes
                 || next.glass != previous?.glass || next.darkAppearance != previous?.darkAppearance
                 || next.language != previous?.language else { return }
         do {
@@ -136,9 +138,11 @@ final class UsageAppModel {
 
     func openWidgetURL(_ url: URL) -> Bool {
         guard url.scheme == "clis-token-usage", let host = url.host, ["dashboard", "quota"].contains(host) else { return false }
-        let provider = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?
-            .first { $0.name == "provider" }?.value.flatMap(SourceCatalog.match)
-        widgetDestination = WidgetNavigation(provider: provider, quota: host == "quota")
+        let query = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
+        let provider = query.first { $0.name == "provider" }?.value.flatMap(SourceCatalog.match)
+        let origin = query.first { $0.name == "host" }?.value.flatMap(UsageOrigin.init(storageValue:)) ?? .local
+        if case .remote(let destination) = origin, (try? RemoteHost(destination: destination)) == nil { return false }
+        widgetDestination = WidgetNavigation(provider: provider, quota: host == "quota", origin: origin)
         page = .overview
         return true
     }
@@ -240,8 +244,8 @@ final class UsageAppModel {
         }
     }
 
-    func refresh(_ provider: Provider? = nil) {
-        runManualCheck(provider: provider, fetch: .all)
+    func refresh(_ provider: Provider? = nil, origin: UsageOrigin = .all) {
+        runManualCheck(provider: provider, fetch: .all, origin: origin)
     }
 
     func refreshQuota(_ provider: Provider) {
@@ -255,7 +259,25 @@ final class UsageAppModel {
     func refreshChecks(for provider: Provider? = nil, usage: Bool = true, quota: Bool = true) {
         guard usage || quota else { return }
         let fetch: UsageEngine.CheckKind = usage && quota ? .all : usage ? .usage : .quota
-        runManualCheck(provider: provider, fetch: fetch, reportInSettings: true)
+        runManualCheck(provider: provider, fetch: fetch, reportInSettings: true, origin: .local)
+    }
+
+    func refreshHostSettings(origin: UsageOrigin) {
+        guard !isRefreshing else { return }
+        isRefreshing = true
+        checkRefreshMessage = nil
+        Task {
+            defer { isRefreshing = false }
+            await automaticScan?.value
+            await settingsWrite?.value
+            let revision = settingsRevision
+            do {
+                let latest = try await engine.refreshHostSettings(origin: origin)
+                accept(latest, readingRevision: revision)
+            } catch {
+                checkRefreshMessage = language.text("Could not refresh host settings.", "无法刷新主机设置。")
+            }
+        }
     }
 
     func prepareCodexReset(profileID: String?) async throws -> CodexResetReview {
@@ -284,7 +306,7 @@ final class UsageAppModel {
     }
 
     private func runManualCheck(
-        provider: Provider?, fetch: UsageEngine.CheckKind, reportInSettings: Bool = false
+        provider: Provider?, fetch: UsageEngine.CheckKind, reportInSettings: Bool = false, origin: UsageOrigin = .all
     ) {
         guard !isRefreshing else { return }
         isRefreshing = true
@@ -296,7 +318,7 @@ final class UsageAppModel {
             do {
                 let revision = settingsRevision
                 accept(try await engine.tick(
-                    force: true, provider: provider, fetch: fetch, checkPricing: !reportInSettings
+                    force: true, provider: provider, fetch: fetch, checkPricing: !reportInSettings, origin: origin
                 ), readingRevision: revision)
                 if reportInSettings {
                     let title = provider.map { "\($0.name) · " } ?? ""
@@ -572,10 +594,55 @@ final class UsageAppModel {
         }
     }
 
+    var settingsHost: UsageOrigin {
+        get { settings.hostViewOrigin(for: "settings") }
+        set {
+            checkRefreshMessage = nil
+            modifySettings {
+                var selections = $0.hostViewOrigins ?? [:]
+                selections["settings"] = newValue
+                $0.hostViewOrigins = selections
+            }
+        }
+    }
+
+    var menuPlanHost: UsageOrigin {
+        get { settings.hostViewOrigin(for: "menuPlans") }
+        set {
+            modifySettings {
+                var selections = $0.hostViewOrigins ?? [:]
+                selections["menuPlans"] = newValue
+                $0.hostViewOrigins = selections
+            }
+        }
+    }
+
+    func chooseQuotaAccountHost(key: String, origin: UsageOrigin) {
+        modifySettings { $0.setPreferredHost(origin, for: key) }
+    }
+
+    var settingsHosts: [UsageOrigin] {
+        hostOptions(including: settingsHost)
+    }
+
+    var menuPlanHosts: [UsageOrigin] {
+        hostOptions(including: menuPlanHost)
+    }
+
     var menuTokenHosts: [UsageOrigin] {
-        var hosts = Set(snapshot.remoteOrigins)
-        if case .remote(let host) = settings.menuBar.tokenUsageHost { hosts.insert(host) }
+        hostOptions(including: settings.menuBar.tokenUsageHost, historical: true)
+    }
+
+    private func hostOptions(including selection: UsageOrigin, historical: Bool = false) -> [UsageOrigin] {
+        var hosts = Set(settings.remoteHosts.map(\.destination))
+        if historical { hosts.formUnion(snapshot.remoteOrigins) }
+        if case .remote(let host) = selection { hosts.insert(host) }
         return [.all, .local] + hosts.sorted().map(UsageOrigin.remote)
+    }
+
+    func isSourceRemoved(_ provider: Provider, origin: String?) -> Bool {
+        if origin == nil { return settings.sourcePreference(for: provider).mode == .removed }
+        return snapshot.isSourceRemoved(provider, origin: origin)
     }
 
     @ObservationIgnored private var cachedStatusCosts: [Bool: (revision: Int, day: Date, origin: UsageOrigin, cost: CostSummary)] = [:]
@@ -586,9 +653,9 @@ final class UsageAppModel {
         if let cached = cachedStatusCosts[allTime], cached.revision == tokenMenuRevision, cached.day == day, cached.origin == origin {
             return cached.cost
         }
-        let removed = Set(Provider.allCases.filter { settings.sourcePreference(for: $0).mode == .removed })
         let rows = snapshot.records.filter {
-            origin.includes($0) && !removed.contains($0.provider) && (allTime || $0.timestamp.map(calendar.isDateInToday) == true)
+            origin.includes($0) && !isSourceRemoved($0.provider, origin: $0.origin)
+                && (allTime || $0.timestamp.map(calendar.isDateInToday) == true)
         }
         let cost = UsageSummary(rows, pricing: snapshot.pricing).cost
         cachedStatusCosts[allTime] = (tokenMenuRevision, day, origin, cost)
@@ -661,6 +728,8 @@ private struct SettingsDelta: Sendable {
         if previous.menuBar.tokenUsageHost != next.menuBar.tokenUsageHost { current.menuBar.tokenUsageHost = next.menuBar.tokenUsageHost }
         if previous.modelUsageColumns != next.modelUsageColumns { current.modelUsageColumns = next.modelUsageColumns }
         if previous.dashboardFilters != next.dashboardFilters { current.dashboardFilters = next.dashboardFilters }
+        mergeHostChanges(previous.hostViewOrigins, next.hostViewOrigins, into: &current.hostViewOrigins)
+        mergeHostChanges(previous.quotaAccountHostPreferences, next.quotaAccountHostPreferences, into: &current.quotaAccountHostPreferences)
         current.mergeSourceChanges(from: previous, to: next)
         current.mergeCodexAliasChanges(from: previous, to: next)
         current.mergeQuotaAliasChanges(from: previous, to: next)
@@ -729,6 +798,18 @@ private struct SettingsDelta: Sendable {
                 current.remoteHosts.append(host)
             }
         }
+    }
+
+    private func mergeHostChanges(_ previous: [String: UsageOrigin]?, _ next: [String: UsageOrigin]?,
+                                  into current: inout [String: UsageOrigin]?) {
+        let before = previous ?? [:]
+        let after = next ?? [:]
+        guard before != after else { return }
+        var values = current ?? [:]
+        for key in Set(before.keys).union(after.keys) where before[key] != after[key] {
+            values[key] = after[key]
+        }
+        current = values.isEmpty ? nil : values
     }
 }
 

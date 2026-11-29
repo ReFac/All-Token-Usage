@@ -55,17 +55,111 @@ struct PreferencesView: View {
     }
 
     private var polling: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            BatchPollingControls(model: model)
-            VStack(alignment: .leading, spacing: 12) {
-                Text(l.text("Per-CLI checks", "按 CLI 设置检测")).font(.headline)
-                ForEach(model.settings.orderedProviders) { provider in
-                    Divider()
-                    PollingRow(model: model, provider: provider)
+        let origin = model.settingsHost
+        return VStack(alignment: .leading, spacing: 14) {
+            HStack(alignment: .top) {
+                VStack(alignment: .leading, spacing: 5) {
+                    Text(l.text("Polling frequency", "检测频率")).font(.headline)
+                    if origin != .local {
+                        Text(l.text("Intervals configured on each host.", "查看各主机上配置的检测频率。"))
+                            .font(.callout).foregroundStyle(.secondary)
+                    }
+                }
+                Spacer(minLength: 5)
+                SettingsHostPicker(model: model)
+            }
+            if origin == .local {
+                BatchPollingControls(model: model)
+                VStack(alignment: .leading, spacing: 12) {
+                    Text(l.text("Per-CLI checks", "按 CLI 设置检测")).font(.headline)
+                    ForEach(model.settings.orderedProviders) { provider in
+                        Divider()
+                        PollingRow(model: model, provider: provider)
+                    }
+                }
+                .dashboardPanel()
+            } else {
+                SettingsHostAvailability(model: model, origin: origin)
+                if origin == .all {
+                    let detected = Set(model.settings.activeSources(in: model.snapshot, matchingOrigin: UsageOrigin.local.includes))
+                    let providers = model.settings.orderedProviders.filter {
+                        detected.contains($0) || model.settings.polling[$0.rawValue] != nil
+                    }
+                    HostedPollingCard(model: model, host: .local, providers: providers)
+                }
+                ForEach(model.settingsHosts, id: \.self) { host in
+                    if case .remote(let name) = host, origin.includes(name),
+                       let details = model.snapshot.remoteHostSettings[name] {
+                        let installed = Set(model.snapshot.hostSources(for: host).map(\.provider))
+                        let providers = model.settings.orderedProviders.filter {
+                            installed.contains($0) || details.polling[$0.rawValue] != nil
+                        }
+                        HostedPollingCard(model: model, host: host, providers: providers, checkedAt: details.checkedAt)
+                    }
                 }
             }
-            .dashboardPanel()
         }
+    }
+}
+
+private struct HostedPollingCard: View {
+    let model: UsageAppModel
+    let host: UsageOrigin
+    let providers: [Provider]
+    var checkedAt: Date?
+
+    private var l: AppLanguage { model.language }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 11) {
+            HStack {
+                Label(host.title(l), systemImage: "externaldrive").font(.headline).foregroundStyle(.primary)
+                Spacer(minLength: 5)
+                if let checkedAt {
+                    Text(l.text("Checked", "检测于"))
+                    Text(checkedAt, format: .dateTime.month(.abbreviated).day().hour().minute())
+                }
+            }
+            .font(.caption).foregroundStyle(.secondary)
+            if providers.isEmpty {
+                Text(l.text("No CLI settings detected", "未检测到 CLI 设置"))
+                    .font(.caption).foregroundStyle(.secondary)
+            } else {
+                Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 9) {
+                    GridRow {
+                        Text(l.text("CLI", "CLI"))
+                        Text(l.text("Token usage", "Token 用量"))
+                        Text(l.text("Account quota", "账户配额"))
+                    }
+                    .font(.caption.weight(.medium)).foregroundStyle(.secondary)
+                    Divider()
+                    ForEach(providers) { provider in
+                        let rate = host == .local ? model.settings.polling(for: provider)
+                            : model.snapshot.polling(for: provider, on: host)
+                        GridRow {
+                            HStack(spacing: 7) {
+                                ProviderMark(provider: provider)
+                                Text(provider.name)
+                            }
+                            Text(interval(rate.usageSeconds, supported: Provider.usageProviders.contains(provider)))
+                                .monospacedDigit()
+                            Text(interval(rate.quotaSeconds, supported: SourceCatalog.quotaProviders.contains(provider)))
+                                .monospacedDigit()
+                        }
+                        .font(.callout)
+                    }
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .dashboardPanel()
+    }
+
+    private func interval(_ seconds: Int?, supported: Bool) -> String {
+        guard supported else { return "—" }
+        guard let seconds else { return l.text("Off", "关闭") }
+        let minutes = PollingInterval.format(minutesFrom: seconds)
+        return l.text("\(minutes) min", "\(minutes) 分钟")
     }
 }
 

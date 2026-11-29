@@ -32,7 +32,7 @@ struct DashboardView: View {
     @State private var editingRange = false
     @State private var widgetQuotaOpen: UUID?
     @State private var widgetPeriodOverride = false
-    @State private var widgetHostOverride = false
+    @State private var widgetHostOverride: UsageOrigin?
     @State private var widgetProviderOverride: WidgetNavigation?
     @State private var search = ""
 
@@ -69,7 +69,7 @@ struct DashboardView: View {
         if widgetPeriodOverride || (filters.window == .custom && customRange == nil) { return .all }
         return filters.window
     }
-    private var origin: UsageOrigin { widgetHostOverride ? .local : filters.origin }
+    private var origin: UsageOrigin { widgetHostOverride ?? filters.origin }
     private var from: Date? { window == .custom ? customRange?.start : window.since }
     private var until: Date? { window == .custom ? customRange?.end : nil }
     private var chartEnd: Date { until.map { $0.addingTimeInterval(-0.001) } ?? Date() }
@@ -84,10 +84,13 @@ struct DashboardView: View {
         let host = origin
         let provider = self.provider
         let hasRemoved = model.settings.sourceOptions?.values.contains { $0.mode == .removed } == true
+            || model.snapshot.remoteHostSettings.values.contains { host in
+                host.sources.values.contains { $0.preference.mode == .removed }
+            }
         if !hasRemoved, provider == nil, host == .all, since == nil, end == nil { return model.snapshot.records }
         return model.snapshot.records.filter { record in
             guard (provider == nil || record.provider == provider), host.includes(record),
-                  model.settings.sourcePreference(for: record.provider).mode != .removed else { return false }
+                  !model.isSourceRemoved(record.provider, origin: record.origin) else { return false }
             if let since, !(record.timestamp.map { $0 >= since } ?? false) { return false }
             if let end, !(record.timestamp.map { $0 < end } ?? false) { return false }
             return true
@@ -110,7 +113,7 @@ struct DashboardView: View {
     private var conversationInventory: [ConversationInventoryEntry] {
         let host = origin
         return model.snapshot.filteredInventory(provider: provider).filter {
-            host.includes($0.origin) && model.settings.sourcePreference(for: $0.provider).mode != .removed
+            host.includes($0.origin) && !model.isSourceRemoved($0.provider, origin: $0.origin)
         }
     }
 
@@ -178,7 +181,7 @@ struct DashboardView: View {
                             .labelStyle(.iconOnly)
                             .help(l.text("Choose a custom start and end time", "选择自定义起止时间"))
                         Picker(l.text("Host", "主机"), selection: Binding(get: { origin }, set: { host in
-                            widgetHostOverride = false
+                            widgetHostOverride = nil
                             saveFilters { $0.origin = host }
                         })) {
                             Text(UsageOrigin.all.title(l)).tag(UsageOrigin.all)
@@ -231,14 +234,14 @@ struct DashboardView: View {
         .onChange(of: model.page) { _, page in
             if page != .overview {
                 widgetPeriodOverride = false
-                widgetHostOverride = false
+                widgetHostOverride = nil
                 widgetProviderOverride = nil
             }
         }
         .onChange(of: model.widgetDestination?.id, initial: true) { _, _ in
             guard let destination = model.widgetDestination else { return }
             widgetProviderOverride = destination
-            widgetHostOverride = true
+            widgetHostOverride = destination.origin
             widgetPeriodOverride = true
             widgetQuotaOpen = destination.quota ? destination.id : nil
             model.widgetDestination = nil
@@ -370,7 +373,7 @@ struct DashboardView: View {
         _ layout: DashboardLayoutPreferences, records events: [UsageRecord], summary: UsageSummary, compact: Bool
     ) -> some View {
         let sections = layout.visibleSections(in: layoutScope).filter { section in
-            (section != .cursorAccount || showsCursorAccount) && (section != .subscriptionQuota || origin.includes(nil))
+            section != .cursorAccount || showsCursorAccount
         }
         if sections.isEmpty {
             ContentUnavailableView {
@@ -518,19 +521,16 @@ struct DashboardView: View {
         }
     }
 
-    @ViewBuilder
     private var subscriptionQuota: some View {
-        if origin.includes(nil) {
-            let groups = QuotaMenuData.trackedGroups(snapshot: model.snapshot, settings: model.settings)
-            DashboardQuotaPanel(
-                model: model,
-                accounts: groups.filter { provider == nil || $0.provider == provider }.flatMap(\.rows),
-                measure: Binding(get: { model.settings.menuBar.measure }, set: { value in
-                    model.modifySettings { $0.menuBar.measure = value }
-                })
-            )
-            .id(DashboardSectionID.subscriptionQuota)
-        }
+        let groups = QuotaMenuData.trackedGroups(snapshot: model.snapshot, settings: model.settings, origin: origin)
+        return DashboardQuotaPanel(
+            model: model, origin: origin,
+            accounts: groups.filter { provider == nil || $0.provider == provider }.flatMap(\.rows),
+            measure: Binding(get: { model.settings.menuBar.measure }, set: { value in
+                model.modifySettings { $0.menuBar.measure = value }
+            })
+        )
+        .id(DashboardSectionID.subscriptionQuota)
     }
 
     private var cursorAccountUsage: some View {

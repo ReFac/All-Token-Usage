@@ -39,7 +39,7 @@ struct WidgetDataView {
     }
 
     var accounts: [UsageWidgetAccount] {
-        data?.accounts.filter { entry.provider == nil || $0.provider == entry.provider } ?? []
+        data?.quotaAccounts(for: entry.host.id).filter { entry.provider == nil || $0.provider == entry.provider } ?? []
     }
 
     func summary(for period: WidgetPeriod) -> WidgetPeriodSummary {
@@ -65,6 +65,7 @@ struct WidgetDataView {
         let range = period.range(ending: entry.date, calendar: calendar)
         let values = data?.models.filter {
             range.contains(calendar.startOfDay(for: $0.day)) && (entry.provider == nil || $0.provider == entry.provider)
+                && UsageWidgetSnapshot.includes($0.origin, in: entry.host.id)
         } ?? []
         let unknown = language.text("Unknown model", "未知模型")
         return Dictionary(grouping: values) { $0.model ?? unknown }.compactMap { name, rows in
@@ -79,6 +80,7 @@ struct WidgetDataView {
     private func days(in range: ClosedRange<Date>) -> [UsageWidgetDay] {
         data?.days.filter {
             range.contains(calendar.startOfDay(for: $0.day)) && (entry.provider == nil || $0.provider == entry.provider)
+                && UsageWidgetSnapshot.includes($0.origin, in: entry.host.id)
         } ?? []
     }
 }

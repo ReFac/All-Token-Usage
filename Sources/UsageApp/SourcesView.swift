@@ -14,35 +14,33 @@ struct SourcesView: View {
     }
 
     var body: some View {
-        let detected = model.snapshot.detectedSources()
-        let active = Set(model.settings.activeSources(in: model.snapshot))
         let query = search.trimmingCharacters(in: .whitespacesAndNewlines)
-        let providers = model.settings.orderedProviders.filter {
-            (showAll || !query.isEmpty || active.contains($0)) && SourceCatalog.matches($0, query: query)
-        }
-        let saved = model.snapshot.records.reduce(into: [Provider: Int]()) { counts, item in counts[item.provider, default: 0] += 1 }
+        let origin = model.settingsHost
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
                 HStack(alignment: .top) {
                     pageHeading(l.text("CLI sources and quotas", "CLI 数据源与配额"),
-                                subtitle: l.text("Check local installations, usage records, and account limits.", "查看本机 CLI 安装状态、用量记录和账户配额。"))
+                                subtitle: l.text("Check CLI installations, usage records, and account limits.", "查看 CLI 安装状态、用量记录和账户配额。"))
+                    SettingsHostPicker(model: model)
                     Button(l.text("Manage accounts", "管理账户"), systemImage: "person.crop.circle") {
                         model.settingsPage = .accounts
                         model.page = .settings
                     }
                 }
-                HStack {
-                    Picker(l.text("File format", "文件格式"), selection: $model.importProvider) {
-                        Text(l.text("Token Usage JSON", "Token 用量 JSON")).tag(Provider?.none)
-                        ForEach([Provider.cursor, .grok, .codex, .claude]) { provider in
-                            Text(provider.name).tag(Optional(provider))
+                if origin == .local {
+                    HStack {
+                        Picker(l.text("File format", "文件格式"), selection: $model.importProvider) {
+                            Text(l.text("Token Usage JSON", "Token 用量 JSON")).tag(Provider?.none)
+                            ForEach([Provider.cursor, .grok, .codex, .claude]) { provider in
+                                Text(provider.name).tag(Optional(provider))
+                            }
                         }
+                        .fixedSize()
+                        Button(l.text("Import usage file…", "导入用量文件…")) { model.showImporter = true }
+                        Spacer(minLength: 4)
+                        Button(l.text("Export all usage…", "导出全部用量…")) { model.startExport() }
+                            .disabled(model.snapshot.records.isEmpty)
                     }
-                    .fixedSize()
-                    Button(l.text("Import usage file…", "导入用量文件…")) { model.showImporter = true }
-                    Spacer(minLength: 4)
-                    Button(l.text("Export all usage…", "导出全部用量…")) { model.startExport() }
-                        .disabled(model.snapshot.records.isEmpty)
                 }
                 if let message = model.actionMessage {
                     Text(message).font(.callout).foregroundStyle(.secondary)
@@ -54,26 +52,11 @@ struct SourcesView: View {
                         .toggleStyle(.switch)
                         .fixedSize()
                 }
-                if providers.isEmpty {
-                    ContentUnavailableView {
-                        Label(query.isEmpty ? l.text("No sources detected yet", "尚未发现数据源")
-                                            : l.text("No matching sources", "没有匹配的数据源"), systemImage: "magnifyingglass")
-                    } actions: {
-                        if query.isEmpty && !showAll {
-                            Button(l.text("Browse all sources", "浏览全部数据源")) { showAll = true }
-                        } else if !query.isEmpty {
-                            Button(l.text("Clear search", "清除搜索")) { search = "" }
-                        }
-                    }
-                    .frame(maxWidth: .infinity)
+                if origin == .local {
+                    localSources(query)
                 } else {
-                    ReorderableProviderCards(model: model, providers: providers, minimumCardWidth: 282) { provider, handle in
-                        SourceCard(model: model, provider: provider, peers: providers, detected: detected.contains(provider), active: active.contains(provider),
-                                   saved: saved[provider, default: 0], reorderHandle: handle,
-                                   editPath: { editing = provider }, change: { change(provider, to: $0, path: $1) },
-                                   restore: { model.modifySettings { $0.restoreSource(provider) } })
-                            .contextMenu { ProviderMoveActions(provider: provider, peers: providers, model: model, preserveHidden: true) }
-                    }
+                    SettingsHostAvailability(model: model, origin: origin)
+                    hostedSources(origin, query: query)
                 }
             }
             .padding(28)
@@ -83,10 +66,72 @@ struct SourcesView: View {
         .sheet(item: $editing) { provider in
             SourcePathSheet(provider: provider, initialPath: model.settings.sourcePreference(for: provider).path ?? "", language: l) { path in
                 let preference = model.settings.sourcePreference(for: provider)
+                let active = model.settings.activeSources(in: model.snapshot, matchingOrigin: UsageOrigin.local.includes)
                 let mode = preference.mode == .removed || !active.contains(provider) ? SourceMode.added : preference.mode
                 return change(provider, to: mode, path: path)
             }
         }
+    }
+
+    @ViewBuilder
+    private func localSources(_ query: String) -> some View {
+        let detected = model.snapshot.detectedSources(matchingOrigin: UsageOrigin.local.includes)
+        let active = Set(model.settings.activeSources(in: model.snapshot, matchingOrigin: UsageOrigin.local.includes))
+        let providers = model.settings.orderedProviders.filter {
+            (showAll || !query.isEmpty || active.contains($0)) && SourceCatalog.matches($0, query: query)
+        }
+        let saved = model.snapshot.records.reduce(into: [Provider: Int]()) { counts, item in
+            if item.origin == nil { counts[item.provider, default: 0] += 1 }
+        }
+        if providers.isEmpty {
+            emptySources(query)
+        } else {
+            ReorderableProviderCards(model: model, providers: providers, minimumCardWidth: 282) { provider, handle in
+                SourceCard(model: model, provider: provider, peers: providers, detected: detected.contains(provider), active: active.contains(provider),
+                           saved: saved[provider, default: 0], reorderHandle: handle,
+                           editPath: { editing = provider }, change: { change(provider, to: $0, path: $1) },
+                           restore: { model.modifySettings { $0.restoreSource(provider) } })
+                    .contextMenu { ProviderMoveActions(provider: provider, peers: providers, model: model, preserveHidden: true) }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func hostedSources(_ origin: UsageOrigin, query: String) -> some View {
+        let sourceRows = model.snapshot.hostSources(for: origin).filter {
+            showAll || !query.isEmpty || $0.preference.mode != .removed
+        }
+        let accountRows = model.snapshot.hostAccounts(for: origin, settings: model.settings).filter {
+            SourceCatalog.quotaProviders.contains($0.provider) || !$0.status.windows.isEmpty || $0.label != nil
+        }
+        let sources = Dictionary(grouping: sourceRows, by: \.provider)
+        let accounts = Dictionary(grouping: accountRows, by: \.provider)
+        let providers = model.settings.orderedProviders.filter {
+            (showAll || !query.isEmpty || sources[$0] != nil || accounts[$0] != nil) && SourceCatalog.matches($0, query: query)
+        }
+        if providers.isEmpty {
+            emptySources(query)
+        } else {
+            ReorderableProviderCards(model: model, providers: providers, minimumCardWidth: 282) { provider, handle in
+                HostedSourceCard(model: model, provider: provider, sources: sources[provider] ?? [],
+                                 accounts: accounts[provider] ?? [], reorderHandle: handle)
+                    .contextMenu { ProviderMoveActions(provider: provider, peers: providers, model: model, preserveHidden: true) }
+            }
+        }
+    }
+
+    private func emptySources(_ query: String) -> some View {
+        ContentUnavailableView {
+            Label(query.isEmpty ? l.text("No sources detected yet", "尚未发现数据源")
+                                : l.text("No matching sources", "没有匹配的数据源"), systemImage: "magnifyingglass")
+        } actions: {
+            if query.isEmpty && !showAll {
+                Button(l.text("Browse all sources", "浏览全部数据源")) { showAll = true }
+            } else if !query.isEmpty {
+                Button(l.text("Clear search", "清除搜索")) { search = "" }
+            }
+        }
+        .frame(maxWidth: .infinity)
     }
 
     @discardableResult
@@ -99,6 +144,77 @@ struct SourcesView: View {
             model.refreshChecks(for: provider, usage: true, quota: false)
         }
         return true
+    }
+}
+
+private struct HostedSourceCard: View {
+    let model: UsageAppModel
+    let provider: Provider
+    let sources: [HostedSource]
+    let accounts: [HostedAccount]
+    let reorderHandle: ProviderCardHandle
+
+    private var l: AppLanguage { model.language }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                ProviderMark(provider: provider)
+                Text(provider.name).font(.headline)
+                Spacer()
+                reorderHandle
+            }
+            if sources.isEmpty && accounts.isEmpty {
+                Text(l.text("No data from the selected hosts", "所选主机暂无数据"))
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            ForEach(sources) { source in
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack {
+                        Label(source.host.title(l), systemImage: "externaldrive")
+                            .font(.caption.weight(.medium))
+                        Spacer(minLength: 5)
+                        if let status = source.status {
+                            let count = status.events.formatted(.number.locale(l.locale))
+                            Text(l.text("\(count) events", "\(count) 个事件"))
+                                .font(.caption).foregroundStyle(.secondary).monospacedDigit()
+                        }
+                    }
+                    Text(statusLabel(for: source)).font(.caption).foregroundStyle(.secondary)
+                    if let path = source.preference.path ?? source.executablePath {
+                        Text(path).font(.system(.caption2, design: .monospaced)).lineLimit(1).truncationMode(.middle)
+                            .foregroundStyle(.secondary).textSelection(.enabled).help(path)
+                    }
+                    if let note = source.status?.note {
+                        Text(l.sourceNote(note)).font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+            }
+            if !accounts.isEmpty {
+                Divider()
+                Text(l.text("Account quota", "账户配额")).font(.subheadline.weight(.medium))
+                ForEach(accounts) { account in
+                    HostedSettingsAccountRow(model: model, account: account)
+                }
+            }
+        }
+        .dashboardPanel()
+    }
+
+    private func statusLabel(for source: HostedSource) -> String {
+        if source.preference.mode == .removed { return l.text("Removed", "已移除") }
+        guard let status = source.status else {
+            if source.executablePath != nil { return l.text("CLI detected", "已发现 CLI") }
+            if source.preference.mode == .added { return l.text("Added manually", "手动添加") }
+            return l.text("Waiting for first scan", "等待首次扫描")
+        }
+        if status.events > 0, status.failures > 0 { return l.text("Usage available · partial read", "已读取用量 · 部分来源失败") }
+        if status.events > 0 { return l.text("Usage available", "已读取用量") }
+        if status.failures > 0 { return l.text("Some files could not be read", "部分文件无法读取") }
+        if status.files > 0 || status.detected == true || source.executablePath != nil {
+            return l.text("Detected · no usage recorded yet", "已发现数据源 · 尚无用量记录")
+        }
+        return l.text("No source found", "未发现数据源")
     }
 }
 
@@ -248,7 +364,9 @@ private struct SourceCard: View {
                                 Text(name).font(.caption.weight(.medium))
                             }
                         }
-                        ForEach(row.status.windows) { window in quota(window) }
+                        ForEach(row.status.windows) { window in
+                            HostedSettingsQuotaBar(model: model, provider: provider, window: window)
+                        }
                     }
                 } else {
                     Text(account?.message.map(l.accountNote) ?? l.text("Waiting for first check", "等待首次检测"))
@@ -299,28 +417,6 @@ private struct SourceCard: View {
         return l.text("No source found", "未发现数据源")
     }
 
-    private func quota(_ window: QuotaWindow) -> some View {
-        let measure = model.settings.menuBar.measure
-        let fraction = measure.fraction(for: window)
-        return VStack(alignment: .leading, spacing: 4) {
-            HStack {
-                Text(l.quotaTitle(window.name)).fontWeight(.medium)
-                Spacer(minLength: 2)
-                Text(fraction, format: .percent.precision(.fractionLength(0...1)))
-                    .monospacedDigit()
-                Text(measure.title(l)).foregroundStyle(.secondary)
-            }
-            ProgressView(value: fraction).tint(quotaColor(window, provider: provider))
-            if let reset = window.resetsAt {
-                HStack(spacing: 4) {
-                    Text(l.text("Resets", "重置于"))
-                    Text(reset, format: .dateTime.month(.abbreviated).day().hour().minute())
-                }
-                .foregroundStyle(.secondary)
-            }
-        }
-        .font(.caption)
-    }
 }
 
 private struct SourcePathSheet: View {

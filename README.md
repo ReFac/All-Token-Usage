@@ -69,13 +69,15 @@ token-usage remote scan
 
 Remote records keep their machine identity. [Portable and SSH installation](remote/README.md)
 
+Use the **Host** selector in **Data Sources**, **Accounts**, or **Polling Frequency** to view this computer, an SSH host, or all hosts. Those settings pages share a saved selection. Remote rows show the settings reported by their collector. In **All hosts**, an account with a matching provider identity appears once, using the local report first when available. Choose another reporting host on the account row to save that preference.
+
 ## Menu, widgets and models
 
 Choose **Plans** or **Tokens** at the top of the menu. Plans shows tracked accounts and reset times. The status label can show today's or lifetime estimated cost. Tokens displays configurable summaries, a calendar, a trend curve and the model breakdown. Hover over a calendar cell to see the date and exact reported tokens. **Settings → Layout → Activity calendar span** sets the menu calendar and the All Time activity calendar in Overview to 3–12 months, with 5 months by default. Under All Time, the Overview daily token chart displays the last 30 days. Drag to reorder providers in the menu under Custom order. Sources and Overview share a separate order.
 
 In **Models → Columns**, choose any of the available token, cache, cost and activity columns. Click the same heading three times to cycle through descending, ascending and the original order. Use **Period → Custom** to set an exact interval.
 
-In **Settings → General → Appearance**, choose Follow System, Light or Dark separately for the main window, menu and widgets. Each also has an independent Standard or Liquid Glass material. Right-click the Mac desktop and select **Edit Widgets → All Token Usage** to add Token Totals, Activity Calendar, Usage Overview, Top Models or Account Quota. Right-click an added widget to change its theme and material. WidgetKit schedules refreshes from the app’s last local reading.
+In **Settings → General → Appearance**, choose Follow System, Light or Dark separately for the main window, menu and widgets. Each also has an independent Standard or Liquid Glass material. Right-click the Mac desktop and select **Edit Widgets → All Token Usage** to add Token Totals, Activity Calendar, Usage Overview, Top Models or Account Quota. Right-click an added widget to change its host, theme and material. WidgetKit uses the app’s last reading for its selected host. The menu bar has its own remembered host choices for Plans and Tokens.
 
 The current macOS release uses ad hoc signing. The system registered the widget extension during testing, but its five layouts have not been verified in the desktop gallery. On systems that omit the extension from the gallery, a Developer ID–signed build is needed for further verification.
 

@@ -549,7 +549,7 @@ def _codex_rpc(executable, environment, redeem=None):
             replies = {}
             try:
                 send({"id": 1, "method": "initialize",
-                      "params": {"clientInfo": {"name": "cli-token-usage", "version": "1.6.0"}}})
+                      "params": {"clientInfo": {"name": "cli-token-usage", "version": "1.6.1"}}})
                 for line in process.stdout:
                     try:
                         reply = obj(json.loads(line))
@@ -640,12 +640,14 @@ def _codex_read(store, secrets, profile, base, executable):
             except (OSError, ValueError, TypeError, subprocess.SubprocessError):
                 reading = {"status": _codex_empty_status(executable, "The provider did not return account quota. Check your sign-in or API key.")}
     reading["status"]["checkedAt"] = checked
+    if fingerprint:
+        reading["hostIdentityKey"] = hashlib.sha256(("host-settings:" + fingerprint).encode("utf-8")).hexdigest()
     if profile:
         reading["profileID"] = profile["id"]
     return reading, fingerprint
 
 
-def codex_quota_rows(store, secrets, refresh=False, base=None):
+def codex_quota_rows(store, secrets, refresh=False, base=None, include_host_identity=False):
     """Read sanitized per-profile quota rows, refreshing once per account when requested."""
     base = os.environ if base is None else base
     current = registry(store)
@@ -689,6 +691,12 @@ def codex_quota_rows(store, secrets, refresh=False, base=None):
         for optional in ("availableCredits", "ordinaryUsageAllowed"):
             if optional in reading and reading[optional] is not None:
                 item[optional] = reading[optional]
+        if include_host_identity:
+            identity = reading.get("hostIdentityKey")
+            if not identity and isinstance(reading.get("accountFingerprint"), str):
+                identity = hashlib.sha256(("host-settings:" + reading["accountFingerprint"]).encode("utf-8")).hexdigest()
+            if identity:
+                item["hostIdentityKey"] = identity
         output.append(item)
     return output
 

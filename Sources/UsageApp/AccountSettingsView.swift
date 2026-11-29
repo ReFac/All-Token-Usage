@@ -22,25 +22,20 @@ struct AccountSettingsView: View {
 
     var body: some View {
         let query = search.trimmingCharacters(in: .whitespacesAndNewlines)
-        let namedMatches = matchingAccounts(query)
-        let catalogMatches = Set(model.settings.orderedProviders.filter { provider in
-            query.isEmpty || (query.contains { $0.isLetter || $0.isNumber } && SourceCatalog.matches(provider, query: query))
-        })
-        let native = model.settings.orderedProviders.filter {
-            AccountProfiles.supported.contains($0) && (catalogMatches.contains($0) || namedMatches[$0] != nil)
-        }
-        let wholePlans = Set(plans.filter {
-            catalogMatches.contains($0.provider) || $0.name.localizedStandardContains(query)
-                || $0.displayTitle(l).localizedStandardContains(query)
-        })
-        let matchingPlans = plans.filter { wholePlans.contains($0) || namedMatches[$0.provider] != nil }
+        let origin = model.settingsHost
 
         return VStack(alignment: .leading, spacing: 14) {
-            VStack(alignment: .leading, spacing: 5) {
-                Text(l.text("CLI accounts", "CLI 账户")).font(.headline)
-                Text(l.text("Manage accounts on this Mac. SSH collectors use credentials on their own hosts.",
-                            "管理这台 Mac 上的账户。SSH 采集器使用各自主机上的凭证。"))
-                    .font(.callout).foregroundStyle(.secondary)
+            HStack(alignment: .top) {
+                VStack(alignment: .leading, spacing: 5) {
+                    Text(l.text("CLI accounts", "CLI 账户")).font(.headline)
+                    if origin != .local {
+                        Text(l.text("Manage remote sign-ins on the host where the CLI runs.",
+                                    "请在 CLI 所在的远程主机上管理登录。"))
+                            .font(.callout).foregroundStyle(.secondary)
+                    }
+                }
+                Spacer(minLength: 5)
+                SettingsHostPicker(model: model)
             }
             HStack(spacing: 7) {
                 Image(systemName: "magnifyingglass").foregroundStyle(.secondary).accessibilityHidden(true)
@@ -54,22 +49,79 @@ struct AccountSettingsView: View {
             .padding(9)
             .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 8))
 
-            if native.isEmpty && matchingPlans.isEmpty {
-                ContentUnavailableView(l.text("No matching accounts", "没有匹配的账户"), systemImage: "magnifyingglass")
-                    .frame(maxWidth: .infinity)
-            }
-            ForEach(native) { provider in
-                NativeAccountCard(model: model, provider: provider,
-                                  matchingAccountIDs: catalogMatches.contains(provider) ? nil : namedMatches[provider])
-            }
-            if !matchingPlans.isEmpty {
-                Text(l.text("Subscription credentials", "订阅凭证")).font(.headline).padding(.top, 7)
-                ForEach(matchingPlans) { plan in
-                    PlanAccountCard(model: model, plan: plan,
-                                    matchingAccountIDs: wholePlans.contains(plan) ? nil : namedMatches[plan.provider])
-                }
+            if origin == .local {
+                localAccounts(query)
+            } else {
+                SettingsHostAvailability(model: model, origin: origin)
+                hostedAccounts(origin, query: query)
             }
         }
+    }
+
+    @ViewBuilder
+    private func localAccounts(_ query: String) -> some View {
+        let namedMatches = matchingAccounts(query)
+        let catalogMatches = Set(model.settings.orderedProviders.filter { provider in
+            query.isEmpty || (query.contains { $0.isLetter || $0.isNumber } && SourceCatalog.matches(provider, query: query))
+        })
+        let native = model.settings.orderedProviders.filter {
+            AccountProfiles.supported.contains($0) && (catalogMatches.contains($0) || namedMatches[$0] != nil)
+        }
+        let wholePlans = Set(plans.filter {
+            catalogMatches.contains($0.provider) || $0.name.localizedStandardContains(query)
+                || $0.displayTitle(l).localizedStandardContains(query)
+        })
+        let matchingPlans = plans.filter { wholePlans.contains($0) || namedMatches[$0.provider] != nil }
+        if native.isEmpty && matchingPlans.isEmpty {
+            emptyAccounts(query)
+        }
+        ForEach(native) { provider in
+            NativeAccountCard(model: model, provider: provider,
+                              matchingAccountIDs: catalogMatches.contains(provider) ? nil : namedMatches[provider])
+        }
+        if !matchingPlans.isEmpty {
+            Text(l.text("Subscription credentials", "订阅凭证")).font(.headline).padding(.top, 7)
+            ForEach(matchingPlans) { plan in
+                PlanAccountCard(model: model, plan: plan,
+                                matchingAccountIDs: wholePlans.contains(plan) ? nil : namedMatches[plan.provider])
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func hostedAccounts(_ origin: UsageOrigin, query: String) -> some View {
+        let accounts = model.snapshot.hostAccounts(for: origin, settings: model.settings).filter { row in
+            query.isEmpty || (query.contains { $0.isLetter || $0.isNumber } && SourceCatalog.matches(row.provider, query: query))
+                || row.label?.localizedStandardContains(query) == true
+                || row.status.planName?.localizedStandardContains(query) == true
+                || row.host.title(l).localizedStandardContains(query)
+        }
+        let groups = Dictionary(grouping: accounts, by: \.provider)
+        if groups.isEmpty {
+            emptyAccounts(query)
+        }
+        ForEach(model.settings.orderedProviders.filter { groups[$0] != nil }) { provider in
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(spacing: 9) {
+                    ProviderMark(provider: provider)
+                    Text(provider.name).font(.headline)
+                    Spacer(minLength: 5)
+                }
+                ForEach(groups[provider] ?? []) { row in
+                    Divider()
+                    HostedSettingsAccountRow(model: model, account: row)
+                }
+            }
+            .dashboardPanel()
+        }
+    }
+
+    private func emptyAccounts(_ query: String) -> some View {
+        ContentUnavailableView(
+            query.isEmpty ? l.text("No account details yet", "暂无账户详情") : l.text("No matching accounts", "没有匹配的账户"),
+            systemImage: query.isEmpty ? "person.crop.circle" : "magnifyingglass"
+        )
+        .frame(maxWidth: .infinity)
     }
 
     private func matchingAccounts(_ query: String) -> [Provider: Set<String>] {

@@ -229,6 +229,7 @@ enum AccountProbe {
         let loginName: String?
         let fingerprint: String?
         let authenticated: Bool?
+        let hostIdentityKey: String?
     }
 
     static func parseCodexAccount(limits: JSONObject?, identity: JSONObject?) -> CodexAccountReading {
@@ -262,7 +263,9 @@ enum AccountProbe {
         return CodexAccountReading(windows: limits.map(parseCodex) ?? [], plan: plan, credits: credits, resetCredits: details,
                                    ordinaryUsageAllowed: limits?["ordinaryUsageAllowed"] as? Bool,
                                    maskedLogin: login, loginName: name, fingerprint: fingerprint,
-                                   authenticated: identity.map { _ in account != nil })
+                                   authenticated: identity.map { _ in account != nil },
+                                   hostIdentityKey: HostAccountIdentity.codexQuotaDigest(fingerprint)
+                                       ?? (account?["type"] as? String == "chatgpt" ? HostAccountIdentity.digest(email) : nil))
     }
 
     static func checkCodexAccount(executable: URL?, profileID: String?, environment: [String: String], checkedAt: Date) async -> CodexAccountQuota {
@@ -277,7 +280,8 @@ enum AccountProbe {
                                          availableCredits: account.credits, resetCredits: account.resetCredits,
                                          ordinaryUsageAllowed: account.ordinaryUsageAllowed,
                                          isSelected: false, maskedLogin: account.maskedLogin, accountFingerprint: account.fingerprint,
-                                         authenticated: account.authenticated, loginName: account.loginName)
+                                         authenticated: account.authenticated, loginName: account.loginName,
+                                         hostIdentityKey: account.hostIdentityKey)
             } catch {
                 message = "The provider did not return account quota. Check your sign-in or API key."
             }

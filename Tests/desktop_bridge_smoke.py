@@ -4,6 +4,7 @@ import base64
 from contextlib import closing
 import datetime as dt
 import io
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
@@ -18,6 +19,75 @@ sys.path.insert(0, str(PROJECT / "remote"))
 
 import desktop_bridge as desktop
 import token_usage as usage
+
+
+def check_host_scopes(root):
+    store = usage.Store(root / "host-settings")
+    settings = {"remoteHosts": [{"destination": "build-a"}, {"destination": "build-b"}],
+                "polling": {"codex": {"usageSeconds": 900, "quotaSeconds": 900}}}
+    store.mutate("settings.json", {}, lambda state: state.update(settings))
+    identity = sha256(b"host-settings:fixture-account").hexdigest()
+    quota = {"provider": "codex", "checkedAt": 300, "windows": [{"name": "Weekly limit", "usedPercent": 13}]}
+    store.mutate("observations.json", {}, lambda state: state.update(accounts={"codex": quota},
+        codexAccounts=[{"hostIdentityKey": identity, "status": quota}]))
+    remote_fixtures = {
+        "build-a": {"checkedAt": 200, "sources": {"codex": {"detected": True, "events": 4},
+                                                "grok": {"detected": True, "files": 1}},
+                    "polling": {"codex": {"usageSeconds": 270, "quotaSeconds": 480}},
+                    "accounts": [{"provider": "codex", "identityKey": identity, "isSelected": True,
+                                  "status": {**quota, "windows": [{"name": "Weekly limit", "usedPercent": 84}]},
+                                  "accessToken": "must-not-cross-host"}]},
+        "build-b": {"checkedAt": 210, "sources": {"codex": {"detected": True, "events": 8}},
+                    "polling": {"codex": {"usageSeconds": None, "quotaSeconds": 1200}},
+                    "accounts": [{"provider": "codex", "status": {**quota,
+                                  "windows": [{"name": "Weekly limit", "usedPercent": 7}]}}]},
+    }
+    bridge = desktop.DesktopBridge(store)
+    assert next(row for row in bridge.dispatch("snapshot", {"hostViews": True})["hostedAccounts"]
+                if row["provider"] == "codex")["origin"] == "local"
+
+    def ssh(host, command):
+        assert command == ["fixture-agent", "metadata", "--refresh"]
+        reply = remote_fixtures.get(host)
+        return subprocess.CompletedProcess(command, 0 if reply else 1, stdout=json.dumps(reply).encode())
+
+    with mock.patch.object(usage, "ssh_runner", return_value=["fixture-agent"]), mock.patch.object(usage, "ssh", side_effect=ssh):
+        assert bridge.dispatch("hostSettings", {"origin": "all", "refresh": True}) == {
+            "build-a": "Connected", "build-b": "Connected"}
+        try:
+            bridge.dispatch("hostSettings", {"origin": "remote:missing"})
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("Host metadata accepted an unconfigured SSH destination")
+        host_preferences = {"settings": "all", "menuPlans": "all"}
+        bridge.dispatch("settings", {"patch": {"hostViewOrigins": host_preferences}})
+        data = bridge.dispatch("snapshot", {"hostViews": True})
+        assert "must-not-cross-host" not in json.dumps(data)
+        assert data["hostViews"][1]["reading"]["polling"]["codex"]["usageSeconds"] == 270
+        assert data["hostViews"][1]["sources"]["grok"]["detected"]
+        codex = [row for row in data["hostedAccounts"] if row["provider"] == "codex"]
+        assert [(row["origin"], row["status"]["windows"][0]["usedPercent"]) for row in codex] == [
+            ("local", 13), ("remote:build-b", 7)]
+        assert codex[0]["availableHosts"] == ["local", "remote:build-a"]
+        bridge.dispatch("settings", {"patch": {"quotaAccountHostPreferences": {
+            "codex:" + identity: "remote:build-a"}}})
+        remote_fixtures.pop("build-a")
+        bridge.dispatch("hostSettings", {"origin": "remote:build-a", "refresh": True})
+        bridge = desktop.DesktopBridge(store)
+        data = bridge.dispatch("snapshot", {"hostViews": True})
+        assert data["settings"]["hostViewOrigins"] == host_preferences
+        assert data["menuAccounts"][0]["origin"] == "remote:build-a"
+        assert data["menuAccounts"][0]["status"]["windows"][0]["usedPercent"] == 84
+        assert data["hostViews"][1]["error"] and data["hostViews"][1]["reading"]
+        bridge.dispatch("settings", {"patch": {"hostViewOrigins": {"settings": "remote:build-b"}}})
+        assert [row["origin"] for row in bridge.dispatch("snapshot", {"hostViews": True})["hostedAccounts"]] == ["remote:build-b"]
+    environment = {**os.environ, "TOKEN_USAGE_DATA_DIR": str(store.root)}
+    command = [sys.executable, str(PROJECT / "remote" / "token_usage_agent.py"), "metadata"]
+    metadata = json.loads(subprocess.check_output(command, env=environment))
+    assert type(metadata["checkedAt"]) is float
+    assert metadata["polling"]["codex"]["usageSeconds"] == 900
+    assert next(row for row in metadata["accounts"] if row["provider"] == "codex")["identityKey"] == identity
 
 
 def run():
@@ -184,6 +254,7 @@ def run():
         output = subprocess.check_output([sys.executable, str(PROJECT / "remote" / "desktop_bridge.py"),
                                           "--cli", "overview", "--cached", "--json"], env=env)
         assert json.loads(output)["summary"]["total"]["sum"] == 480
+        check_host_scopes(root)
     print("Desktop bridge and shared Terminal store checks passed.")
 
 

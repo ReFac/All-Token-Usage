@@ -11,6 +11,7 @@ struct UsageWidgetEntry: TimelineEntry {
     let date: Date
     let period: WidgetPeriod
     let provider: String?
+    let host: WidgetHostEntity
     let accent: WidgetAccent
     let appearance: WidgetAppearance
     let data: UsageWidgetSnapshot?
@@ -34,7 +35,7 @@ struct UsageTimelineProvider<Options: WidgetOptions>: AppIntentTimelineProvider 
         let nextDay = Calendar.current.nextDate(after: value.date, matching: DateComponents(hour: 0), matchingPolicy: .nextTime)
         var nextRefresh = nextDay ?? value.date.addingTimeInterval(3_600)
         if Options.self == QuotaConfiguration.self {
-            let expiration = value.data?.accounts.filter { value.provider == nil || $0.provider == value.provider }
+            let expiration = value.data?.quotaAccounts(for: value.host.id).filter { value.provider == nil || $0.provider == value.provider }
                 .flatMap(\.windows).compactMap(\.resetsAt).filter { $0 > value.date }.min()
             if let expiration { nextRefresh = min(nextRefresh, expiration) }
         }
@@ -42,7 +43,7 @@ struct UsageTimelineProvider<Options: WidgetOptions>: AppIntentTimelineProvider 
     }
 
     private func entry(_ config: Options, data: UsageWidgetSnapshot?, placeholder: Bool) -> UsageWidgetEntry {
-        UsageWidgetEntry(date: Date(), period: config.period, provider: config.provider?.providerID, accent: config.accent,
+        UsageWidgetEntry(date: Date(), period: config.period, provider: config.provider?.providerID, host: config.host ?? .local, accent: config.accent,
                          appearance: config.appearance, data: data, isPlaceholder: placeholder, material: config.material)
     }
 }
@@ -140,11 +141,13 @@ enum WidgetLayout: String {
         }
     }
 
-    func deepLink(provider: String?) -> URL? {
+    func deepLink(provider: String?, host: WidgetHostEntity) -> URL? {
         var components = URLComponents()
         components.scheme = "clis-token-usage"
         components.host = self == .quota ? "quota" : "dashboard"
-        if let provider { components.queryItems = [URLQueryItem(name: "provider", value: provider)] }
+        var items = [URLQueryItem(name: "host", value: host.id)]
+        if let provider { items.append(URLQueryItem(name: "provider", value: provider)) }
+        components.queryItems = items
         return components.url
     }
 }

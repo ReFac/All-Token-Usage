@@ -30,16 +30,16 @@ struct QuotaMenu: View {
     private var tab: MenuBarTab { settings.showsPlanQuota ? settings.preferredTab : .tokens }
 
     var body: some View {
-        let host = settings.tokenUsageHost
+        let host = tab == .plans ? model.menuPlanHost : settings.tokenUsageHost
         VStack(spacing: 0) {
             header(host: host)
             Divider()
             if tab == .plans {
                 TimelineView(.periodic(from: .now, by: 60)) { context in
-                    let groups = QuotaMenuData.groups(snapshot: model.snapshot, settings: model.settings, now: context.date)
+                    let groups = QuotaMenuData.groups(snapshot: model.snapshot, settings: model.settings, now: context.date, origin: host)
                     Group {
                         if groups.isEmpty {
-                            empty
+                            empty(host)
                         } else {
                             contents(groups, now: context.date)
                         }
@@ -66,6 +66,7 @@ struct QuotaMenu: View {
         .onChange(of: tab) { _, current in
             if current != .plans { closeDetails() }
         }
+        .onChange(of: host) { closeDetails() }
         .onDisappear(perform: closeDetails)
         .onKeyPress(.escape) {
             if selection == nil { return .ignored }
@@ -84,11 +85,11 @@ struct QuotaMenu: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(tab == .plans ? l.text("Account quota", "账户配额") : l.text("Token usage", "Token 用量"))
                         .font(.headline)
-                    Text(tab == .plans ? todayUsage : host.title(l))
+                    Text(tab == .plans ? host.title(l) + " · " + todayUsage(host) : host.title(l))
                         .font(.caption2).foregroundStyle(.secondary).lineLimit(1)
                 }
                 Spacer(minLength: 6)
-                Button { model.refresh() } label: {
+                Button { model.refresh(origin: host) } label: {
                     Image(systemName: "arrow.clockwise").frame(width: 21, height: 20)
                 }
                 .buttonStyle(.borderless)
@@ -115,10 +116,33 @@ struct QuotaMenu: View {
         .padding(.vertical, 10)
     }
 
+    private func todayUsage(_ host: UsageOrigin) -> String {
+        let total = MenuBarStatusLabel.todayTokens(model, compact: true, origin: host)
+        return l.text("\(total) tokens today", "今日 \(total) Token")
+    }
+
     private func displayOptions(host: UsageOrigin) -> some View {
         let title = tab == .plans ? l.text("Plan display options", "配额显示选项") : l.text("Token display options", "用量显示选项")
         return Menu {
+            Section(l.text("Host", "主机")) {
+                ForEach(tab == .plans ? model.menuPlanHosts : model.menuTokenHosts, id: \.self) { origin in
+                    Button {
+                        if tab == .plans {
+                            model.menuPlanHost = origin
+                        } else {
+                            model.modifySettings { $0.menuBar.tokenUsageHost = origin }
+                        }
+                    } label: {
+                        if origin == host {
+                            Label(origin.title(l), systemImage: "checkmark")
+                        } else {
+                            Text(origin.title(l))
+                        }
+                    }
+                }
+            }
             if tab == .plans {
+                Divider()
                 Picker(l.text("Sort", "排序"), selection: preference(\.order)) {
                     ForEach(MenuBarOrder.allCases, id: \.self) { order in Text(order.title(l)).tag(order) }
                 }
@@ -127,20 +151,6 @@ struct QuotaMenu: View {
                 }
                 Divider()
                 Button(l.text("Manage accounts", "管理账户")) { openSettings(.accounts) }
-            } else {
-                Section(l.text("Host", "主机")) {
-                    ForEach(model.menuTokenHosts, id: \.self) { origin in
-                        Button {
-                            model.modifySettings { $0.menuBar.tokenUsageHost = origin }
-                        } label: {
-                            if origin == host {
-                                Label(origin.title(l), systemImage: "checkmark")
-                            } else {
-                                Text(origin.title(l))
-                            }
-                        }
-                    }
-                }
             }
         } label: {
             Label(title, systemImage: "slider.horizontal.3").labelStyle(.iconOnly)
@@ -150,18 +160,13 @@ struct QuotaMenu: View {
         .help(title)
     }
 
-    private var todayUsage: String {
-        let total = MenuBarStatusLabel.todayTokens(model, compact: false)
-        return l.text("\(total) tokens today", "今日 Token · \(total)")
-    }
-
-    private var empty: some View {
-        let tracked = !model.settings.trackedQuotaAccounts(in: model.snapshot.accounts).isEmpty
+    private func empty(_ origin: UsageOrigin) -> some View {
+        let tracked = !QuotaMenuData.trackedGroups(snapshot: model.snapshot, settings: model.settings, origin: origin).isEmpty
         return VStack(alignment: .leading, spacing: 5) {
             Text(l.text("No tracked quotas to show", "暂无可显示的跟踪配额"))
                 .font(.subheadline.weight(.semibold))
             Text(tracked ? l.text("Choose providers in Menu bar settings.", "请在菜单栏设置中选择要显示的服务商。")
-                : l.text("Connect an account and enable its quota polling.", "请连接账户并开启配额检测。"))
+                : l.text("No tracked quotas were reported for \(origin.title(l)).", "\(origin.title(l)) 暂无已跟踪的配额。"))
                 .font(.caption).foregroundStyle(.secondary)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -262,10 +267,11 @@ struct QuotaMenu: View {
             QuotaFlyoutAnchor(flyout: flyout, present: { anchor in
                 flyout.show(at: anchor, account: row, language: l, measure: .used, now: now,
                             colorScheme: colorScheme, logoStyle: model.settings.providerLogoStyle, surface: model.settings.appearance(for: .menu), close: closeDetails,
-                            reset: row.codex.map { account in { beginReset(account) } },
-                            activate: row.codex.flatMap { account in
+                            reset: row.host == .local ? row.codex.map { account in { beginReset(account) } } : nil,
+                            activate: (row.host == .local ? row.codex : nil).flatMap { account in
                                 account.isSelected ? nil : { closeDetails(); model.useCodexQuotaAccount(account) }
-                            }, rename: row.canRename ? { renameAccount(row) } : nil)
+                            }, rename: row.canRename ? { renameAccount(row) } : nil,
+                            chooseHost: accountHostChoice(row))
             }, selected: selected)
         }
     }
@@ -323,7 +329,8 @@ struct QuotaMenu: View {
     private func accountName(_ row: QuotaMenuAccount) -> some View {
         VStack(alignment: .leading, spacing: 2) {
             Text(row.label ?? row.status.provider.name).font(.subheadline.weight(.semibold)).lineLimit(1)
-            let details = [row.label == nil ? nil : row.status.provider.name, row.status.planName]
+            let details = [row.label == nil ? nil : row.status.provider.name, row.status.planName,
+                           model.menuPlanHost == .all ? row.host.title(l) : nil]
                 .compactMap { $0 }.filter { !$0.isEmpty }
             if !details.isEmpty {
                 Text(details.joined(separator: " · ")).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
@@ -361,6 +368,14 @@ struct QuotaMenu: View {
     private func closeDetails() {
         selection = nil
         flyout.dismiss()
+    }
+
+    private func accountHostChoice(_ row: QuotaMenuAccount) -> ((UsageOrigin) -> Void)? {
+        guard model.menuPlanHost == .all, let key = row.identityKey, row.availableHosts.count > 1 else { return nil }
+        return { origin in
+            closeDetails()
+            model.chooseQuotaAccountHost(key: key, origin: origin)
+        }
     }
 
     private func renameAccount(_ row: QuotaMenuAccount) {
