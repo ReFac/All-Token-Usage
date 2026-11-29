@@ -6,16 +6,12 @@ function compact(value, locale) {
   return Number.isFinite(value) ? new Intl.NumberFormat(locale, { notation: 'compact', maximumFractionDigits: 1 }).format(value) : '—'
 }
 
-function firstWindow(row) {
-  return row.windows?.find(window => Number.isFinite(window.usedPercent))
-}
-
 function widthFor(window) {
   return Math.min(100, Math.max(0, window?.usedPercent || 0))
 }
 
-function span(horizon, ctx) {
-  const window = firstWindow(horizon)
+function span(row, ctx) {
+  const window = row.primaryWindow
   const percent = widthFor(window)
   const bar = e('div', { class: 'progress-value' })
   bar.style.width = percent + '%'
@@ -23,10 +19,6 @@ function span(horizon, ctx) {
     e('span', { class: 'muted' }, window?.name || ''),
     e('div', { class: 'progress-track', style: 'width: 48px' }, bar),
     e('span', { class: 'mono' }, number(percent, ctx.language) + '%'))
-}
-
-function resetDistance(row) {
-  return Math.min(...(row.windows || []).map(window => window.resetsAt ? Date.parse(window.resetsAt) : Infinity))
 }
 
 function renderPlans(ctx) {
@@ -38,7 +30,7 @@ function renderPlans(ctx) {
   const codex = enabled('codex') ? (ctx.data.codexAccounts || []).filter(row => row.status?.windows?.length) : []
   const providers = new Map((ctx.data.providers || []).map(item => [item.id, item.name]))
   const name = id => providers.get(id) || id
-  const quotas = ctx.data.planQuota?.length ? ctx.data.planQuota : ctx.data.quotas || []
+  const quotas = ctx.data.quotas || []
   const origin = hostOrigin(ctx, 'menuPlans')
   const scoped = ctx.data.menuAccounts
   const known = scoped?.filter(row => row.status?.windows?.length && row.quotaEnabled &&
@@ -52,13 +44,16 @@ function renderPlans(ctx) {
     const account = accounts.find(item => item.isSelected) || accounts[0]
     return { ...account.status, origin: account.origin }
   }) : quotas.filter(row => row.windows?.length && enabled(row.provider))
-  if (!scoped && codex.length && !rows.some(row => row.provider === 'codex')) {
+  if (!scoped && codex.length) {
     const account = codex.find(item => item.isSelected) || codex[0]
-    rows.push({ ...account.status, provider: 'codex' })
+    const status = { ...account.status, provider: 'codex' }
+    if (rows.some(row => row.provider === 'codex')) rows = rows.map(row => row.provider === 'codex' ? status : row)
+    else rows.push(status)
   }
   if (menu.order === 'name') rows.sort((a, b) => name(a.provider).localeCompare(name(b.provider), ctx.language))
-  if (menu.order === 'mostUsed') rows = [...rows].sort((a, b) => widthFor(firstWindow(b)) - widthFor(firstWindow(a)))
-  if (menu.order === 'nearestReset') rows = [...rows].sort((a, b) => resetDistance(a) - resetDistance(b))
+  if (menu.order === 'mostUsed') rows = [...rows].sort((a, b) => widthFor(b.primaryWindow) - widthFor(a.primaryWindow))
+  if (menu.order === 'nearestReset') rows = [...rows].sort((a, b) =>
+    (a.nextReset ? Date.parse(a.nextReset) : Infinity) - (b.nextReset ? Date.parse(b.nextReset) : Infinity))
   const order = menu.customOrder || []
   if ((menu.order || 'configured') === 'configured' && order.length) {
     const priority = id => order.includes(id) ? order.indexOf(id) : order.length

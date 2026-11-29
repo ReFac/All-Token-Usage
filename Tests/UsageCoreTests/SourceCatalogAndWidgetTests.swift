@@ -181,6 +181,31 @@ import WidgetData
     #expect(snapshot.widgetSnapshot().accounts.compactMap(\.accountName) == ["Personal", "Studio"])
 }
 
+@Test func widgetUsesPreferredQuotaWindowAcrossHostsWithoutRefreshingUsage() throws {
+    let now = Date()
+    let weekly = QuotaWindow(name: "Weekly limit", usedPercent: 90, resetsAt: nil, durationMinutes: 10_080)
+    let short = QuotaWindow(name: "Five-hour limit", usedPercent: 8, resetsAt: nil, durationMinutes: 300)
+    let account = AccountStatus(provider: .claude, executablePath: nil, windows: [weekly, short], checkedAt: now, message: nil)
+    var snapshot = UsageSnapshot()
+    snapshot.accounts = [account]
+    snapshot.settings.remoteHosts = [try RemoteHost(destination: "test-host")]
+    snapshot.remoteHostSettings["test-host"] = RemoteHostSettings(
+        sources: [:], polling: [:], accounts: [RemoteAccountReading(status: account)], checkedAt: now
+    )
+    snapshot.usageRevision = 1
+    var cache = WidgetUsageCache()
+    let initial = snapshot.widgetSnapshot(now: now, cache: &cache)
+    snapshot.settings.menuBar.quotaWindowPreference = .other
+    let changed = snapshot.widgetSnapshot(now: now, cache: &cache)
+    for host in ["local", "remote:test-host", "all"] {
+        let initialRows = initial.quotaAccounts(for: host)
+        let changedRows = changed.quotaAccounts(for: host)
+        #expect(!initialRows.isEmpty && initialRows.allSatisfy { $0.windows.map(\.usedPercent) == [8, 90] })
+        #expect(initialRows.count == changedRows.count)
+        #expect(changedRows.allSatisfy { $0.windows.map(\.usedPercent) == [90, 8] })
+    }
+}
+
 @Test func themeInheritancePreservesIndependentSurfaceOverridesAndWidgetBrightness() throws {
     var snapshot = UsageSnapshot()
     #expect(snapshot.settings.appearance(for: .widgets) == .standard)

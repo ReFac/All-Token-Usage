@@ -121,7 +121,8 @@ public extension UsageSnapshot {
             QuotaMenuData.trackedGroups(snapshot: self, settings: settings, origin: scope).flatMap(\.rows).map { row in
                 let account = row.status
                 let origin: String? = if case .remote(let host) = row.host { host } else { nil }
-                return UsageWidgetAccount(provider: account.provider.rawValue, planName: account.planName, windows: account.windows.map {
+                let windows = QuotaMenuData.orderedWindows(account, now: now, preference: settings.menuBar.quotaWindowPreference)
+                return UsageWidgetAccount(provider: account.provider.rawValue, planName: account.planName, windows: windows.map {
                     UsageWidgetWindow(name: $0.name, usedPercent: $0.usedPercent, resetsAt: $0.resetsAt,
                                       remainingAmount: $0.remainingAmount, limitAmount: $0.limitAmount, unit: $0.unit)
                 }, checkedAt: account.checkedAt, accountName: row.label, origin: origin)

@@ -222,7 +222,7 @@ def settings_patch(edit, patch):
                 current[field] = origin
             edit[key] = current
         elif key == "polling":
-            polling = edit.setdefault("polling", {})
+            polling = edit["polling"] = dict(edit.get("polling") or {})
             for provider, fields in object_value(value, "polling").items():
                 choices = usage.PROVIDERS if provider == "all" else (enum_value(provider, usage.PROVIDERS, "provider"),)
                 for choice in choices:
@@ -237,6 +237,7 @@ def settings_patch(edit, patch):
             for field, item in object_value(value, "menu options").items():
                 enums = {"label": ("iconOnly", "tokensToday", "spendToday", "spendTotal", "quota"),
                          "density": ("compact", "detailed"), "measure": ("used", "remaining"),
+                         "quotaWindowPreference": ("fiveHour", "other"),
                          "order": ("configured", "mostUsed", "nearestReset", "name"),
                          "menuTab": ("plans", "tokens"), "tokenTrend": ("day", "week", "month", "total")}
                 if field in enums:
@@ -311,6 +312,14 @@ def settings_patch(edit, patch):
             edit[key] = value
         else:
             raise ValueError("Unknown desktop setting.")
+
+
+def desktop_quota(status, config):
+    windows = [{**window, "resetsAt": usage.read_storage_date(window.get("resetsAt"))}
+               for window in status.get("windows", [])]
+    selected = portable_accounts.quota_window_selection(windows, config)
+    return {**status, "windows": selected.windows, "primaryWindow": selected.primary,
+            "nextReset": usage.read_storage_date(selected.next_reset), "checkedAt": usage.read_storage_date(status.get("checkedAt"))}
 
 
 class DesktopBridge:
@@ -458,7 +467,7 @@ class DesktopBridge:
                               or (state["accounts"].get("cursor") or {}).get("windows") else (None, None, None))
         cursor_report, cursor_message = usage.cached_cursor_dashboard(state, cursor_credentials)
         visible = usage.overview_providers(config)
-        quotas = [row for row in usage.account_rows(state, None, self.store, cursor_credentials)
+        quotas = [desktop_quota(row, config) for row in usage.account_rows(state, None, self.store, cursor_credentials)
                   if row["provider"] in visible]
         quota_rows = {item["provider"]: item for item in quotas}
         sources = self.source_rows(state, config, order)
@@ -469,7 +478,7 @@ class DesktopBridge:
         host_views = self.host_views(state, config, sources, cursor_credentials) if wants_host_settings or menu_origin != "local" else []
         management_accounts = self.host_accounts(host_views, config, (config.get("hostViewOrigins") or {}).get("settings", "local"))
         menu_accounts = self.host_accounts(host_views, config, menu_origin)
-        codex_accounts = self.codex_accounts()
+        codex_accounts = self.codex_accounts(config)
         return {
             "revision": str(hash(tuple(self.revision(name) for name in
                                       ("usage.json", "observations.json", "prices.json", "settings.json")))),
@@ -503,7 +512,7 @@ class DesktopBridge:
                 label = self.tray_label(config, self.prices(), {}, [], None)
             elif menu.get("showPlanQuota", True):
                 state = self.store.observations()
-                quotas = {row["provider"]: row for row in usage.account_rows(state, None, self.store)
+                quotas = {row["provider"]: desktop_quota(row, config) for row in usage.account_rows(state, None, self.store)
                           if (config.get("sourceOptions") or {}).get(row["provider"], {}).get("mode") != "removed"}
                 origin = (config.get("hostViewOrigins") or {}).get("menuPlans", "local")
                 hosted = None
@@ -511,7 +520,7 @@ class DesktopBridge:
                     sources = self.source_rows(state, config, usage.display_order(config))
                     credentials = usage.cursor_usage_credentials(self.store)
                     hosted = self.host_accounts(self.host_views(state, config, sources, credentials), config, origin)
-                codex = self.codex_accounts() if menu.get("showMultipleAccountLabels") else []
+                codex = self.codex_accounts(config)
                 label = self.tray_label(config, {}, quotas, codex, hosted)
         return {"settings": config, "trayLabel": label}
 
@@ -544,39 +553,52 @@ class DesktopBridge:
             return None
         names = menu.get("visibleProviders")
         order = tuple(dict.fromkeys([*(menu.get("customOrder") or []), *usage.display_order(config)]))
-        remaining = menu["measure"] == "remaining"
 
-        def portion(windows):
-            measured = [item.get("usedPercent") for item in windows if isinstance(item.get("usedPercent"), (int, float))]
-            if not measured:
-                return None
-            percent = min(100, max(0, max(measured)))
-            return f"{100 - percent if remaining else percent:g}%"
+        groups = {}
+        if menu_accounts is None:
+            for provider, status in quotas.items():
+                if usage.polling_for(config, provider).get("quotaSeconds"):
+                    groups[provider] = [{"status": status, "origin": "local"}]
+            signed = [row for row in codex_accounts if row["status"].get("primaryWindow")]
+            if signed and "codex" in groups:
+                groups["codex"] = signed
+        else:
+            for row in menu_accounts:
+                if row["quotaEnabled"]:
+                    groups.setdefault(row["provider"], []).append(row)
 
+        choices = []
         for provider in order:
-            if menu_accounts is not None:
-                matches = [(row, portion(row["status"]["windows"])) for row in menu_accounts
-                           if row["provider"] == provider and row["quotaEnabled"]]
-                matches = [(row, value) for row, value in matches if value is not None]
-                if not matches or names is not None and provider not in names:
-                    continue
-                if len(matches) > 1 and menu.get("showMultipleAccountLabels"):
-                    return " · ".join(f"{row.get('label') or row['origin'].removeprefix('remote:')} {value}"
-                                      for row, value in matches[:2])
-                row, value = next((item for item in matches if item[0].get("isSelected")), matches[0])
-                host = " · " + row["origin"][7:] if row["origin"].startswith("remote:") else ""
-                return f"{usage.NAMES[provider]} {value}{host}"
-            limits = quotas.get(provider)
-            if not limits or names is not None and provider not in names or not usage.polling_for(config, provider).get("quotaSeconds"):
+            if names is not None and provider not in names:
                 continue
-            if provider == "codex" and menu.get("showMultipleAccountLabels"):
-                accounts = [(item["label"], portion(item["status"].get("windows", []))) for item in codex_accounts]
-                accounts = [(name, value) for name, value in accounts if value is not None]
-                if len(accounts) > 1:
-                    return " · ".join(f"{name} {value}" for name, value in accounts[:2])
-            if value := portion(limits.get("windows", [])):
-                return f"{usage.NAMES[provider]} {value}"
-        return None
+            rows = [row for row in groups.get(provider, []) if row["status"].get("primaryWindow")]
+            if not rows:
+                continue
+            chosen = next((row for row in rows if row.get("isSelected")), rows[0])
+            if chosen is not rows[0]:
+                rows.remove(chosen)
+                rows.insert(0, chosen)
+            choices.append((provider, rows))
+        if not choices:
+            return None
+        if menu["order"] == "mostUsed":
+            choices.sort(key=lambda entry: -entry[1][0]["status"]["primaryWindow"]["usedPercent"])
+        elif menu["order"] == "nearestReset":
+            choices.sort(key=lambda entry: usage.as_date(entry[1][0]["status"]["nextReset"])
+                         or dt.datetime.max.replace(tzinfo=dt.timezone.utc))
+        elif menu["order"] == "name":
+            choices.sort(key=lambda entry: usage.NAMES[entry[0]].casefold())
+        provider, rows = choices[0]
+        multiple = menu.get("showMultipleAccountLabels") and len(rows) > 1
+        labels = []
+        for row in rows[:2 if multiple else 1]:
+            percent = min(100, max(0, row["status"]["primaryWindow"]["usedPercent"]))
+            amount = f"{percent:g}%"
+            origin = row.get("origin", "local")
+            label = (row.get("label") or origin.removeprefix("remote:")) if multiple else usage.NAMES[provider]
+            suffix = " · " + origin[7:] if not multiple and origin.startswith("remote:") else ""
+            labels.append(label + " " + amount + suffix)
+        return " · ".join(labels)
 
     def tray(self, params):
         config = self.store.settings()
@@ -741,11 +763,8 @@ class DesktopBridge:
                 bucket = (provider + ":" + account["identityKey"] if account.get("identityKey")
                           else f"{view['origin']}:{provider}:{index}")
                 polling = (reading.get("polling") or {}).get(provider, {})
-                status = account["status"]
-                ui_windows = [{**window, "resetsAt": usage.read_storage_date(window.get("resetsAt"))}
-                              for window in status["windows"]]
                 groups.setdefault(bucket, []).append({
-                    **account, "id": bucket, "origin": view["origin"], "status": {**status, "windows": ui_windows},
+                    **account, "id": bucket, "origin": view["origin"], "status": desktop_quota(account["status"], config),
                     "quotaEnabled": polling.get("quotaSeconds", usage.DEFAULT_POLLING_SECONDS) is not None,
                 })
         accounts = []
@@ -996,13 +1015,10 @@ class DesktopBridge:
         return {"options": saved.get("options", {}), "hasAPIKey": bool(saved.get("apiKey")),
                 "hasCookie": bool(saved.get("cookie"))}
 
-    def codex_accounts(self):
+    def codex_accounts(self, config):
         values = portable_profiles.codex_quota_rows(self.store, self.secrets)
         for item in values:
-            status = item["status"]
-            status["checkedAt"] = usage.read_storage_date(status.get("checkedAt"))
-            status["windows"] = [{**window, "resetsAt": usage.read_storage_date(window.get("resetsAt"))}
-                                 for window in status["windows"]]
+            item["status"] = desktop_quota(item["status"], config)
         return values
 
     def quota(self, params):
@@ -1011,9 +1027,10 @@ class DesktopBridge:
             provider = enum_value(provider, usage.QUOTA_PROVIDERS, "quota provider")
         if bool_value(params.get("refresh", False), "quota refresh"):
             self.collector.tick(selector=provider, mode="quota", force=True, refresh_pricing=False)
-        rows = usage.account_rows(self.store.observations(), provider, self.store)
-        return {"quotas": rows, "planQuota": usage.plan_allowance(self.store.settings(), rows),
-                "codexAccounts": self.codex_accounts() if provider in (None, "codex") else []}
+        config = self.store.settings()
+        rows = [desktop_quota(row, config) for row in usage.account_rows(self.store.observations(), provider, self.store)]
+        return {"quotas": rows, "planQuota": usage.plan_allowance(config, rows),
+                "codexAccounts": self.codex_accounts(config) if provider in (None, "codex") else []}
 
     def ssh(self, params):
         action = enum_value(params.get("action", "list"),

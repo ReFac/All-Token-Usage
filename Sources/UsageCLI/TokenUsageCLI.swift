@@ -296,7 +296,10 @@ private struct Terminal {
             }
         }
 
-        let quotas = overview ? snapshot.settings.trackedQuotaAccounts(in: snapshot.accounts).filter { includes($0.provider) } : []
+        let quotaPreference = snapshot.settings.menuBar.quotaWindowPreference
+        let displayAccounts = (overview || includeReadings) ? snapshot.accounts.filter { includes($0.provider) }
+            .map { $0.prioritizingQuotaWindows(quotaPreference) } : []
+        let quotas = overview ? snapshot.settings.trackedQuotaAccounts(in: displayAccounts) : []
         let totals = UsageSummary(summaryRecords, pricing: pricing)
         if query.json {
             struct Report: Encodable {
@@ -310,7 +313,7 @@ private struct Terminal {
             try writeJSON(Report(
                 summary: totals, rows: rows, planQuota: command == "overview" ? quotas.map(PlanAllowance.init) : nil,
                 sources: includeReadings ? snapshot.sources.filter { includes($0.provider) } : nil,
-                accounts: includeReadings ? snapshot.accounts.filter { includes($0.provider) } : nil,
+                accounts: includeReadings ? displayAccounts : nil,
                 remote: includeReadings ? snapshot.remoteStatus : nil
             ))
             return
@@ -503,7 +506,7 @@ private struct Terminal {
         let entries = snapshot.accounts.filter {
             (includeRemoved || snapshot.settings.sourcePreference(for: $0.provider).mode != .removed)
                 && (provider == nil || $0.provider == provider)
-        }
+        }.map { $0.prioritizingQuotaWindows(snapshot.settings.menuBar.quotaWindowPreference) }
         if json {
             try writeJSON(entries)
             return
@@ -579,6 +582,7 @@ private struct Terminal {
             let snapshot = try await engine.tick(provider: query.provider, fetch: .all)
             let records = query.records(in: snapshot).filter { snapshot.settings.sourcePreference(for: $0.provider).mode != .removed }
             let accounts = snapshot.accounts.filter { snapshot.settings.sourcePreference(for: $0.provider).mode != .removed }
+                .map { $0.prioritizingQuotaWindows(snapshot.settings.menuBar.quotaWindowPreference) }
             let changedUsage = snapshot.scannedAt != previousScan || records.count != previousCount
             let changedAccounts = accounts.filter { previousAccounts[$0.provider] != $0.checkedAt }
             if changedUsage || !changedAccounts.isEmpty {
@@ -614,6 +618,7 @@ private struct Terminal {
             print(language.text("Provider logos", "提供商图标") + " · " + settings.providerLogoStyle.rawValue)
             print(language.text("Menu bar", "菜单栏") + " · " + status(settings.showMenuBar))
             print(language.text("Show plan quota in menu", "菜单栏显示套餐配额") + " · " + status(settings.menuBar.showsPlanQuota))
+            print(language.text("Preferred quota window", "优先显示的配额周期") + " · " + settings.menuBar.quotaWindowPreference.rawValue)
             print("Dock · " + status(settings.showDock))
             print(language.text("Automatic pricing refresh", "自动刷新价格") + " · " + status(settings.refreshPricesAutomatically))
             print(language.text("Automatic app updates", "自动应用更新") + " · " + status(settings.automaticUpdatesEnabled))
@@ -705,6 +710,9 @@ private struct Terminal {
         case "menu-label":
             guard arguments.count == 2, let label = MenuBarLabelStyle(rawValue: arguments[1]) else { throw settingsUsage() }
             update = { $0.menuBar.label = label }
+        case "quota-window":
+            guard arguments.count == 2, let preference = QuotaWindowPreference(rawValue: arguments[1]) else { throw settingsUsage() }
+            update = { $0.menuBar.quotaWindowPreference = preference }
         case "menu-layout":
             guard arguments.count == 2, let layout = MenuBarDensity(rawValue: arguments[1]) else { throw settingsUsage() }
             update = { $0.menuBar.density = layout }
@@ -1103,6 +1111,8 @@ private struct Terminal {
           token-usage settings provider-order ID,ID,…|default
           token-usage settings menu-providers ID,ID,…|all|none
           token-usage settings menu-label iconOnly|tokensToday|spendToday|spendTotal|quota
+          token-usage settings quota-window fiveHour|other
+            \(language.text("Prefer five-hour limits (default) or other reported limits.", "优先显示 5 小时（默认）或其他已报告的配额周期。"))
           token-usage settings menu-layout compact|detailed
           token-usage settings menu-account-labels on|off
           token-usage settings menu-tab plans|tokens

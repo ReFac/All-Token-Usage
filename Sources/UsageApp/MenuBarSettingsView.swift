@@ -26,6 +26,12 @@ struct MenuBarSettingsView: View {
                     set: { enabled in model.modifySettings { $0.showMenuBar = enabled } }
                 ))
                 Toggle(l.text("Show plan quotas", "显示套餐配额"), isOn: preference(\.showsPlanQuota))
+                Picker(l.text("Preferred quota window", "优先显示的配额周期"), selection: preference(\.quotaWindowPreference)) {
+                    Text(l.text("5 hours", "5 小时")).tag(QuotaWindowPreference.fiveHour)
+                    Text(l.text("Other periods", "其他周期")).tag(QuotaWindowPreference.other)
+                }
+                .help(l.text("Applies to the menu bar, dashboard and quota widget. If the preferred period is unavailable, another reported limit is shown.",
+                             "适用于菜单栏、仪表盘和配额小组件。没有所选周期时，会显示其他可用的配额。"))
                 Picker(l.text("Menu tab", "菜单标签页"), selection: preference(\.preferredTab)) {
                     ForEach(MenuBarTab.allCases) { tab in Text(tab.title(l)).tag(tab) }
                 }
@@ -214,6 +220,7 @@ struct MenuBarStatusLabel: View {
             if let quotaLabels {
                 Label(quotaLabels.visible, systemImage: "gauge.with.dots.needle.50percent")
                     .accessibilityLabel(l.text("Account quota", "账户配额") + ", " + quotaLabels.accessible)
+                    .help(quotaLabels.accessible)
             } else {
                 Label(title, systemImage: "chart.bar.xaxis").labelStyle(.iconOnly)
             }
@@ -226,12 +233,13 @@ struct MenuBarStatusLabel: View {
         let accounts = QuotaMenuData.statusAccounts(groups, showingMultiple: model.settings.menuBar.showsMultipleAccountLabels)
         let maxName = accounts.count > 1 ? 13 : 16
         let labels = accounts.compactMap { account -> (String, String)? in
-            guard let window = QuotaMenuData.primaryWindow(account.status, now: now) else { return nil }
+            guard let window = QuotaMenuData.primaryWindow(account.status, now: now, preference: model.settings.menuBar.quotaWindowPreference) else { return nil }
             let name = account.label ?? account.status.provider.name
             let accessibleName = model.menuPlanHost == .all ? name + " · " + account.host.title(l) : name
             let short = name.count > maxName ? String(name.prefix(maxName - 1)) + "…" : name
             let usage = QuotaPresentation(language: l).percentage(window, measure: .used)
-            return (short + " " + usage, accessibleName + " " + l.text("used", "已用") + " " + usage)
+            let visible = [short, window.isFiveHour ? l.text("5h", "5小时") : nil, usage].compactMap { $0 }.joined(separator: " ")
+            return (visible, accessibleName + " · " + l.quotaTitle(window.name) + " · " + l.text("used", "已用") + " " + usage)
         }
         guard !labels.isEmpty else { return nil }
         return (labels.map(\.0).joined(separator: " · "), labels.map(\.1).joined(separator: ", "))

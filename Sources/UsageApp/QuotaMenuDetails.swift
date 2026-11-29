@@ -118,6 +118,7 @@ private struct QuotaFlyoutContent: View {
     let row: QuotaMenuAccount
     let language: AppLanguage
     let measure: MenuBarMeasure
+    let preference: QuotaWindowPreference
     let now: Date
     let size: NSSize
     let close: () -> Void
@@ -162,7 +163,8 @@ private struct QuotaFlyoutContent: View {
                     if let chooseHost {
                         QuotaAccountHostPicker(row: row, language: language, select: chooseHost)
                     }
-                    ForEach(Array(account.windows.enumerated()), id: \.offset) { _, window in
+                    let windows = QuotaMenuData.orderedWindows(account, now: now, preference: preference)
+                    ForEach(Array(windows.enumerated()), id: \.offset) { _, window in
                         QuotaPeriodRow(quota: window, provider: account.provider, language: language,
                                        measure: measure, now: now, showsLimit: true)
                     }
@@ -217,7 +219,7 @@ final class QuotaFlyout {
     private var observers: [NSObjectProtocol] = []
 
     func show(
-        at view: NSView, account: QuotaMenuAccount, language: AppLanguage, measure: MenuBarMeasure, now: Date,
+        at view: NSView, account: QuotaMenuAccount, language: AppLanguage, measure: MenuBarMeasure, preference: QuotaWindowPreference, now: Date,
         colorScheme: ColorScheme, logoStyle: ProviderLogoStyle, surface: SurfaceAppearance = .standard, close: @escaping () -> Void,
         reset: (() -> Void)?, activate: (() -> Void)?, rename: (() -> Void)?,
         chooseHost: ((UsageOrigin) -> Void)?
@@ -233,7 +235,7 @@ final class QuotaFlyout {
             + (chooseHost == nil ? 0 : 34)
         let height = min(420, visible.height, CGFloat(82 + 72 * account.status.windows.count + extra))
         let size = NSSize(width: min(286, visible.width), height: height)
-        let body = QuotaFlyoutContent(row: account, language: language, measure: measure, now: now, size: size,
+        let body = QuotaFlyoutContent(row: account, language: language, measure: measure, preference: preference, now: now, size: size,
                                       close: close, reset: reset, activate: activate, rename: rename, chooseHost: chooseHost)
             .environment(\.providerLogoStyle, logoStyle)
             .environment(\.usageSurfaceStyle, surface)

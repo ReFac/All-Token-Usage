@@ -14,6 +14,20 @@ public struct QuotaWindow: Codable, Equatable, Identifiable, Sendable {
 
     public var id: String { name }
     public var remainingPercent: Double { 100 - min(100, max(0, usedPercent)) }
+    public var isFiveHour: Bool {
+        if let durationMinutes { return durationMinutes == 300 }
+        // Earlier Claude/remote snapshots only stored a display name.
+        let period = name.split(separator: "·").last ?? ""
+        let normalized = period.lowercased().filter { !$0.isWhitespace && $0 != "-" && $0 != "_" }
+        let unit: Substring
+        if normalized.hasSuffix("limit") { unit = normalized.dropLast(5) }
+        else if normalized.hasSuffix("上限") { unit = normalized.dropLast(2) }
+        else { unit = normalized[...] }
+        switch unit {
+        case "5h", "5hour", "5hours", "fivehour", "fivehours", "300minute", "300minutes", "5小时": return true
+        default: return false
+        }
+    }
 
     public init(name: String, usedPercent: Double, resetsAt: Date?, durationMinutes: Int64? = nil,
                 remainingAmount: Double? = nil, limitAmount: Double? = nil, unit: String? = nil) {
@@ -30,12 +44,18 @@ public struct QuotaWindow: Codable, Equatable, Identifiable, Sendable {
 public struct AccountStatus: Codable, Equatable, Identifiable, Sendable {
     public let provider: Provider
     public let executablePath: String?
-    public let windows: [QuotaWindow]
+    public private(set) var windows: [QuotaWindow]
     public let checkedAt: Date?
     public let message: String?
     public let planName: String?
 
     public var id: Provider { provider }
+
+    public func prioritizingQuotaWindows(_ preference: QuotaWindowPreference, now: Date = Date()) -> Self {
+        var display = self
+        display.windows = QuotaMenuData.orderedWindows(self, now: now, preference: preference)
+        return display
+    }
 
     public init(
         provider: Provider, executablePath: String?, windows: [QuotaWindow], checkedAt: Date?,
@@ -534,13 +554,15 @@ enum AccountProbe {
             ("seven_day_fable", "Fable · Weekly limit"),
         ].compactMap { key, name -> QuotaWindow? in
             guard let row = result[key] as? JSONObject else { return nil }
-            return window(name, row["utilization"] ?? row["used_percentage"], row["resets_at"])
+            return window(name, row["utilization"] ?? row["used_percentage"], row["resets_at"],
+                          durationMinutes: key == "five_hour" ? 300 : 10_080)
         }
         for limit in result["limits"] as? [JSONObject] ?? [] {
             guard limit["kind"] as? String == "weekly_scoped", limit["is_active"] as? Bool != false,
                   let scope = limit["scope"] as? JSONObject, let model = scope["model"] as? JSONObject,
                   let modelName = (model["display_name"] as? String)?.nilIfEmpty,
-                  let scoped = window("\(modelName) · Weekly limit", limit["percent"], limit["resets_at"]) else { continue }
+                  let scoped = window("\(modelName) · Weekly limit", limit["percent"], limit["resets_at"],
+                                      durationMinutes: 10_080) else { continue }
             windows.append(scoped)
         }
         var labels = Set<String>()

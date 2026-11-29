@@ -18,7 +18,7 @@ import time
 import unicodedata
 import uuid
 
-from portable_accounts import PERIODS, REFERENCE, find_executable, measured_reset, secret, window
+from portable_accounts import PERIODS, REFERENCE, find_executable, measured_reset, quota_window_selection, secret, window
 from token_usage_agent import integer, obj
 
 METHODS = {
@@ -549,7 +549,7 @@ def _codex_rpc(executable, environment, redeem=None):
             replies = {}
             try:
                 send({"id": 1, "method": "initialize",
-                      "params": {"clientInfo": {"name": "cli-token-usage", "version": "1.6.2"}}})
+                      "params": {"clientInfo": {"name": "cli-token-usage", "version": "1.6.3"}}})
                 for line in process.stdout:
                     try:
                         reply = obj(json.loads(line))
@@ -760,6 +760,10 @@ def run_codex_account(args, store, secrets, zh):
     action = args.profile_action
     if action == "quotas":
         rows = codex_quota_rows(store, secrets, refresh=not args.cached)
+        settings = store.settings()
+        for reading in rows:
+            status = reading["status"]
+            status["windows"] = quota_window_selection(status["windows"], settings).windows
         if args.json:
             for reading in rows:
                 status = reading["status"]

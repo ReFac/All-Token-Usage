@@ -265,7 +265,7 @@ struct QuotaMenu: View {
         .background(selected ? palette.panel : .clear, in: RoundedRectangle(cornerRadius: 8))
         .background {
             QuotaFlyoutAnchor(flyout: flyout, present: { anchor in
-                flyout.show(at: anchor, account: row, language: l, measure: .used, now: now,
+                flyout.show(at: anchor, account: row, language: l, measure: .used, preference: settings.quotaWindowPreference, now: now,
                             colorScheme: colorScheme, logoStyle: model.settings.providerLogoStyle, surface: model.settings.appearance(for: .menu), close: closeDetails,
                             reset: row.host == .local ? row.codex.map { account in { beginReset(account) } } : nil,
                             activate: (row.host == .local ? row.codex : nil).flatMap { account in
@@ -282,8 +282,8 @@ struct QuotaMenu: View {
             ProviderMark(provider: account.provider, size: 23)
             accountName(row)
             Spacer(minLength: 3)
-            if let primary = QuotaMenuData.primaryWindow(account, now: now),
-               let allowance = QuotaMenuData.planWindow(account, now: now) {
+            if let primary = QuotaMenuData.primaryWindow(account, now: now, preference: settings.quotaWindowPreference),
+               let allowance = QuotaMenuData.planWindow(account, now: now, preference: settings.quotaWindowPreference) {
                 VStack(alignment: .trailing, spacing: 2) {
                     HStack(spacing: 6) {
                         ProgressView(value: MenuBarMeasure.used.fraction(for: primary))
@@ -292,13 +292,15 @@ struct QuotaMenu: View {
                             .frame(width: 35).accessibilityHidden(true)
                         Text(text.percentage(primary, measure: .used))
                             .font(.subheadline.weight(.semibold).monospacedDigit()).fixedSize()
-                            .accessibilityLabel(MenuBarMeasure.used.title(l) + " " + text.percentage(primary, measure: .used))
+                            .help(l.quotaTitle(primary.name))
+                            .accessibilityLabel(l.quotaTitle(primary.name) + " · " + MenuBarMeasure.used.title(l) + " " + text.percentage(primary, measure: .used))
                     }
                     let remaining = text.remaining(allowance)
-                    Text(allowance.name == primary.name ? remaining : l.quotaTitle(allowance.name) + " · " + remaining)
+                    let period = allowance.isFiveHour ? l.text("5h", "5 小时") : l.quotaTitle(allowance.name)
+                    Text(period + " · " + remaining)
                         .font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+                        .help(l.quotaTitle(allowance.name) + " · " + remaining)
                 }
-                .fixedSize(horizontal: true, vertical: false)
             }
             detailArrow(selected)
         }
@@ -317,7 +319,8 @@ struct QuotaMenu: View {
                 Spacer(minLength: 3)
                 detailArrow(selected)
             }
-            ForEach(Array(account.windows.enumerated()), id: \.offset) { _, period in
+            let windows = QuotaMenuData.orderedWindows(account, now: now, preference: settings.quotaWindowPreference)
+            ForEach(Array(windows.enumerated()), id: \.offset) { _, period in
                 QuotaPeriodRow(quota: period, provider: account.provider, language: l, measure: .used, now: now)
             }
             .padding(.leading, 30)

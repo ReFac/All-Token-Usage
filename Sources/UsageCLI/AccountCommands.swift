@@ -25,8 +25,10 @@ struct AccountCommands {
                     let ordinaryUsageAllowed: Bool?
                     let isSelected: Bool
                 }
+                let preference = snapshot.settings.menuBar.quotaWindowPreference
                 try json(snapshot.codexAccounts.map { row in
-                    AccountReading(id: row.id, label: row.label, status: row.status, availableCredits: row.availableCredits,
+                    AccountReading(id: row.id, label: row.label, status: row.status.prioritizingQuotaWindows(preference),
+                                   availableCredits: row.availableCredits,
                                    ordinaryUsageAllowed: row.ordinaryUsageAllowed, isSelected: row.isSelected)
                 })
             } else {
@@ -34,7 +36,7 @@ struct AccountCommands {
                     let credits = account.availableCredits.map { $0.formatted(.number.locale(language.locale)) } ?? "—"
                     print([account.label, account.status.planName, language.text("Reset credits", "重置额度") + " " + credits]
                         .compactMap { $0 }.joined(separator: " · "))
-                    for window in account.status.windows {
+                    for window in QuotaMenuData.orderedWindows(account.status, now: Date(), preference: snapshot.settings.menuBar.quotaWindowPreference) {
                         let remaining = (window.remainingPercent / 100).formatted(.percent.precision(.fractionLength(0...1)).locale(language.locale))
                         let reset = window.resetsAt.map { " · " + $0.ISO8601Format() } ?? ""
                         print("  \(language.quotaTitle(window.name)) · \(remaining) \(language.text("remaining", "剩余"))" + reset)
@@ -134,7 +136,8 @@ struct AccountCommands {
             guard flags.isEmpty || flags == ["--json"] else { throw invalidUsage("plan") }
             if action == "check" {
                 let snapshot = try await engine.tick(force: true, provider: kind.provider, fetch: .quota)
-                if let account = snapshot.accounts.first(where: { $0.provider == kind.provider }) {
+                if let status = snapshot.accounts.first(where: { $0.provider == kind.provider }) {
+                    let account = status.prioritizingQuotaWindows(snapshot.settings.menuBar.quotaWindowPreference)
                     if flags == ["--json"] { try json(account) }
                     else {
                         print(kind.name)

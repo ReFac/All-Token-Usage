@@ -375,7 +375,8 @@ function installHandlers() {
     if (method === 'snapshot') applyPreferences(result.settings, result)
     if (method === 'settings' && params.patch) {
       applyPreferences(result.settings ?? result)
-      if (params.patch.hostViewOrigins || params.patch.quotaAccountHostPreferences) emit('data')
+      if (params.patch.hostViewOrigins || params.patch.quotaAccountHostPreferences ||
+          params.patch.menuBarOptions?.quotaWindowPreference) emit('data')
     }
     return result
   })

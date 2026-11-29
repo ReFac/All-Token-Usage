@@ -30,7 +30,7 @@ import portable_profiles
 import extended_scan
 import extended_hooks
 
-VERSION = "1.6.2"
+VERSION = "1.6.3"
 NAMES = {
     "codex": "Codex", "claude": "Claude Code", "antigravity": "Antigravity", "grok": "Grok", "cursor": "Cursor",
     "opencode": "OpenCode", "zcode": "ZCode", "kimi": "KIMI", "devin": "Devin", "minimax": "MiniMax",
@@ -89,7 +89,8 @@ DEFAULTS = {
     "language": "english", "showMenuBar": True, "showDock": True, "refreshPricesAutomatically": True,
     "polling": {}, "remoteHosts": [],
 }
-MENU_DEFAULTS = {"label": "quota", "density": "compact", "measure": "used", "order": "configured"}
+MENU_DEFAULTS = {"label": "quota", "density": "compact", "measure": "used", "order": "configured",
+                 "quotaWindowPreference": "fiveHour"}
 RUNTIME_FILES = ("token_usage_agent.py", "token_usage.py", "portable_accounts.py", "portable_profiles.py", "extended_scan.py", "extended_logs.py", "extended_sqlite.py", "extended_hooks.py", "lmstudio_reader.py")
 GITHUB_REPOSITORY = "ReFac/All-Token-Usage"
 GITHUB = f"https://github.com/{GITHUB_REPOSITORY}"
@@ -175,7 +176,9 @@ class Store:
             return value
 
     def settings(self):
-        return {**DEFAULTS, **self.read("settings.json", {})}
+        settings = {**DEFAULTS, **self.read("settings.json", {})}
+        settings["menuBarOptions"] = {**MENU_DEFAULTS, **(settings.get("menuBarOptions") or {})}
+        return settings
 
     def observations(self):
         return {"sources": {}, "accounts": {}, "remoteStatus": {}, **self.read("observations.json", {})}
@@ -1159,6 +1162,9 @@ def argument_parser():
     option.add_argument("value", choices=("dark", "light", "system"))
     option = prefs.add_parser("activity-calendar", help="Set the activity calendar to 3–12 months (default: 5)")
     option.add_argument("value", type=int, choices=range(3, 13), metavar="MONTHS")
+    option = prefs.add_parser("quota-window", help="Choose which plan limit appears first",
+                              description="Prefer the five-hour limit (default) or other periods when available.")
+    option.add_argument("value", choices=("fiveHour", "other"))
     option = prefs.add_parser("polling", help="Set usage and account polling intervals",
                               description='Set polling intervals in minutes, e.g. 4.5 or 4"30. The default is 15 minutes.')
     option.add_argument("provider", type=lambda value: "all" if value.lower() == "all" else provider(value),
@@ -1248,6 +1254,9 @@ def set_preferences(store, args, zh):
               (("开启" if zh else "On") if menu.get("showPlanQuota", True) else ("关闭" if zh else "Off")))
         print(("菜单栏布局" if zh else "Menu layout") + " · " + " / ".join(menu.get(key, "plans") for key in ("label", "density", "menuTab", "order")))
         print(("菜单栏 Token 主机" if zh else "Menu token host") + " · " + safe(menu.get("tokenHost") or "all"))
+        print(("优先显示的配额周期" if zh else "Preferred quota window") + " · " +
+              (("其他周期" if zh else "Other periods") if menu["quotaWindowPreference"] == "other"
+               else ("5 小时" if zh else "5 hours")))
         for name in display_order(config):
             p = polling_for(config, name)
             usage = displayed_duration(p.get("usageSeconds"), zh)
@@ -1320,9 +1329,9 @@ def set_preferences(store, args, zh):
         elif args.setting == "menu-quota":
             config["menuBarOptions"] = {**MENU_DEFAULTS, **(config.get("menuBarOptions") or {}),
                                         "showPlanQuota": args.value == "on"}
-        elif args.setting in ("menu-label", "menu-layout", "menu-tab", "menu-trend", "menu-order"):
+        elif args.setting in ("menu-label", "menu-layout", "menu-tab", "menu-trend", "menu-order", "quota-window"):
             key = {"menu-label": "label", "menu-layout": "density", "menu-tab": "menuTab", "menu-trend": "tokenTrend",
-                   "menu-order": "order"}[args.setting]
+                   "menu-order": "order", "quota-window": "quotaWindowPreference"}[args.setting]
             config["menuBarOptions"] = {**MENU_DEFAULTS, **(config.get("menuBarOptions") or {}), key: args.value}
         elif args.setting == "language":
             config["language"] = {"en": "english", "zh-CN": "simplifiedChinese"}.get(args.value, args.value)
@@ -1447,7 +1456,7 @@ def print_sources(state, selected, as_json, zh, store=None, show_all=False, sear
         print(f"{safe(host)} · {safe(status)}")
 
 
-def account_rows(state, chosen, store, cursor_credentials=None):
+def account_rows(state, chosen, store, cursor_credentials=None, *, display_settings=None):
     active = portable_profiles.registry(store)["active"]
     selections = state.get("accountSelection") or {}
     values = []
@@ -1465,6 +1474,8 @@ def account_rows(state, chosen, store, cursor_credentials=None):
             row["checkedAt"] = read_storage_date(row["checkedAt"])
         row["windows"] = [{**item, "resetsAt": read_storage_date(item.get("resetsAt"))}
                           for item in row.get("windows", [])]
+        if display_settings is not None:
+            row["windows"] = accounts.quota_window_selection(row["windows"], display_settings).windows
         values.append(row)
     return values
 
@@ -1929,7 +1940,7 @@ def run(root, store, args):
     if command in ("account", "plan"):
         def check_quota(provider_id, output_json):
             state = collector.tick(selector=provider_id, mode="quota", force=True)
-            print_accounts(account_rows(state, provider_id, store), output_json, zh)
+            print_accounts(account_rows(state, provider_id, store, display_settings=config), output_json, zh)
 
         return portable_profiles.run(args, store, Store(store.root / "Credentials"), zh, check_quota=check_quota)
     if command == "version":
@@ -1955,7 +1966,7 @@ def run(root, store, args):
         visible = overview_providers(config, args.provider)
         entries = [row for row in records(store) if row["provider"] in visible]
         report = build_report("overview", entries, store.read("prices.json", {}), display_order(config))
-        quotas = [row for row in account_rows(state, args.provider, store) if row["provider"] in visible]
+        quotas = [row for row in account_rows(state, args.provider, store, display_settings=config) if row["provider"] in visible]
         if args.json:
             sources = [source for name, source in state["sources"].items() if name in visible]
             return show_json({**report, "planQuota": plan_allowance(config, quotas), "sources": sources, "accounts": quotas, "remote": state["remoteStatus"]})
@@ -1972,7 +1983,7 @@ def run(root, store, args):
             if command == "sources":
                 return print_sources(state, args.provider, args.json, zh, store, args.all, args.search)
             if command == "accounts":
-                return print_accounts(account_rows(state, args.provider, store), args.json, zh)
+                return print_accounts(account_rows(state, args.provider, store, display_settings=config), args.json, zh)
             inventory = []
             if command == "sessions" or args.session:
                 for stored in state.get("inventory") or []:
@@ -2002,7 +2013,7 @@ def run(root, store, args):
             report = build_report(command, rows, store.read("prices.json", {}), display_order(config), inventory,
                                   getattr(args, "sort", "tokens"), getattr(args, "ascending", None))
             if is_overview:
-                quotas = [row for row in account_rows(state, args.provider, store) if row["provider"] in visible]
+                quotas = [row for row in account_rows(state, args.provider, store, display_settings=config) if row["provider"] in visible]
                 report["planQuota"] = plan_allowance(config, quotas)
             if command == "watch":
                 report["accounts"] = quotas

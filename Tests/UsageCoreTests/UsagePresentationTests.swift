@@ -29,9 +29,12 @@ import Testing
     var settings = AppSettings()
     settings.menuBar = try JSONDecoder().decode(MenuBarPreferences.self, from: legacy)
     #expect(settings.menuBar.showsPlanQuota)
+    #expect(settings.menuBar.quotaWindowPreference == .fiveHour)
     settings.menuBar.showsPlanQuota = false
+    settings.menuBar.quotaWindowPreference = .other
     let restored = try JSONDecoder().decode(AppSettings.self, from: JSONEncoder().encode(settings))
     #expect(!restored.menuBar.showsPlanQuota)
+    #expect(restored.menuBar.quotaWindowPreference == .other)
     let window = QuotaWindow(name: "Weekly", usedPercent: 48, resetsAt: nil)
     #expect(window.remainingPercent == 52)
     func account(_ provider: Provider, _ windows: [QuotaWindow]) -> AccountStatus {
@@ -40,4 +43,54 @@ import Testing
     settings.setPolling(PollingSettings(usageSeconds: 900, quotaSeconds: nil), for: .kimi)
     let tracked = settings.trackedQuotaAccounts(in: [account(.kimi, [window]), account(.claude, []), account(.codex, [window])])
     #expect(tracked.map(\.provider) == [.codex])
+}
+
+@Test func preferredQuotaPeriodUsesAvailableWindowsAndRecognizesOlderReadings() {
+    let now = Date()
+    let five = QuotaWindow(name: "Scoped quota", usedPercent: 8, resetsAt: nil, durationMinutes: 300)
+    let legacy = QuotaWindow(name: "Gemini Models · Five-hour limit", usedPercent: 12, resetsAt: nil)
+    let long = QuotaWindow(name: "Weekly limit", usedPercent: 98, resetsAt: nil)
+    let plan = QuotaWindow(name: "Monthly membership credits", usedPercent: 42, resetsAt: nil)
+    let expired = QuotaWindow(name: "5h", usedPercent: 99, resetsAt: now)
+    let mismatched = QuotaWindow(name: "Five-hour limit", usedPercent: 10, resetsAt: nil, durationMinutes: 900)
+    #expect(!mismatched.isFiveHour)
+    #expect(!QuotaWindow(name: "15-hour limit", usedPercent: 0, resetsAt: nil).isFiveHour)
+    func account(_ windows: [QuotaWindow]) -> AccountStatus {
+        AccountStatus(provider: .kimi, executablePath: nil, windows: windows, checkedAt: now, message: nil)
+    }
+    let mixed = account([expired, long, five, plan, legacy])
+    #expect(QuotaMenuData.primaryWindow(mixed, now: now) == legacy)
+    #expect(QuotaMenuData.planWindow(mixed, now: now) == legacy)
+    #expect(QuotaMenuData.orderedWindows(mixed, now: now) == [legacy, five, long, plan, expired])
+    #expect(QuotaMenuData.primaryWindow(mixed, now: now, preference: .other) == long)
+    #expect(QuotaMenuData.planWindow(mixed, now: now, preference: .other) == plan)
+    #expect(QuotaMenuData.orderedWindows(mixed, now: now, preference: .other) == [long, plan, five, legacy, expired])
+    #expect(QuotaMenuData.primaryWindow(account([expired, long]), now: now) == long)
+    #expect(QuotaMenuData.primaryWindow(account([expired]), now: now, preference: .other) == expired)
+    #expect(QuotaMenuData.primaryWindow(account([five]), now: now, preference: .other) == five)
+    #expect(QuotaMenuData.primaryWindow(account([]), now: now) == nil)
+}
+
+@Test func quotaMenuOrderingUsesTheSelectedPeriod() {
+    let now = Date()
+    func account(_ provider: Provider, fiveHour: Double, weekly: Double, shortReset: Double, longReset: Double) -> AccountStatus {
+        let windows = [
+            QuotaWindow(name: "Weekly limit", usedPercent: weekly, resetsAt: now.addingTimeInterval(longReset)),
+            QuotaWindow(name: "Five-hour limit", usedPercent: fiveHour, resetsAt: now.addingTimeInterval(shortReset)),
+        ]
+        return AccountStatus(provider: provider, executablePath: nil, windows: windows, checkedAt: now, message: nil)
+    }
+    var snapshot = UsageSnapshot()
+    snapshot.accounts = [account(.codex, fiveHour: 10, weekly: 95, shortReset: 5, longReset: 50),
+                         account(.claude, fiveHour: 60, weekly: 70, shortReset: 10, longReset: 40)]
+    var settings = AppSettings()
+    func order() -> [Provider] { QuotaMenuData.groups(snapshot: snapshot, settings: settings, now: now).map(\.id) }
+    settings.menuBar.order = .mostUsed
+    #expect(order() == [.claude, .codex])
+    settings.menuBar.quotaWindowPreference = .other
+    #expect(order() == [.codex, .claude])
+    settings.menuBar.order = .nearestReset
+    #expect(order() == [.claude, .codex])
+    settings.menuBar.quotaWindowPreference = .fiveHour
+    #expect(order() == [.codex, .claude])
 }

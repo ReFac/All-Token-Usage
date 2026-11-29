@@ -58,6 +58,11 @@ public enum MenuBarMeasure: String, CaseIterable, Codable, Sendable, Identifiabl
     public var id: String { rawValue }
 }
 
+public enum QuotaWindowPreference: String, CaseIterable, Codable, Sendable, Identifiable {
+    case fiveHour, other
+    public var id: Self { self }
+}
+
 public enum MenuBarOrder: String, CaseIterable, Codable, Sendable, Identifiable {
     case configured, mostUsed, nearestReset, name
     public var id: String { rawValue }
@@ -88,6 +93,12 @@ public enum ClaudeSwitchPreference: String, CaseIterable, Codable, Sendable, Ide
 }
 
 public struct MenuBarPreferences: Codable, Equatable, Sendable {
+    private enum CodingKeys: String, CodingKey {
+        case visibleProviders, customOrder, showPlanQuota, showMultipleAccountLabels, menuTab, tokenTrend,
+             tokenDisplay, tokenHost, label, density, measure, order
+        case savedQuotaWindowPreference = "quotaWindowPreference"
+    }
+
     public var visibleProviders: [Provider]?
     public var customOrder: [Provider]?
     private var showPlanQuota: Bool?
@@ -96,6 +107,11 @@ public struct MenuBarPreferences: Codable, Equatable, Sendable {
     private var tokenTrend: MenuTokenTrendRange?
     private var tokenDisplay: MenuTokenSections?
     private var tokenHost: UsageOrigin?
+    private var savedQuotaWindowPreference: String?
+    public var quotaWindowPreference: QuotaWindowPreference {
+        get { savedQuotaWindowPreference.flatMap(QuotaWindowPreference.init(rawValue:)) ?? .fiveHour }
+        set { savedQuotaWindowPreference = newValue.rawValue }
+    }
     public var showsPlanQuota: Bool {
         get { showPlanQuota ?? true }
         set { showPlanQuota = newValue }

@@ -1,6 +1,6 @@
 # Account quota setup
 
-Quotas reflect the account and usage window reported by each provider. Set a separate polling interval for every CLI in **Settings → Polling**, or use `token-usage settings polling PROVIDER quota MINUTES`.
+Quotas reflect the account and usage window reported by each provider. By default, the menu bar percentage and quota views prioritize active five-hour limits. Change **Preferred quota window** in **Settings → Menu Bar**, or use `token-usage settings quota-window fiveHour|other`. Accounts with a single limit show the available window in either mode. Set a separate polling interval for every CLI in **Settings → Polling**, or use `token-usage settings polling PROVIDER quota MINUTES`.
 
 - **Codex** uses the locally installed, signed-in Codex app server. Expand its menu-bar row to see all windows the account reports. A plan may return a five-hour window, a weekly window, or both.
 - **Antigravity** reads the per-model-group quotas from the locally installed, signed-in `agy -p /usage` command.

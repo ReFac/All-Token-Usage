@@ -64,12 +64,12 @@ public enum QuotaMenuData {
             guard let lhsStatus = left.preferred?.status, let rhsStatus = right.preferred?.status else { return left.id.rawValue < right.id.rawValue }
             switch settings.order {
             case .mostUsed:
-                let lhs = primaryWindow(lhsStatus, now: now)?.usedPercent ?? -1
-                let rhs = primaryWindow(rhsStatus, now: now)?.usedPercent ?? -1
+                let lhs = primaryWindow(lhsStatus, now: now, preference: settings.quotaWindowPreference)?.usedPercent ?? -1
+                let rhs = primaryWindow(rhsStatus, now: now, preference: settings.quotaWindowPreference)?.usedPercent ?? -1
                 if lhs != rhs { return lhs > rhs }
             case .nearestReset:
-                let lhs = nextReset(lhsStatus, now: now)
-                let rhs = nextReset(rhsStatus, now: now)
+                let lhs = nextReset(lhsStatus, now: now, preference: settings.quotaWindowPreference)
+                let rhs = nextReset(rhsStatus, now: now, preference: settings.quotaWindowPreference)
                 if lhs != rhs { return lhs < rhs }
             case .name:
                 let comparison = left.provider.name.localizedStandardCompare(right.provider.name)
@@ -89,18 +89,54 @@ public enum QuotaMenuData {
         }
     }
 
-    public static func primaryWindow(_ account: AccountStatus, now: Date) -> QuotaWindow? {
-        let active = account.windows.filter { $0.resetsAt.map { $0 > now } ?? true }
-        return (active.isEmpty ? account.windows : active).max { $0.usedPercent < $1.usedPercent }
+    private static func priority(_ window: QuotaWindow, now: Date, preference: QuotaWindowPreference) -> Int {
+        let expired = window.resetsAt.map { $0 <= now } ?? false
+        let preferred = window.isFiveHour == (preference == .fiveHour)
+        return (expired ? 2 : 0) + (preferred ? 0 : 1)
     }
 
-    public static func planWindow(_ account: AccountStatus, now: Date) -> QuotaWindow? {
-        account.windows.first { ["plan", "monthly membership credits"].contains($0.name.lowercased()) }
-            ?? primaryWindow(account, now: now)
+    public static func orderedWindows(
+        _ account: AccountStatus, now: Date, preference: QuotaWindowPreference = .fiveHour
+    ) -> [QuotaWindow] {
+        guard account.windows.count > 1 else { return account.windows }
+        var windows = account.windows.sorted {
+            priority($0, now: now, preference: preference) < priority($1, now: now, preference: preference)
+        }
+        if let primary = primaryWindow(account, now: now, preference: preference),
+           let index = windows.firstIndex(of: primary), index > 0 {
+            windows.remove(at: index)
+            windows.insert(primary, at: 0)
+        }
+        return windows
     }
 
-    private static func nextReset(_ account: AccountStatus, now: Date) -> Date {
-        account.windows.compactMap(\.resetsAt).filter { $0 > now }.min() ?? .distantFuture
+    public static func primaryWindow(
+        _ account: AccountStatus, now: Date, preference: QuotaWindowPreference = .fiveHour
+    ) -> QuotaWindow? {
+        account.windows.min {
+            let left = priority($0, now: now, preference: preference)
+            let right = priority($1, now: now, preference: preference)
+            return left == right ? $0.usedPercent > $1.usedPercent : left < right
+        }
+    }
+
+    public static func planWindow(
+        _ account: AccountStatus, now: Date, preference: QuotaWindowPreference = .fiveHour
+    ) -> QuotaWindow? {
+        guard let primary = primaryWindow(account, now: now, preference: preference) else { return nil }
+        if primary.isFiveHour { return primary }
+        let rank = priority(primary, now: now, preference: preference)
+        return account.windows.first {
+            ["plan", "monthly membership credits"].contains($0.name.lowercased())
+                && priority($0, now: now, preference: preference) == rank
+        } ?? primary
+    }
+
+    private static func nextReset(_ account: AccountStatus, now: Date, preference: QuotaWindowPreference) -> Date {
+        guard let primary = primaryWindow(account, now: now, preference: preference) else { return .distantFuture }
+        let rank = priority(primary, now: now, preference: preference)
+        return account.windows.lazy.filter { priority($0, now: now, preference: preference) == rank }
+            .compactMap(\.resetsAt).filter { $0 > now }.min() ?? .distantFuture
     }
 }
 

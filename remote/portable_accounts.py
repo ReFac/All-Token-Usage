@@ -1,6 +1,7 @@
 """Account and official pricing sources for the portable Terminal edition."""
 
 from concurrent.futures import ThreadPoolExecutor
+from collections import namedtuple
 from contextlib import closing
 import base64
 import binascii
@@ -176,6 +177,42 @@ def ratio(used, limit):
 def measured_reset(value):
     stamp = timestamp(value) or (timestamp(number(value)) if isinstance(value, str) else None)
     return (dt.datetime.fromisoformat(stamp.replace("Z", "+00:00")) - REFERENCE).total_seconds() if stamp else None
+
+
+def is_five_hour_window(window):
+    if window.get("durationMinutes") is not None:
+        return window["durationMinutes"] == 300
+    label = window.get("name", "").rsplit("·", 1)[-1].casefold()
+    label = re.sub(r"[\s_-]+", "", label)
+    return re.fullmatch(r"(?:5h|(?:5|five)hours?|300minutes?|5小时)(?:limit|上限)?", label) is not None
+
+
+QuotaWindowSelection = namedtuple("QuotaWindowSelection", "windows primary next_reset")
+
+
+def quota_window_selection(windows, settings):
+    """Choose a summary within the preferred active period, preserving provider order for details."""
+    prefer_five = (settings.get("menuBarOptions") or {}).get("quotaWindowPreference") != "other"
+    now = (dt.datetime.now(dt.timezone.utc) - REFERENCE).total_seconds()
+    groups = {}
+    for window in windows:
+        reset = window.get("resetsAt")
+        if isinstance(reset, str):
+            reset = measured_reset(reset)
+        priority = (reset is not None and reset <= now, is_five_hour_window(window) != prefer_five)
+        groups.setdefault(priority, []).append((window, reset))
+    ordered = []
+    primary = next_reset = None
+    for _, group in sorted(groups.items()):
+        ordered.extend(row for row, _ in group)
+        if primary is None:
+            metered = [row for row, _ in group if number(row.get("usedPercent")) is not None]
+            primary = max(metered, key=lambda row: float(row["usedPercent"]), default=None)
+            next_reset = min((at for _, at in group if at is not None and at > now), default=None)
+    if primary is not None and ordered[0] is not primary:
+        ordered.remove(primary)
+        ordered.insert(0, primary)
+    return QuotaWindowSelection(ordered, primary, next_reset)
 
 
 def quota_unit(value):
@@ -581,7 +618,8 @@ def claude_windows(result):
     values = []
     for key, label in names.items():
         row = obj(result.get(key))
-        values.append(window(label, first(row, "utilization", "used_percentage"), row.get("resets_at")))
+        values.append(window(label, first(row, "utilization", "used_percentage"), row.get("resets_at"),
+                             300 if key == "five_hour" else 10080))
     return present(values)
 
 

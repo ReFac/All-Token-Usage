@@ -64,7 +64,8 @@ struct DashboardQuotaPanel: View {
                     model.chooseQuotaAccountHost(key: key, origin: selected)
                 }
             }
-            ForEach(Array(account.windows.enumerated()), id: \.offset) { _, quota in
+            let windows = QuotaMenuData.orderedWindows(account, now: .now, preference: model.settings.menuBar.quotaWindowPreference)
+            ForEach(Array(windows.enumerated()), id: \.offset) { _, quota in
                 QuotaPeriodRow(quota: quota, provider: account.provider, language: language,
                                measure: measure, now: .now, showsLimit: true)
             }

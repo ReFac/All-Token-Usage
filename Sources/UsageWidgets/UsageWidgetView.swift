@@ -202,12 +202,18 @@ struct UsageWidgetView: View {
     }
 
     private func quotas(_ data: WidgetDataView) -> some View {
-        let accounts = data.accounts
+        let accounts = data.accounts.map { account in
+            // A window can expire between app snapshots. Keep active windows in their saved preference order.
+            let windows = account.windows.sorted {
+                ($0.resetsAt ?? .distantFuture) > entry.date && ($1.resetsAt ?? .distantFuture) <= entry.date
+            }
+            return (account: account, windows: windows)
+        }
         let periods = accounts.map { $0.windows.count }.max() ?? 0
         let windows = (0..<periods).flatMap { index in
-            accounts.compactMap { account -> (account: UsageWidgetAccount, window: UsageWidgetWindow)? in
-                guard account.windows.indices.contains(index) else { return nil }
-                return (account, account.windows[index])
+            accounts.compactMap { account, windows -> (account: UsageWidgetAccount, window: UsageWidgetWindow)? in
+                guard windows.indices.contains(index) else { return nil }
+                return (account, windows[index])
             }
         }
         return VStack(alignment: .leading, spacing: expanded ? 8 : 5) {

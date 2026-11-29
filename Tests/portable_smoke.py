@@ -394,6 +394,11 @@ def run():
         assert settings["polling"]["codex"]["quotaSeconds"] == 270
         assert settings["providerOrder"] == ["cursor", "codex"]
         assert settings["menuBarOptions"]["visibleProviders"] == ["codex", "cursor"]
+        assert settings["menuBarOptions"]["quotaWindowPreference"] == "fiveHour"
+        terminal("settings", "quota-window", "other")
+        assert json.loads(terminal("settings", "--json"))["menuBarOptions"]["quotaWindowPreference"] == "other"
+        assert "fiveHour" in terminal("help", "settings", "quota-window")
+        terminal("settings", "quota-window", "fiveHour")
         terminal("settings", "menu-token-host", "remote:local")
         assert json.loads(terminal("settings", "--json"))["menuBarOptions"]["tokenHost"] == "remote:local"
         terminal("settings", "menu-token-host", "local")

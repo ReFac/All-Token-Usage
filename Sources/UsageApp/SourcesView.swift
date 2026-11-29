@@ -362,7 +362,8 @@ private struct SourceCard: View {
                                 Text(name).font(.caption.weight(.medium))
                             }
                         }
-                        ForEach(row.status.windows) { window in
+                        let windows = QuotaMenuData.orderedWindows(row.status, now: .now, preference: model.settings.menuBar.quotaWindowPreference)
+                        ForEach(windows) { window in
                             HostedSettingsQuotaBar(model: model, provider: provider, window: window)
                         }
                     }

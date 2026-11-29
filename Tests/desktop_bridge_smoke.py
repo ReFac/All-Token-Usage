@@ -108,6 +108,42 @@ def check_host_scopes(root):
     assert next(row for row in metadata["accounts"] if row["provider"] == "codex")["identityKey"] == identity
 
 
+def check_quota_priority(root):
+    store = usage.Store(root / "quota-priority")
+    bridge = desktop.DesktopBridge(store)
+    week = {"name": "Weekly limit", "durationMinutes": 10080, "usedPercent": 91}
+    short = {"name": "Team · Five-hour limit", "usedPercent": 4}
+    short2 = {"name": "Model pool", "durationMinutes": 300, "usedPercent": 26}
+    expired = {"name": "5 小时上限", "usedPercent": 99, "resetsAt": 100}
+    limits = {"provider": "codex", "windows": [week, short, expired, short2]}
+    store.mutate("observations.json", {}, lambda state: state.update(accounts={"codex": limits}))
+    for preference, expected in [("fiveHour", [26, 4, 91, 99]), ("other", [91, 4, 26, 99])]:
+        if preference == "other":
+            bridge.dispatch("settings", {"patch": {"menuBarOptions": {"quotaWindowPreference": preference}}})
+            bridge = desktop.DesktopBridge(store)
+        result = bridge.dispatch("snapshot", {"content": "management", "hostViews": True})
+        readings = [next(row for row in result["quotas"] if row["provider"] == "codex"),
+                    next(row for row in result["hostedAccounts"] if row["provider"] == "codex")["status"]]
+        for status in readings:
+            assert [window["usedPercent"] for window in status["windows"]] == expected
+            assert status["primaryWindow"]["usedPercent"] == expected[0]
+        assert result["trayLabel"] == bridge.dispatch("trayStatus", {})["trayLabel"] == f"Codex {expected[0]}%"
+        select = desktop.portable_accounts.quota_window_selection
+        config = store.settings()
+        assert select([short], config).primary == short
+        assert select([week], config).primary == week
+        assert select([expired, week], config).primary == week
+        assert select([expired], config).primary == expired
+        settings = {**config, "menuBarOptions": {**config["menuBarOptions"], "showMultipleAccountLabels": True}}
+        hosted = [{"provider": "codex", "label": label, "quotaEnabled": True, "isSelected": i == 0,
+                   "origin": "remote:a", "status": desktop.desktop_quota(status, settings)} for i, (label, status)
+                  in enumerate([("Work", limits), ("Side", {"windows": [week]})])]
+        assert bridge.tray_label(settings, {}, {}, [], hosted) == f"Work {expected[0]}% · Side 91%"
+    assert not desktop.portable_accounts.is_five_hour_window({**short, "durationMinutes": 10080})
+    assert not desktop.portable_accounts.is_five_hour_window({"name": "15h"})
+    assert desktop.portable_accounts.is_five_hour_window({"name": "Model · 300-minute limit"})
+
+
 def run():
     check_price_index()
     with tempfile.TemporaryDirectory(prefix="usage-desktop-") as folder:
@@ -287,6 +323,7 @@ def run():
                                           "--cli", "overview", "--cached", "--json"], env=env)
         assert json.loads(output)["summary"]["total"]["sum"] == 480
         check_host_scopes(root)
+        check_quota_priority(root)
     print("Desktop bridge and shared Terminal store checks passed.")
 
 

@@ -189,7 +189,13 @@ final class UsageAppModel {
     }
     var snapshot = UsageSnapshot()
     private(set) var tokenMenuRevision = 0
-    var settings = AppSettings()
+    var settings = AppSettings() {
+        didSet {
+            if widgetRevision > 0, oldValue.menuBar.quotaWindowPreference != settings.menuBar.quotaWindowPreference {
+                publishWidgets()
+            }
+        }
+    }
     private var automaticSyncRunning = false
     var isSyncing: Bool { isRefreshing || automaticSyncRunning || isRefreshingPrices }
     var isRefreshing = false
@@ -492,12 +498,17 @@ final class UsageAppModel {
             tokenMenuRevision += 1
         }
         snapshot = latest
-        if changed {
-            widgetRevision += 1
-            let revision = widgetRevision
-            Task { await widgetPublisher.update(latest, revision: revision) }
-        }
+        let previousWidgetRevision = widgetRevision
         acceptSettings(latest.settings, readingRevision: readingRevision)
+        if changed, previousWidgetRevision == widgetRevision { publishWidgets() }
+    }
+
+    private func publishWidgets() {
+        var latest = snapshot
+        latest.settings = settings
+        widgetRevision += 1
+        let revision = widgetRevision
+        Task { [latest] in await widgetPublisher.update(latest, revision: revision) }
     }
 
     func updateDock() {
@@ -776,6 +787,9 @@ private struct SettingsDelta: Sendable {
         if previous.menuBar.label != next.menuBar.label { current.menuBar.label = next.menuBar.label }
         if previous.menuBar.density != next.menuBar.density { current.menuBar.density = next.menuBar.density }
         if previous.menuBar.measure != next.menuBar.measure { current.menuBar.measure = next.menuBar.measure }
+        if previous.menuBar.quotaWindowPreference != next.menuBar.quotaWindowPreference {
+            current.menuBar.quotaWindowPreference = next.menuBar.quotaWindowPreference
+        }
         if previous.menuBar.order != next.menuBar.order { current.menuBar.order = next.menuBar.order }
         if previous.menuBar.visibleProviders != next.menuBar.visibleProviders {
             current.menuBar.visibleProviders = next.menuBar.visibleProviders

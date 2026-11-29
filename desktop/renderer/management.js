@@ -476,6 +476,8 @@ function trayPanel(ctx) {
   const visible = new Set(menu.visibleProviders || ids)
   return panel(t('System tray', '系统托盘'),
     toggleRow(t('Show plan quotas', '显示套餐配额'), menu.showPlanQuota !== false, menuPreference(ctx, 'showPlanQuota')),
+    selectRow(t('Preferred quota window', '优先显示的配额周期'), menu.quotaWindowPreference || 'fiveHour',
+      [['fiveHour', t('5 hours', '5 小时')], ['other', t('Other periods', '其他周期')]], menuPreference(ctx, 'quotaWindowPreference')),
     toggleRow(t('Show multiple account names', '显示多个账户名'), menu.showMultipleAccountLabels === true, menuPreference(ctx, 'showMultipleAccountLabels')),
     selectRow(t('Tray tooltip', '托盘提示'), menu.label || 'quota', [
       ['iconOnly', t('Icon only', '仅图标')], ['tokensToday', t('Tokens today', '今日 Token')],

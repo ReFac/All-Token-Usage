@@ -121,7 +121,8 @@ struct HostedSettingsAccountRow: View {
                      ?? l.text("Account quota unavailable", "暂无账户配额数据"))
                     .font(.caption).foregroundStyle(.secondary)
             } else {
-                ForEach(account.status.windows) { window in
+                let windows = QuotaMenuData.orderedWindows(account.status, now: .now, preference: model.settings.menuBar.quotaWindowPreference)
+                ForEach(windows) { window in
                     HostedSettingsQuotaBar(model: model, provider: account.provider, window: window)
                 }
             }
