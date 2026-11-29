@@ -26,9 +26,17 @@ struct MenuBarSettingsView: View {
                     set: { enabled in model.modifySettings { $0.showMenuBar = enabled } }
                 ))
                 Toggle(l.text("Show plan quotas", "显示套餐配额"), isOn: preference(\.showsPlanQuota))
-                Picker(l.text("Preferred quota window", "优先显示的配额周期"), selection: preference(\.quotaWindowPreference)) {
-                    Text(l.text("5 hours", "5 小时")).tag(QuotaWindowPreference.fiveHour)
-                    Text(l.text("Other periods", "其他周期")).tag(QuotaWindowPreference.other)
+                HStack {
+                    let title = l.text("Preferred quota window", "优先显示的配额周期")
+                    Text(title)
+                    Spacer()
+                    Picker(title, selection: preference(\.quotaWindowPreference)) {
+                        Text(l.text("5 hours", "5 小时")).tag(QuotaWindowPreference.fiveHour)
+                        Text(l.text("Other periods", "其他周期")).tag(QuotaWindowPreference.other)
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .frame(maxWidth: 210)
                 }
                 .help(l.text("Applies to the menu bar, dashboard and quota widget. If the preferred period is unavailable, another reported limit is shown.",
                              "适用于菜单栏、仪表盘和配额小组件。没有所选周期时，会显示其他可用的配额。"))
