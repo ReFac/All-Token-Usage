@@ -6,7 +6,7 @@
 
 [English](./README.md) · **简体中文**
 
-**[下载 Windows x64 安装程序 (.exe)](https://github.com/ReFac/All-Token-Usage/releases/latest/download/All-Token-Usage-windows-x64.exe)** · **[下载 Ubuntu x64 安装包 (.deb)](https://github.com/ReFac/All-Token-Usage/releases/latest/download/All-Token-Usage-ubuntu-x64.deb)**
+**[下载 Mac 版（Apple 芯片）](https://github.com/ReFac/All-Token-Usage/releases/latest/download/All-Token-Usage-macOS-arm64.zip)** · **[下载 Windows x64 安装程序 (.exe)](https://github.com/ReFac/All-Token-Usage/releases/latest/download/All-Token-Usage-windows-x64.exe)** · **[下载 Ubuntu x64 安装包 (.deb)](https://github.com/ReFac/All-Token-Usage/releases/latest/download/All-Token-Usage-ubuntu-x64.deb)**
 
 ### 跨所有 CLI 与主机，清晰追踪 AI Token 用量、API 估算费用与账户配额
 

@@ -6,7 +6,7 @@
 
 **English** · [简体中文](./README.zh-CN.md)
 
-**[Download for Windows x64 (.exe)](https://github.com/ReFac/All-Token-Usage/releases/latest/download/All-Token-Usage-windows-x64.exe)** · **[Download for Ubuntu x64 (.deb)](https://github.com/ReFac/All-Token-Usage/releases/latest/download/All-Token-Usage-ubuntu-x64.deb)**
+**[Download for Mac (Apple silicon)](https://github.com/ReFac/All-Token-Usage/releases/latest/download/All-Token-Usage-macOS-arm64.zip)** · **[Download for Windows x64 (.exe)](https://github.com/ReFac/All-Token-Usage/releases/latest/download/All-Token-Usage-windows-x64.exe)** · **[Download for Ubuntu x64 (.deb)](https://github.com/ReFac/All-Token-Usage/releases/latest/download/All-Token-Usage-ubuntu-x64.deb)**
 
 ### Track AI coding token usage, API costs, and account quotas across every CLI and machine
 
