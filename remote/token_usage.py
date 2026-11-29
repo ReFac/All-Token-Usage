@@ -1538,13 +1538,14 @@ def host_settings(store, refresh=False, state=None, local_sources=None, cursor_c
     if local_sources is None:
         stored_detected = {row.get("provider") for row in store.read("usage.json", {}).values() if not row.get("origin")}
         stored_detected.update(row.get("provider") for row in state.get("inventory") or [] if not row.get("origin"))
+        discovery = extended_scan.InstallationDiscovery(agent.scan_home(), os.environ)
         local_sources = {}
         for provider in PROVIDERS:
             row = state["sources"].get(provider, {})
             preference = options.get(provider, {})
             executable = executables.get(provider)
             detected = bool(row.get("detected") or row.get("files") or row.get("events")
-                            or provider in stored_detected or executable)
+                            or provider in stored_detected or executable or discovery.has(provider))
             if detected or preference:
                 local_sources[provider] = {**row, "detected": detected, "executablePath": executable,
                                            "preference": preference}

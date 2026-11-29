@@ -25,7 +25,8 @@ export function selectedHostViews(ctx, surface = 'settings') {
 
 export function refreshHostView(ctx, surface = 'settings') {
   const origin = hostOrigin(ctx, surface)
-  return ctx.request('hostSettings', { origin, refresh: true })
+  const remote = ctx.request('hostSettings', { origin, refresh: true })
+  return origin === 'all' ? Promise.all([remote, ctx.request('refresh', { kind: 'quota' })]) : remote
 }
 
 export function hostAccountPicker(ctx, row) {

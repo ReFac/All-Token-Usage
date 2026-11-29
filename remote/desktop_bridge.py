@@ -619,14 +619,17 @@ class DesktopBridge:
             results = dict(zip(hosts, pool.map(lambda host: usage.fetch_host_settings(host, refresh), hosts)))
         def save(state):
             current = {item["destination"] for item in self.store.settings()["remoteHosts"]}
-            readings = state.setdefault("hostSettings", {})
-            statuses = state.setdefault("hostSettingsStatus", {})
+            readings = dict(state.get("hostSettings") or {})
+            statuses = dict(state.get("hostSettingsStatus") or {})
             for host, (reading, status) in results.items():
                 if host not in current:
                     continue
-                statuses[host] = status
                 if reading is not None:
+                    statuses.pop(host, None)
                     readings[host] = reading
+                else:
+                    statuses[host] = status
+            state.update(hostSettings=readings, hostSettingsStatus=statuses)
         self.store.mutate("observations.json", {}, save)
         return {host: status for host, (_, status) in results.items()}
 

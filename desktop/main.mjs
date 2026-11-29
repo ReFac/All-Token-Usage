@@ -358,7 +358,10 @@ function installHandlers() {
     const timeout = ['ssh', 'reset', 'pricing'].includes(method) ? 180_000 : 45_000
     const result = await collector.request(method, params, timeout)
     if (method === 'snapshot') applyPreferences(result.settings, result)
-    if (method === 'settings' && params.patch) applyPreferences(result.settings ?? result)
+    if (method === 'settings' && params.patch) {
+      applyPreferences(result.settings ?? result)
+      if (params.patch.hostViewOrigins || params.patch.quotaAccountHostPreferences) emit('data')
+    }
     return result
   })
   handle('desktop:pick', selectPath)
