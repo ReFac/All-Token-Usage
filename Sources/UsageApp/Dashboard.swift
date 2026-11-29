@@ -254,7 +254,7 @@ struct DashboardView: View {
                     .frame(width: 34, height: 34)
                     .background(palette.accent, in: RoundedRectangle(cornerRadius: 9))
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(l.text("Token Usage", "Token 用量")).font(.headline)
+                    Text("All Token Usage").font(.headline)
                     Text(l.text("CLI activity", "CLI 活动")).font(.caption).foregroundStyle(.secondary)
                 }
             }

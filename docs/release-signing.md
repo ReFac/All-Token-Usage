@@ -4,6 +4,8 @@ The updater pins the publisher's Ed25519 public key. The default private key pat
 
 Run `RELEASE_REQUIRE_SIGNATURE=1 ./Scripts/package.sh` to produce updateable archives. Each edition archive has a Base64 `.zip.sig` sidecar. Upload all edition archives with their signatures, the manifest, and `SHA256SUMS.txt` to the same public stable GitHub Release. Use a `vMAJOR.MINOR.PATCH` tag that matches the packaged version.
 
+Publish both desktop archives. `All-Token-Usage-macOS-arm64.zip` contains **All Token Usage.app** for new installs. `Clis-Token-Usage-macOS-arm64.zip` contains the same signed app under the previous bundle filename so older updaters can install it. Sign each archive separately.
+
 ## Apple signing for the desktop and widgets
 
 On a Mac with a Developer ID Application identity and credentials saved with Apple's notarytool, set the identity name and Keychain profile before packaging.

@@ -5,7 +5,7 @@
     <key>CFBundleDevelopmentRegion</key>
     <string>en</string>
     <key>CFBundleDisplayName</key>
-    <string>CLIs Token Usage</string>
+    <string>All Token Usage</string>
     <key>CFBundleExecutable</key>
     <string>UsageWidgets</string>
     <key>CFBundleIdentifier</key>

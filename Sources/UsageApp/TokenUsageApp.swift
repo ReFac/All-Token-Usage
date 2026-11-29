@@ -11,7 +11,7 @@ struct TokenUsageApp: App {
     @NSApplicationDelegateAdaptor(AppLifecycle.self) private var lifecycle
 
     var body: some Scene {
-        Window(model.language.text("Token Usage", "Token 用量"), id: "dashboard") {
+        Window("All Token Usage", id: "dashboard") {
             DashboardHost(model: model, lifecycle: lifecycle)
                 .environment(\.usageSurfaceStyle, model.settings.appearance(for: .app))
                 .surfaceColorScheme(model.settings.theme(for: .app))
@@ -208,6 +208,10 @@ final class UsageAppModel {
         guard pollTask == nil else { return }
         pollTask = Task { [weak self] in
             guard let self else { return }
+            if await GitHubUpdates.migrateLegacyDesktop(at: Bundle.main.bundleURL, paths: paths, activate: NSApp.isActive) {
+                NSApp.terminate(nil)
+                return
+            }
             do {
                 let revision = settingsRevision
                 let stored = try await engine.loadSettings()

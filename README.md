@@ -2,7 +2,7 @@
 
 [简体中文](README.zh-CN.md)
 
-A local macOS dashboard and Terminal tool for tracking AI CLI token usage by conversation and model. The desktop and Terminal editions share the same usage history, settings, prices, and SSH hosts. The interface defaults to English and also supports Simplified Chinese. Choose Dark, Light, or Liquid Glass in Appearance.
+All Token Usage is a local macOS dashboard and Terminal tool for tracking AI tool token usage by conversation and model. The desktop and Terminal editions share the same usage history, settings, prices, and SSH hosts. The interface defaults to English and also supports Simplified Chinese.
 
 ## Install
 
@@ -10,8 +10,8 @@ Download the archive for your edition from [GitHub Releases](https://github.com/
 
 ### Desktop
 
-1. Extract `Clis-Token-Usage-macOS-arm64.zip`.
-2. Move **CLIs Token Usage.app** to **Applications** and open it.
+1. Extract `All-Token-Usage-macOS-arm64.zip`.
+2. Move **All Token Usage.app** to **Applications** and open it.
 3. On first launch, the app installs `token-usage` in `~/.local/bin`. Invoke it as `~/.local/bin/token-usage` or add `~/.local/bin` to your shell's PATH.
 
 The desktop app continues polling after its window closes. Settings has independent switches for the menu bar and Dock icons. Open the app from Applications to bring back its window. The release uses ad hoc signing. If macOS asks you to approve the app, use **System Settings → Privacy & Security → Open Anyway** after verifying the archive against the release checksum.
@@ -71,7 +71,7 @@ Choose **Plans** or **Tokens** at the top of the menu. Plans shows tracked accou
 
 In **Models → Columns**, choose any of the available token, cache, cost and activity columns. Click the same heading three times to cycle through descending, ascending and the original order. Use **Period → Custom** to set an exact interval.
 
-In **Settings → General → Appearance**, choose Follow System, Light or Dark separately for the main window, menu and widgets. Each also has an independent Standard or Liquid Glass material. Right-click the Mac desktop and select **Edit Widgets → CLIs Token Usage** to add Token Totals, Activity Calendar, Usage Overview, Top Models or Account Quota. Right-click an added widget to change its theme and material. WidgetKit schedules refreshes from the app’s last local reading.
+In **Settings → General → Appearance**, choose Follow System, Light or Dark separately for the main window, menu and widgets. Each also has an independent Standard or Liquid Glass material. Right-click the Mac desktop and select **Edit Widgets → All Token Usage** to add Token Totals, Activity Calendar, Usage Overview, Top Models or Account Quota. Right-click an added widget to change its theme and material. WidgetKit schedules refreshes from the app’s last local reading.
 
 The current macOS release uses ad hoc signing. The system registered the widget extension during testing, but its five layouts have not been verified in the desktop gallery. On systems that omit the extension from the gallery, a Developer ID–signed build is needed for further verification.
 
@@ -146,6 +146,8 @@ Local history and settings are stored in `~/Library/Application Support/CLI Toke
 ## Updates and building
 
 The desktop app checks public GitHub Releases at launch and every 12 hours. **Settings → App updates** lets you disable automatic installation or select **Check for updates** and **Install and relaunch**. The updater verifies the signed archive and replaces the installed bundle before relaunching. The refreshed app also updates its installed Terminal command.
+
+If you have **CLIs Token Usage.app**, use the same updater to upgrade to **All Token Usage.app**. The renamed app opens with your existing history and settings.
 
 Use `token-usage updates check` or `token-usage updates install` in Terminal. The install command updates the desktop app when present, or updates the standalone command at `~/.local/bin/token-usage`. The GitHub updater was introduced in v1.1.0. An installation of v1.0.0 needs a one-time upgrade to v1.1.0.
 

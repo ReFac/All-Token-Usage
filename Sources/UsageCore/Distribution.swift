@@ -81,12 +81,12 @@ public struct AppUpdate: Codable, Sendable {
     var githubAssets: [GitHubUpdates.Asset]?
 
     public var canInstallDesktop: Bool {
-        GitHubUpdates.hasSignedAsset("Clis-Token-Usage-macOS-arm64.zip", in: githubAssets)
+        GitHubUpdates.signedDesktopPackage(in: githubAssets) != nil
     }
 }
 
 public enum UpdateFeed {
-    public static let version = "1.5.7"
+    public static let version = "1.5.8"
 
     public static func check(_ url: URL) async throws -> AppUpdate? {
         guard url.isHTTPS else { throw UsageError.operation("The update feed must use HTTPS.") }

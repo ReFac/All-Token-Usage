@@ -212,7 +212,7 @@ struct UsageWidgetView: View {
             if windows.isEmpty {
                 Text(l.text("No reported quotas", "暂无可用配额"))
                     .font(.caption).foregroundStyle(palette.secondary)
-                Text(l.text("Check your accounts in CLIs Token Usage.", "请在 CLIs Token Usage 中检查账户。"))
+                Text(l.text("Check your accounts in All Token Usage.", "请在 All Token Usage 中检查账户。"))
                     .font(.caption2).foregroundStyle(palette.secondary)
             } else {
                 ForEach(Array(windows.prefix(expanded ? 7 : compact ? 2 : 3).enumerated()), id: \.offset) { index, item in

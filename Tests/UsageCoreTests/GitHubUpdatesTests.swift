@@ -23,6 +23,69 @@ import Testing
     #expect(!unsigned.canInstallDesktop)
 }
 
+@Test func desktopUpdaterPrefersTheNewArchiveAndAcceptsACompleteLegacyPair() {
+    let current = "All-Token-Usage-macOS-arm64.zip"
+    let legacy = "Clis-Token-Usage-macOS-arm64.zip"
+    let hash = "sha256:" + String(repeating: "a", count: 64)
+    let assets = [legacy, legacy + ".sig", current, current + ".sig"].map {
+        GitHubUpdates.Asset(name: $0, size: 89, digest: hash, state: "uploaded")
+    }
+    #expect(GitHubUpdates.signedDesktopPackage(in: assets)?.appName == "All Token Usage.app")
+    #expect(GitHubUpdates.signedDesktopPackage(in: assets.filter { $0.name != current + ".sig" })?.appName == "CLIs Token Usage.app")
+    #expect(GitHubUpdates.signedDesktopPackage(in: assets.filter { $0.name.hasSuffix(".zip") }) == nil)
+}
+
+@Test @MainActor func legacyDesktopMigratesWithoutClobberingAnExistingDestination() async throws {
+    let paths = try makeMigrationFixture()
+    defer { try? FileManager.default.removeItem(at: paths.home) }
+    let legacy = paths.home.appending(path: "CLIs Token Usage.app", directoryHint: .isDirectory)
+    let renamed = paths.home.appending(path: "All Token Usage.app", directoryHint: .isDirectory)
+    let unrelated = paths.home.appending(path: "other", directoryHint: .isDirectory)
+    try FileManager.default.createSymbolicLink(at: renamed, withDestinationURL: unrelated)
+    let blocked = await GitHubUpdates.migrateLegacyDesktop(at: legacy, paths: paths) { _ in
+        Issue.record("An existing destination must stop the migration.")
+    }
+    #expect(!blocked)
+    #expect(try FileManager.default.destinationOfSymbolicLink(atPath: renamed.path) == unrelated.path)
+    #expect(try GitHubUpdates.desktopVersion(at: legacy) == UpdateFeed.version)
+
+    try FileManager.default.removeItem(at: renamed)
+    let moved = await GitHubUpdates.migrateLegacyDesktop(at: legacy, paths: paths) { bundle in
+        #expect(bundle.path == renamed.path)
+        let version = try GitHubUpdates.desktopVersion(at: bundle)
+        #expect(version == UpdateFeed.version)
+    }
+    #expect(moved)
+    #expect(!FileManager.default.fileExists(atPath: legacy.path))
+    #expect(try GitHubUpdates.desktopVersion(at: renamed) == UpdateFeed.version)
+}
+
+@Test @MainActor func desktopMigrationRestoresTheLegacyNameIfRelaunchFails() async throws {
+    let paths = try makeMigrationFixture()
+    defer { try? FileManager.default.removeItem(at: paths.home) }
+    let legacy = paths.home.appending(path: "CLIs Token Usage.app", directoryHint: .isDirectory)
+    let failed = await GitHubUpdates.migrateLegacyDesktop(at: legacy, paths: paths) { renamed in
+        #expect(FileManager.default.fileExists(atPath: renamed.path))
+        throw CocoaError(.executableNotLoadable)
+    }
+    #expect(!failed)
+    #expect(try GitHubUpdates.desktopVersion(at: legacy) == UpdateFeed.version)
+    #expect(!FileManager.default.fileExists(atPath: paths.home.appending(path: "All Token Usage.app").path))
+}
+
+private func makeMigrationFixture() throws -> AppPaths {
+    let home = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString, directoryHint: .isDirectory)
+    let contents = home.appending(path: "CLIs Token Usage.app/Contents", directoryHint: .isDirectory)
+    try FileManager.default.createDirectory(at: contents, withIntermediateDirectories: true)
+    let info = [
+        "CFBundleIdentifier": "io.github.clis-token-usage", "CFBundlePackageType": "APPL",
+        "CFBundleExecutable": "TokenUsage", "CFBundleShortVersionString": UpdateFeed.version,
+    ]
+    let plist = try PropertyListSerialization.data(fromPropertyList: info, format: .xml, options: 0)
+    try plist.write(to: contents.appending(path: "Info.plist"))
+    return AppPaths(home: home, dataDirectory: home.appending(path: "usage", directoryHint: .isDirectory))
+}
+
 @Test func updateSignatureRejectsModifiedArchives() throws {
     let signingKey = Curve25519.Signing.PrivateKey()
     let publicKey = signingKey.publicKey.rawRepresentation.base64EncodedString()

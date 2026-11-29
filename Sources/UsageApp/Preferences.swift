@@ -26,7 +26,7 @@ struct PreferencesView: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
-                pageHeading(l.text("Settings", "设置"), subtitle: l.text("Manage how Token Usage runs and collects data.", "管理 Token 用量的运行与数据采集方式。"))
+                pageHeading(l.text("Settings", "设置"), subtitle: l.text("Manage how All Token Usage runs and collects data.", "管理 All Token Usage 的运行与数据采集方式。"))
                 Picker(l.text("Settings section", "设置分类"), selection: $model.settingsPage) {
                     ForEach(SettingsPage.allCases) { item in Text(item.title(l)).tag(item) }
                 }

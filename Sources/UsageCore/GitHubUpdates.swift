@@ -9,9 +9,25 @@ public enum GitHubUpdates {
     static let signingPublicKey = "DSSB65hsVNP2FnR26cKjM1pV00EjOKNM0/6hhMoUFzM="
     private static let metadataURL = URL(string: "https://api.github.com/repos/\(repository)/releases/latest")!
     private static let bundleIdentifier = "io.github.clis-token-usage"
-    private static let appName = "CLIs Token Usage.app"
-    private static let desktopAsset = "Clis-Token-Usage-macOS-arm64.zip"
     private static let terminalAsset = "Clis-Token-Usage-terminal-macOS-arm64.zip"
+
+    enum DesktopPackage: CaseIterable {
+        case current, legacy
+
+        var appName: String {
+            switch self {
+            case .current: "All Token Usage.app"
+            case .legacy: "CLIs Token Usage.app"
+            }
+        }
+
+        var assetName: String {
+            switch self {
+            case .current: "All-Token-Usage-macOS-arm64.zip"
+            case .legacy: "Clis-Token-Usage-macOS-arm64.zip"
+            }
+        }
+    }
 
     struct Asset: Codable, Sendable {
         let name: String
@@ -60,7 +76,9 @@ public enum GitHubUpdates {
             URL(filePath: "/Applications", directoryHint: .isDirectory),
             paths.home.appending(path: "Applications", directoryHint: .isDirectory),
         ]
-        return locations.map { $0.appending(path: appName, directoryHint: .isDirectory) }
+        return DesktopPackage.allCases.flatMap { package in
+            locations.map { $0.appending(path: package.appName, directoryHint: .isDirectory) }
+        }
             .first { (try? desktopVersion(at: $0)) != nil }
     }
 
@@ -90,10 +108,13 @@ public enum GitHubUpdates {
             throw UsageError.operation("This update is already installed.")
         }
 
-        let staging = try await stage(update, asset: desktopAsset, beside: destination)
+        guard let package = signedDesktopPackage(in: update.githubAssets) else {
+            throw UsageError.invalidData("This release does not include a signed update for this edition.")
+        }
+        let staging = try await stage(update, asset: package.assetName, beside: destination)
         var discardStaging = true
         defer { if discardStaging { try? FileManager.default.removeItem(at: staging) } }
-        let replacement = staging.appending(path: appName, directoryHint: .isDirectory)
+        let replacement = staging.appending(path: package.appName, directoryHint: .isDirectory)
         guard try desktopVersion(at: replacement) == update.version else {
             throw UsageError.invalidData("The signed application version does not match the release.")
         }
@@ -106,24 +127,10 @@ public enum GitHubUpdates {
         guard try desktopVersion(at: destination) == original else {
             throw UsageError.operation("Another process updated the application.")
         }
-        let formerInstances = NSRunningApplication.runningApplications(withBundleIdentifier: bundleIdentifier)
-            .filter { $0.bundleURL?.standardizedFileURL.path == destination.standardizedFileURL.path }
+        let formerInstances = runningInstances(at: destination)
         try exchange(destination, replacement)
         do {
-            let configuration = NSWorkspace.OpenConfiguration()
-            configuration.createsNewApplicationInstance = true
-            configuration.addsToRecentItems = false
-            configuration.activates = activate
-            let launched = try await NSWorkspace.shared.openApplication(at: destination, configuration: configuration)
-            try? await Task.sleep(for: .milliseconds(500))
-            guard !launched.isTerminated,
-                  !formerInstances.contains(where: { $0.processIdentifier == launched.processIdentifier }) else {
-                throw UsageError.operation("The new application instance did not start.")
-            }
-            for former in formerInstances where former.processIdentifier != launched.processIdentifier
-                && former.processIdentifier != ProcessInfo.processInfo.processIdentifier {
-                _ = former.terminate()
-            }
+            try await relaunchDesktop(at: destination, replacing: formerInstances, activate: activate)
         } catch {
             do { try exchange(destination, replacement) }
             catch {
@@ -132,6 +139,62 @@ public enum GitHubUpdates {
             }
             throw UsageError.operation("The new app did not relaunch. The previous version was restored.")
         }
+    }
+
+    @MainActor
+    public static func migrateLegacyDesktop(
+        at destination: URL, paths: AppPaths = AppPaths(), activate: Bool = true
+    ) async -> Bool {
+        await migrateLegacyDesktop(at: destination, paths: paths) { renamed in
+            try await relaunchDesktop(at: renamed, replacing: runningInstances(at: destination), activate: activate)
+        }
+    }
+
+    @MainActor
+    static func migrateLegacyDesktop(
+        at destination: URL, paths: AppPaths, launch: (URL) async throws -> Void
+    ) async -> Bool {
+        guard destination.lastPathComponent == DesktopPackage.legacy.appName,
+              (try? desktopVersion(at: destination)) == UpdateFeed.version else { return false }
+        let renamed = destination.deletingLastPathComponent()
+            .appending(path: DesktopPackage.current.appName, directoryHint: .isDirectory)
+        guard let lock = await awaitMigrationLock(paths) else { return false }
+        defer { close(lock) }
+        guard (try? desktopVersion(at: destination)) == UpdateFeed.version,
+              renamex_np(destination.path, renamed.path, UInt32(RENAME_EXCL)) == 0 else { return false }
+        do {
+            try await launch(renamed)
+            return true
+        } catch {
+            _ = renamex_np(renamed.path, destination.path, UInt32(RENAME_EXCL))
+            return false
+        }
+    }
+
+    @MainActor
+    private static func runningInstances(at destination: URL) -> [NSRunningApplication] {
+        NSRunningApplication.runningApplications(withBundleIdentifier: bundleIdentifier)
+            .filter { $0.bundleURL?.standardizedFileURL.path == destination.standardizedFileURL.path }
+    }
+
+    @MainActor
+    private static func relaunchDesktop(
+        at destination: URL, replacing formerInstances: [NSRunningApplication], activate: Bool
+    ) async throws {
+        let configuration = NSWorkspace.OpenConfiguration()
+        configuration.createsNewApplicationInstance = true
+        configuration.addsToRecentItems = false
+        configuration.activates = activate
+        let environment = ProcessInfo.processInfo.environment
+        configuration.environment = environment.filter { $0.key == "HOME" || $0.key == "CFFIXED_USER_HOME" }
+        let launched = try await NSWorkspace.shared.openApplication(at: destination, configuration: configuration)
+        try? await Task.sleep(for: .milliseconds(500))
+        let currentProcess = ProcessInfo.processInfo.processIdentifier
+        guard !launched.isTerminated, launched.processIdentifier != currentProcess,
+              !formerInstances.contains(where: { $0.processIdentifier == launched.processIdentifier }) else {
+            throw UsageError.operation("The new application instance did not start.")
+        }
+        for former in formerInstances where former.processIdentifier != currentProcess { _ = former.terminate() }
     }
 
     public static func installTerminal(_ update: AppUpdate, paths: AppPaths = AppPaths(), current: URL) async throws {
@@ -159,10 +222,12 @@ public enum GitHubUpdates {
         _ = try TerminalInstaller.install(bundled: executable, paths: paths, replacingExecutable: current)
     }
 
-    static func hasSignedAsset(_ name: String, in assets: [Asset]?) -> Bool {
-        guard let assets else { return false }
-        return asset(named: name, max: 100_000_000, in: assets) != nil
-            && asset(named: name + ".sig", max: 512, in: assets) != nil
+    static func signedDesktopPackage(in assets: [Asset]?) -> DesktopPackage? {
+        guard let assets else { return nil }
+        return DesktopPackage.allCases.first {
+            asset(named: $0.assetName, max: 100_000_000, in: assets) != nil
+                && asset(named: $0.assetName + ".sig", max: 512, in: assets) != nil
+        }
     }
 
     static func verifySignature(_ payload: Data, using signature: Data, publicKey rawKey: String = signingPublicKey) throws {
@@ -253,6 +318,26 @@ public enum GitHubUpdates {
     }
 
     private static func acquireLock(_ paths: AppPaths) throws -> Int32 {
+        guard let descriptor = try availableLock(paths) else {
+            throw UsageError.operation("Another update is in progress.")
+        }
+        return descriptor
+    }
+
+    private static func awaitMigrationLock(_ paths: AppPaths) async -> Int32? {
+        do {
+            // The previous updater holds this lock while it waits for the app to start.
+            for _ in 0..<12 {
+                if let descriptor = try availableLock(paths) { return descriptor }
+                try await Task.sleep(for: .milliseconds(250))
+            }
+        } catch {
+            return nil
+        }
+        return nil
+    }
+
+    private static func availableLock(_ paths: AppPaths) throws -> Int32? {
         try FileManager.default.createDirectory(
             at: paths.dataDirectory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700]
         )
@@ -260,8 +345,10 @@ public enum GitHubUpdates {
                               O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, mode_t(0o600))
         guard descriptor >= 0 else { throw UsageError.operation("The update lock could not be opened.") }
         guard flock(descriptor, LOCK_EX | LOCK_NB) == 0 else {
+            let error = errno
             close(descriptor)
-            throw UsageError.operation("Another update is in progress.")
+            if error == EWOULDBLOCK { return nil }
+            throw UsageError.operation("The update lock could not be acquired.")
         }
         return descriptor
     }

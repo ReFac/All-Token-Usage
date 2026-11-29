@@ -8,7 +8,7 @@
 
 从 [GitHub Releases](https://github.com/ReFac/All-Token-Usage/releases/latest) 下载对应版本。
 
-- **macOS 完整版**支持 macOS 26 及以上、Apple Silicon。解压 `Clis-Token-Usage-macOS-arm64.zip`，将应用放入「应用程序」并打开。首次启动会安装 `~/.local/bin/token-usage`。
+- **macOS 完整版**支持 macOS 26 及以上、Apple Silicon。解压 `All-Token-Usage-macOS-arm64.zip`，将 **All Token Usage.app** 放入「应用程序」并打开。首次启动会安装 `~/.local/bin/token-usage`。
 - **Terminal 版**也支持 macOS 26 及以上、Apple Silicon。解压 `Clis-Token-Usage-terminal-macOS-arm64.zip`，将 `token-usage` 安装到 `~/.local/bin`，可用 `token-usage help` 查看命令。
 - **便携 Terminal 版（原服务端）**支持 Linux、Windows 的 x64 与 ARM64，需要对应架构的 Python 3.9 及以上。Apple Silicon 上使用原生 Terminal 版。解压 `Clis-Token-Usage-server.zip` 后，在 macOS 或 Linux 执行 `./install.sh`，在 Windows PowerShell 执行 `.\install.ps1`。完整帮助可用 `token-usage help` 或 `token-usage help 命令` 查看。 [服务端安装指引](remote/README.md)
 
@@ -36,7 +36,7 @@
 
 「设置 → 布局 → 活动日历范围」可选择 3–12 个月，默认 5 个月。此设置适用于菜单栏和概览「全部时间」的活动日历。选择「全部时间」时，概览的每日 Token 图表显示最近 30 天。
 
-「设置 → 通用 → 外观」可为主窗口、菜单栏和小组件分别选择跟随系统、浅色或深色主题。每处也可以独立选择标准材质或液态玻璃。在 Mac 桌面右键选择「编辑小组件」，搜索 CLIs Token Usage，可以添加 Token 总量、活动日历、用量概览、模型排行或账户配额。右键小组件可更改当前小组件的主题和材质。小组件显示本机最后一次同步的数据。
+「设置 → 通用 → 外观」可为主窗口、菜单栏和小组件分别选择跟随系统、浅色或深色主题。每处也可以独立选择标准材质或液态玻璃。在 Mac 桌面右键选择「编辑小组件」，搜索 All Token Usage，可以添加 Token 总量、活动日历、用量概览、模型排行或账户配额。右键小组件可更改当前小组件的主题和材质。小组件显示本机最后一次同步的数据。
 
 当前 macOS 发布包使用临时签名。测试中系统已注册小组件扩展，五种布局在桌面图库中的可见性仍待验证。如果图库中找不到应用，仍需使用 Developer ID 签名的构建验证。
 
@@ -53,5 +53,7 @@ Kimi 会员配额支持 Kimi Code 登录和对应的控制台密钥，可显示�
 ## 自动更新
 
 完整版默认从公开 GitHub Releases 自动检查并安装新版本。也可在「设置 → 应用更新」中立即检查，选择「安装并重新启动」。应用下载并验签后替换原应用，重启后同步更新已安装的 Terminal 命令。
+
+已安装 **CLIs Token Usage.app** 的用户可通过同一个更新器升级到 **All Token Usage.app**，继续使用原有的用量历史和设置。
 
 终端支持 `token-usage updates check` 和 `token-usage updates install`。v1.0.0 需先升级到 v1.1.0，后续版本即可通过更新器安装。
