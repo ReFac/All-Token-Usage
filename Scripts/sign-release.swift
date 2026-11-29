@@ -111,6 +111,52 @@ private func verify(_ archives: [String], using key: Curve25519.Signing.PublicKe
     }
 }
 
+private struct UpdateManifest: Codable {
+    let version: String
+    let url: URL
+    var signatures: [String: String]?
+}
+
+private func updateManifest(_ arguments: [String], signing: Bool) throws {
+    let expected = try publicKey(arguments[1])
+    let destination = URL(filePath: arguments[2])
+    let archives = arguments.dropFirst(3).map { URL(filePath: $0) }
+    guard Set(archives.map(\.lastPathComponent)).count == archives.count else {
+        throw SigningError.failure("Release archives must have distinct filenames.")
+    }
+
+    var manifest = try JSONDecoder().decode(UpdateManifest.self, from: Data(contentsOf: destination))
+    if signing {
+        let key = try readKey()
+        guard key.publicKey.rawRepresentation == expected.rawRepresentation else {
+            throw SigningError.failure("The release key does not match the public key in the app source.")
+        }
+        manifest.signatures = try Dictionary(uniqueKeysWithValues: archives.map { archive in
+            let bytes = try Data(contentsOf: archive, options: .mappedIfSafe)
+            return (archive.lastPathComponent, try key.signature(for: bytes).base64EncodedString())
+        })
+    }
+    guard let signatures = manifest.signatures,
+          Set(signatures.keys) == Set(archives.map(\.lastPathComponent)) else {
+        throw SigningError.failure("The manifest does not list exactly the requested archives.")
+    }
+    for archive in archives {
+        let name = archive.lastPathComponent
+        let bytes = try Data(contentsOf: archive, options: .mappedIfSafe)
+        guard let signature = signatures[name].flatMap({ Data(base64Encoded: $0) }), signature.count == 64,
+              expected.isValidSignature(signature, for: bytes) else {
+            throw SigningError.failure("Invalid manifest signature for \(name).")
+        }
+    }
+    if signing {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
+        var output = try encoder.encode(manifest)
+        output.append(0x0a)
+        try output.write(to: destination, options: .atomic)
+    }
+}
+
 private func run(_ arguments: [String]) throws {
     switch arguments {
     case ["generate"]:
@@ -118,8 +164,12 @@ private func run(_ arguments: [String]) throws {
     case ["public-key"]:
         print(try readKey().publicKey.rawRepresentation.base64EncodedString())
     default:
+        if arguments.count >= 4, let command = arguments.first, command == "manifest" || command == "verify-manifest" {
+            try updateManifest(arguments, signing: command == "manifest")
+            return
+        }
         guard arguments.count >= 3, let command = arguments.first, command == "sign" || command == "verify" else {
-            throw SigningError.failure("Usage: swift Scripts/sign-release.swift generate | public-key | sign <public-key> <zip>… | verify <public-key> <zip>…")
+            throw SigningError.failure("Usage: swift Scripts/sign-release.swift generate | public-key | manifest <public-key> <update.json> <archive>… | verify-manifest <public-key> <update.json> <archive>… | sign <public-key> <archive>… | verify <public-key> <archive>…")
         }
         let expected = try publicKey(arguments[1])
         let archives = Array(arguments.dropFirst(2))

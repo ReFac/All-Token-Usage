@@ -6,6 +6,8 @@
 
 [English](./README.md) · **简体中文**
 
+**[下载 Windows x64 安装程序 (.exe)](https://github.com/ReFac/All-Token-Usage/releases/latest/download/All-Token-Usage-windows-x64.exe)** · **[下载 Ubuntu x64 安装包 (.deb)](https://github.com/ReFac/All-Token-Usage/releases/latest/download/All-Token-Usage-ubuntu-x64.deb)**
+
 ### 跨所有 CLI 与主机，清晰追踪 AI Token 用量、API 估算费用与账户配额
 
 本地优先的桌面看板、菜单栏监视器、**5 款 macOS 原生桌面小组件**，以及与桌面端共享数据的终端 / SSH 采集器 —— 开箱覆盖 **51 项 AI 编程工具与套餐目录**，支持 macOS、Windows 与 Ubuntu。
@@ -13,6 +15,9 @@
 </div>
 
 ---
+
+<a id="install"></a>
+<a id="安装"></a>
 
 ## ⚡ 快速开始
 
@@ -23,8 +28,8 @@
 | **macOS 完整版** | macOS 26+，Apple Silicon，含菜单栏与 5 款桌面小组件 | [下载 Mac 应用](https://github.com/ReFac/All-Token-Usage/releases/latest/download/All-Token-Usage-macOS-arm64.zip) | [Mac 应用安装步骤](#macos-完整版) |
 | **Windows 桌面版** | Windows x64（Intel 或 AMD） | [下载 EXE](https://github.com/ReFac/All-Token-Usage/releases/latest/download/All-Token-Usage-windows-x64.exe) | [Windows 安装说明](desktop/README.zh-CN.md#安装) |
 | **Ubuntu 桌面版** | Ubuntu 24.04+ x64（Intel 或 AMD） | [下载 DEB](https://github.com/ReFac/All-Token-Usage/releases/latest/download/All-Token-Usage-ubuntu-x64.deb) · [AppImage](https://github.com/ReFac/All-Token-Usage/releases/latest/download/All-Token-Usage-ubuntu-x64.AppImage) | [Ubuntu 安装说明](desktop/README.zh-CN.md#安装) |
-| **macOS 原生终端版** | macOS 26+，Apple Silicon | [下载 Mac CLI](https://github.com/ReFac/All-Token-Usage/releases/latest/download/Clis-Token-Usage-terminal-macOS-arm64.zip) | [终端安装步骤](#macos-原生终端版) |
-| **便携终端与 SSH 版** | Linux 或 Windows，x64 或 ARM64，需 Python 3.9+ | [下载便携终端版](https://github.com/ReFac/All-Token-Usage/releases/latest/download/Clis-Token-Usage-server.zip) | [便携版安装说明](remote/README.md) |
+| **macOS 原生终端版** | macOS 26+，Apple Silicon | [下载 Mac CLI](https://github.com/ReFac/All-Token-Usage/releases/latest/download/All-Token-Usage-terminal-macOS-arm64.zip) | [终端安装步骤](#macos-原生终端版) |
+| **便携终端与 SSH 版** | Linux 或 Windows，x64 或 ARM64，需 Python 3.9+ | [下载便携终端版](https://github.com/ReFac/All-Token-Usage/releases/latest/download/All-Token-Usage-server.zip) | [便携版安装说明](remote/README.md) |
 
 如需 Windows 或 Ubuntu ARM64 桌面版，可参照[本地构建说明](desktop/README.zh-CN.md#本地构建)。
 
@@ -41,7 +46,7 @@
 
 ### macOS 原生终端版
 
-解压 `Clis-Token-Usage-terminal-macOS-arm64.zip` 后在解压目录执行：
+解压 `All-Token-Usage-terminal-macOS-arm64.zip` 后在解压目录执行：
 
 ```sh
 mkdir -p ~/.local/bin
@@ -52,7 +57,7 @@ ditto ./RemoteAgent ~/.local/bin/RemoteAgent
 
 ### 便携终端与 SSH 版
 
-在 Linux 或 Windows 下载 `Clis-Token-Usage-server.zip`（需要对应架构的 Python 3.9+；读取 Codex 压缩归档需 Python 3.14 或 `zstd` 命令）：
+在 Linux 或 Windows 下载 `All-Token-Usage-server.zip`（需要对应架构的 Python 3.9+；读取 Codex 压缩归档需 Python 3.14 或 `zstd` 命令）：
 
 - **Linux**：运行 `./install.sh`
 - **Windows（PowerShell）**：运行 `.\install.ps1`

@@ -1,6 +1,7 @@
 """Exercise the installed Terminal launcher with local, synthetic data only."""
 
 from contextlib import closing
+import base64
 import datetime as dt
 from hashlib import sha256
 import json
@@ -150,6 +151,41 @@ def check_native_source_paths(agent, root):
         assert {row["conversationID"]: row["tokens"]["total"] for row in rows} == {"insiders": 5, "t3": 5}
 
 
+def check_update_manifest(cli):
+    signature = bytes(range(64))
+    encoded = base64.b64encode(signature).decode()
+    def resolve(name, manifest=None, *, sidecar=False, wrong_digest=False):
+        payloads = {name: b"fixture archive"}
+        if manifest is not None:
+            payloads["update.json"] = json.dumps(manifest).encode()
+        if sidecar:
+            payloads[name + ".sig"] = (encoded + "\n").encode()
+        assets = [{"name": key, "state": "uploaded", "size": len(value),
+                   "digest": "sha256:" + ("0" * 64 if key == "update.json" and wrong_digest
+                                           else sha256(value).hexdigest())} for key, value in payloads.items()]
+        def fetch(url, maximum, strict):
+            assert url.startswith(cli.GITHUB + "/releases/download/v2.0.0/") and strict
+            data = payloads[url.rsplit("/", 1)[1]]
+            assert len(data) <= maximum
+            return data
+        with mock.patch.object(cli, "download", side_effect=fetch):
+            return cli.portable_release_package({"version": "2.0.0", "assets": assets})
+
+    name = cli.SERVER_ASSET
+    manifest = {"version": "2.0.0", "signatures": {name: encoded}}
+    assert resolve(name, manifest) == (name, signature)
+    assert resolve(cli.LEGACY_SERVER_ASSET, {"version": "2.0.0"}, sidecar=True) == (cli.LEGACY_SERVER_ASSET, signature)
+    assert resolve(name, sidecar=True) == (name, signature)
+    for invalid, wrong_digest in ((manifest, True), ({**manifest, "version": "1.0.0"}, False),
+                                  ({**manifest, "signatures": {name: "invalid"}}, False)):
+        try:
+            resolve(name, invalid, sidecar=True, wrong_digest=wrong_digest)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("Accepted an invalid release manifest")
+
+
 def check_live_polling(root, target):
     runtime = target if os.name == "nt" else target / ".token-usage-runtime"
     sys.path.insert(0, str(runtime))
@@ -157,6 +193,7 @@ def check_live_polling(root, target):
         import token_usage as cli
     finally:
         sys.path.pop(0)
+    check_update_manifest(cli)
 
     # Compare standard tier and discounted prices from two formats that also list alternate rates.
     prices = cli.accounts

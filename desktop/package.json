@@ -1,7 +1,7 @@
 {
   "name": "all-token-usage",
   "productName": "All Token Usage",
-  "version": "1.6.6",
+  "version": "1.6.7",
   "private": true,
   "description": "Track AI tool tokens, API costs, and account quotas on Windows and Ubuntu.",
   "author": {

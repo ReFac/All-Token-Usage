@@ -6,6 +6,8 @@
 
 **English** · [简体中文](./README.zh-CN.md)
 
+**[Download for Windows x64 (.exe)](https://github.com/ReFac/All-Token-Usage/releases/latest/download/All-Token-Usage-windows-x64.exe)** · **[Download for Ubuntu x64 (.deb)](https://github.com/ReFac/All-Token-Usage/releases/latest/download/All-Token-Usage-ubuntu-x64.deb)**
+
 ### Track AI coding token usage, API costs, and account quotas across every CLI and machine
 
 A local-first desktop dashboard, menu bar monitor, **5 native macOS widgets**, and shared Terminal / SSH collector covering **51 AI coding tool & plan entries** across macOS, Windows, and Ubuntu.
@@ -13,6 +15,8 @@ A local-first desktop dashboard, menu bar monitor, **5 native macOS widgets**, a
 </div>
 
 ---
+
+<a id="install"></a>
 
 ## ⚡ Quick Start
 
@@ -23,8 +27,8 @@ Download the latest release for your platform.
 | **macOS Desktop** | macOS 26+ on Apple silicon, includes menu bar and 5 widgets | [Download Mac app](https://github.com/ReFac/All-Token-Usage/releases/latest/download/All-Token-Usage-macOS-arm64.zip) | [Mac app guide](#macos-desktop) |
 | **Windows Desktop** | Windows x64 (Intel or AMD) | [Download EXE](https://github.com/ReFac/All-Token-Usage/releases/latest/download/All-Token-Usage-windows-x64.exe) | [Windows guide](desktop/README.md#install) |
 | **Ubuntu Desktop** | Ubuntu 24.04+ x64 (Intel or AMD) | [Download DEB](https://github.com/ReFac/All-Token-Usage/releases/latest/download/All-Token-Usage-ubuntu-x64.deb) · [AppImage](https://github.com/ReFac/All-Token-Usage/releases/latest/download/All-Token-Usage-ubuntu-x64.AppImage) | [Ubuntu guide](desktop/README.md#install) |
-| **macOS Native Terminal** | macOS 26+ on Apple silicon | [Download Mac CLI](https://github.com/ReFac/All-Token-Usage/releases/latest/download/Clis-Token-Usage-terminal-macOS-arm64.zip) | [Terminal guide](#macos-native-terminal) |
-| **Portable Terminal & SSH** | Linux or Windows, x64 or ARM64, Python 3.9+ | [Download portable CLI](https://github.com/ReFac/All-Token-Usage/releases/latest/download/Clis-Token-Usage-server.zip) | [Portable guide](remote/README.md) |
+| **macOS Native Terminal** | macOS 26+ on Apple silicon | [Download Mac CLI](https://github.com/ReFac/All-Token-Usage/releases/latest/download/All-Token-Usage-terminal-macOS-arm64.zip) | [Terminal guide](#macos-native-terminal) |
+| **Portable Terminal & SSH** | Linux or Windows, x64 or ARM64, Python 3.9+ | [Download portable CLI](https://github.com/ReFac/All-Token-Usage/releases/latest/download/All-Token-Usage-server.zip) | [Portable guide](remote/README.md) |
 
 For a Windows or Ubuntu ARM64 desktop build, see the [native build instructions](desktop/README.md#build).
 
@@ -41,7 +45,7 @@ The desktop app shares the same usage history, settings, official prices, and SS
 
 ### macOS Native Terminal
 
-Extract `Clis-Token-Usage-terminal-macOS-arm64.zip` and install the shared binary and remote runtime:
+Extract `All-Token-Usage-terminal-macOS-arm64.zip` and install the shared binary and remote runtime:
 
 ```sh
 mkdir -p ~/.local/bin
@@ -52,7 +56,7 @@ ditto ./RemoteAgent ~/.local/bin/RemoteAgent
 
 ### Portable Terminal & SSH
 
-Download `Clis-Token-Usage-server.zip` on Linux or Windows (Python 3.9+ required; Codex Zstandard archives use Python 3.14 or the `zstd` command):
+Download `All-Token-Usage-server.zip` on Linux or Windows (Python 3.9+ required; Codex Zstandard archives use Python 3.14 or the `zstd` command):
 
 - **Linux**: run `./install.sh`
 - **Windows (PowerShell)**: run `.\install.ps1`

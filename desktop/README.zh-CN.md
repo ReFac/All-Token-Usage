@@ -12,7 +12,7 @@
 - **Ubuntu 24.04 及以上**。下载 [Ubuntu 软件包](https://github.com/ReFac/All-Token-Usage/releases/latest/download/All-Token-Usage-ubuntu-x64.deb)，用系统安装器打开，或在下载目录执行 `sudo apt install ./All-Token-Usage-ubuntu-x64.deb`。
 - **Ubuntu AppImage**。下载[便携 AppImage](https://github.com/ReFac/All-Token-Usage/releases/latest/download/All-Token-Usage-ubuntu-x64.AppImage)，执行 `chmod +x All-Token-Usage-ubuntu-x64.AppImage` 后打开。需要持久化采集 Hook 时使用 DEB 版。
 
-ARM64 设备可下载[便携终端与 SSH 版](https://github.com/ReFac/All-Token-Usage/releases/latest/download/Clis-Token-Usage-server.zip)，也可按[本地构建说明](#本地构建)编译桌面版。
+ARM64 设备可下载[便携终端与 SSH 版](https://github.com/ReFac/All-Token-Usage/releases/latest/download/All-Token-Usage-server.zip)，也可按[本地构建说明](#本地构建)编译桌面版。
 
 采集运行环境随安装包提供。SSH 使用系统的 OpenSSH 客户端。已检测到但无权读取的 Cursor 账户用量，可在「账户 → Cursor」配置本人授权的会话凭据。
 

@@ -41,9 +41,9 @@ mkdir -p "$output" "$staging/AppIcon.iconset"
 
 app="$staging/All Token Usage.app"
 desktop_archive="All-Token-Usage-macOS-arm64.zip"
-legacy_desktop_archive="Clis-Token-Usage-macOS-arm64.zip"
-terminal_archive="Clis-Token-Usage-terminal-macOS-arm64.zip"
-server_archive="Clis-Token-Usage-server.zip"
+terminal_archive="All-Token-Usage-terminal-macOS-arm64.zip"
+server_folder="All-Token-Usage-server"
+server_archive="$server_folder.zip"
 artwork_bundle="$app/Contents/Resources/CLIsTokenUsage_UsageApp.bundle"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources/RemoteAgent" "$staging/Terminal/RemoteAgent"
 remote_payload=(remote/token_usage.py remote/token_usage_agent.py remote/portable_accounts.py remote/portable_profiles.py remote/extended_scan.py remote/extended_logs.py remote/extended_sqlite.py remote/extended_hooks.py remote/lmstudio_reader.py)
@@ -107,22 +107,13 @@ ditto -c -k --keepParent "$app" "$staging/$desktop_archive"
 cp "$app/Contents/Resources/RemoteAgent/token-usage-scan" "$staging/Terminal/RemoteAgent/"
 cp "$app/Contents/Resources/token-usage" "$staging/Terminal/token-usage"
 
-# Updaters shipped before the rename expect the previous bundle filename.
-legacy_app="$staging/CLIs Token Usage.app"
-mv "$app" "$legacy_app"
-codesign --verify --deep --strict "$legacy_app"
-if [[ -n "${NOTARYTOOL_PROFILE:-}" ]]; then
-    xcrun stapler validate "$legacy_app"
-fi
-ditto -c -k --keepParent "$legacy_app" "$staging/$legacy_desktop_archive"
-
 ditto -c -k "$staging/Terminal" "$staging/$terminal_archive"
-mkdir "$staging/Clis-Token-Usage-server"
-cp "${remote_payload[@]}" remote/install.sh remote/install.ps1 "$staging/Clis-Token-Usage-server/"
-cp remote/README.md remote/SOURCE_FORMATS.md "$staging/Clis-Token-Usage-server/"
-cp Sources/UsageApp/ProviderLogos/TokenTracker-LICENSE.txt "$staging/Clis-Token-Usage-server/"
+mkdir "$staging/$server_folder"
+cp "${remote_payload[@]}" remote/install.sh remote/install.ps1 "$staging/$server_folder/"
+cp remote/README.md remote/SOURCE_FORMATS.md "$staging/$server_folder/"
+cp Sources/UsageApp/ProviderLogos/TokenTracker-LICENSE.txt "$staging/$server_folder/"
 cp remote/SOURCE_FORMATS.md "$staging/Terminal/"
-ditto -c -k --keepParent "$staging/Clis-Token-Usage-server" "$staging/$server_archive"
+ditto -c -k --keepParent "$staging/$server_folder" "$staging/$server_archive"
 
 release_version="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' Packaging/Info.plist)"
 tag="v$release_version"
@@ -134,19 +125,14 @@ cat > "$staging/update.json" <<MANIFEST
   "url": "https://github.com/$repo/releases/tag/$tag"
 }
 MANIFEST
-archives=("$desktop_archive" "$legacy_desktop_archive" "$terminal_archive" "$server_archive")
+archives=("$desktop_archive" "$terminal_archive" "$server_archive")
 assets=("${archives[@]}" update.json)
 if [[ -n "${expected_signing_key:-}" ]]; then
     archive_paths=()
     for archive in "${archives[@]}"; do
         archive_paths+=("$staging/$archive")
-        assets+=("$archive.sig")
     done
-    swift Scripts/sign-release.swift sign "$expected_signing_key" "${archive_paths[@]}"
-else
-    for archive in "${archives[@]}"; do
-        rm -f -- "$output/$archive.sig"
-    done
+    swift Scripts/sign-release.swift manifest "$expected_signing_key" "$staging/update.json" "${archive_paths[@]}"
 fi
 (
     cd "$staging"
@@ -154,5 +140,12 @@ fi
 )
 for asset in "${assets[@]}" SHA256SUMS.txt; do
     mv -f "$staging/$asset" "$output/$asset"
+done
+# Retire the files produced by previous versions of this packager.
+for archive in Clis-Token-Usage-{macOS-arm64,terminal-macOS-arm64,server}.zip; do
+    rm -f -- "$output/$archive" "$output/$archive.sig"
+done
+for archive in "${archives[@]}"; do
+    rm -f -- "$output/$archive.sig"
 done
 printf '%s\n' "$output"

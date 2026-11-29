@@ -30,7 +30,7 @@ import portable_profiles
 import extended_scan
 import extended_hooks
 
-VERSION = "1.6.6"
+VERSION = "1.6.7"
 NAMES = {
     "codex": "Codex", "claude": "Claude Code", "antigravity": "Antigravity", "grok": "Grok", "cursor": "Cursor",
     "opencode": "OpenCode", "zcode": "ZCode", "kimi": "KIMI", "devin": "Devin", "minimax": "MiniMax",
@@ -95,7 +95,8 @@ RUNTIME_FILES = ("token_usage_agent.py", "token_usage.py", "portable_accounts.py
 GITHUB_REPOSITORY = "ReFac/All-Token-Usage"
 GITHUB = f"https://github.com/{GITHUB_REPOSITORY}"
 GITHUB_RELEASE = f"https://api.github.com/repos/{GITHUB_REPOSITORY}/releases/latest"
-SERVER_ASSET = "Clis-Token-Usage-server.zip"
+SERVER_ASSET = "All-Token-Usage-server.zip"
+LEGACY_SERVER_ASSET = "Clis-Token-Usage-server.zip"
 SIGNING_PUBLIC_KEY = "DSSB65hsVNP2FnR26cKjM1pV00EjOKNM0/6hhMoUFzM="
 
 
@@ -1766,6 +1767,33 @@ def verified_asset(release, name, maximum):
     return data
 
 
+def portable_release_package(release):
+    names = {item.get("name") for item in release.get("assets") or [] if item.get("state") == "uploaded"}
+    name = SERVER_ASSET if SERVER_ASSET in names else LEGACY_SERVER_ASSET
+    if name not in names:
+        raise ValueError("This release does not contain a portable Terminal update")
+    if "update.json" in names:
+        manifest = obj_release(json.loads(verified_asset(release, "update.json", 64 * 1024)))
+        if manifest.get("version") != release["version"]:
+            raise ValueError("The update manifest version does not match the release")
+        signatures = manifest.get("signatures", {})
+        if not isinstance(signatures, dict):
+            raise ValueError("Invalid update manifest signatures")
+        if name in signatures:
+            return name, decode_release_signature(signatures[name])
+    encoded = verified_asset(release, name + ".sig", 512).decode("ascii").strip()
+    return name, decode_release_signature(encoded)
+
+
+def decode_release_signature(encoded):
+    if not isinstance(encoded, str):
+        raise ValueError("Invalid Ed25519 release signature")
+    signature = base64.b64decode(encoded, validate=True)
+    if len(signature) != 64 or base64.b64encode(signature).decode("ascii") != encoded:
+        raise ValueError("Invalid Ed25519 release signature")
+    return signature
+
+
 def openssl():
     executable = shutil.which("openssl")
     if executable:
@@ -1783,15 +1811,14 @@ def verify_signature(payload, signature, staging, public_key=SIGNING_PUBLIC_KEY)
     executable = openssl()
     if executable is None:
         raise ValueError("Installing updates requires OpenSSL with Ed25519 support (3.0 or later)")
-    signed = base64.b64decode(signature.strip(), validate=True)
     raw_key = base64.b64decode(public_key, validate=True)
-    if len(signed) != 64 or len(raw_key) != 32:
+    if len(signature) != 64 or len(raw_key) != 32:
         raise ValueError("Invalid release signature")
     archive = staging / "archive.zip"
     signature_path = staging / "archive.sig"
     key_path = staging / "public.der"
     archive.write_bytes(payload)
-    signature_path.write_bytes(signed)
+    signature_path.write_bytes(signature)
     key_path.write_bytes(bytes.fromhex("302a300506032b6570032100") + raw_key)
     result = subprocess.run(
         (executable, "pkeyutl", "-verify", "-pubin", "-inkey", str(key_path), "-keyform", "DER", "-rawin",
@@ -1806,14 +1833,19 @@ def install_update(release, store):
     runtime = Path(__file__).resolve().parent
     if runtime.name != ".token-usage-runtime" and not (runtime / "token-usage.cmd").is_file():
         raise ValueError("Run the installed portable token-usage command to install updates")
-    data = verified_asset(release, SERVER_ASSET, 20_000_000)
-    signed = verified_asset(release, SERVER_ASSET + ".sig", 512)
+    name, signed = portable_release_package(release)
+    data = verified_asset(release, name, 20_000_000)
     with tempfile.TemporaryDirectory(prefix=".update-", dir=runtime) as scratch:
         staging = Path(scratch)
         verify_signature(data, signed, staging)
         with zipfile.ZipFile(io.BytesIO(data)) as archive:
+            names = set(archive.namelist())
+            roots = [Path(candidate).stem for candidate in (SERVER_ASSET, LEGACY_SERVER_ASSET)
+                     if Path(candidate).stem + "/token_usage.py" in names]
+            if len(roots) != 1:
+                raise ValueError("The signed update has an invalid portable runtime directory")
             for name in RUNTIME_FILES:
-                member = archive.getinfo("Clis-Token-Usage-server/" + name)
+                member = archive.getinfo(roots[0] + "/" + name)
                 if not 0 < member.file_size < 2_000_000:
                     raise ValueError("The signed update does not contain a valid portable runtime")
                 (staging / name).write_bytes(archive.read(member))

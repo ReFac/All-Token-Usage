@@ -10,7 +10,7 @@ Prebuilt desktop installers are available for 64-bit Intel and AMD computers (x6
 - **Ubuntu 24.04 or later**. Download the [Ubuntu package](https://github.com/ReFac/All-Token-Usage/releases/latest/download/All-Token-Usage-ubuntu-x64.deb) and open it with the package installer. From the download directory, you can also run `sudo apt install ./All-Token-Usage-ubuntu-x64.deb`.
 - **Ubuntu AppImage**. Download the [portable AppImage](https://github.com/ReFac/All-Token-Usage/releases/latest/download/All-Token-Usage-ubuntu-x64.AppImage), run `chmod +x All-Token-Usage-ubuntu-x64.AppImage`, and open it.
 
-On ARM64, install the [portable Terminal and SSH edition](https://github.com/ReFac/All-Token-Usage/releases/latest/download/Clis-Token-Usage-server.zip) or follow the [desktop build instructions](#build).
+On ARM64, install the [portable Terminal and SSH edition](https://github.com/ReFac/All-Token-Usage/releases/latest/download/All-Token-Usage-server.zip) or follow the [desktop build instructions](#build).
 
 The installer bundles the collector and its Python runtime. The application uses Windows OpenSSH or Ubuntu's `openssh-client` to collect from saved SSH hosts.
 
