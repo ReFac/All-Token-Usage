@@ -202,6 +202,20 @@ private struct GeneralSettings: View {
                     Text(l.text("Monochrome", "单色")).tag(ProviderLogoStyle.monochrome)
                 }
                 .frame(maxWidth: 250)
+                HStack(spacing: 10) {
+                    Picker(l.text("App icon", "应用图标"), selection: setting(\.appIconStyle)) {
+                        Text(l.text("Liquid Glass (Dark)", "液态玻璃（深色）")).tag(AppIconStyle.dark)
+                        Text(l.text("Ceramic (Light)", "陶瓷玻璃（浅色）")).tag(AppIconStyle.light)
+                    }
+                    .frame(maxWidth: 250)
+                    if let preview = AppIconAsset.image(for: model.settings.appIconStyle) {
+                        Image(nsImage: preview)
+                            .resizable()
+                            .interpolation(.high)
+                            .frame(width: 24, height: 24)
+                            .accessibilityHidden(true)
+                    }
+                }
                 Toggle(l.text("Show menu bar icon", "显示菜单栏图标"), isOn: setting(\.showMenuBar))
                 Toggle(l.text("Show Dock icon", "显示程序坞图标"), isOn: setting(\.showDock))
             }

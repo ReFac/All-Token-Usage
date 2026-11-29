@@ -228,6 +228,7 @@ token-usage settings menu-token-sections cards,heatmap,trend,models
 token-usage settings menu-quota on
 token-usage settings quota-window fiveHour   # 或: other
 token-usage settings logo-style official     # 或: monochrome
+token-usage settings app-icon dark           # 或: light
 
 # 检测频率
 token-usage settings polling codex usage 0.5
@@ -348,12 +349,9 @@ python3 Tests/desktop_bridge_smoke.py
 
 ---
 
-## 📚 相关文档与致谢
+## License
 
-- [Cursor 用量指南](docs/cursor-usage.md) · [账户与套餐配额设置](docs/account-quotas.md) · [Hook 与 WSL 集成指南](docs/source-integrations.md)
-- [支持的工具目录、格式与限制](remote/SOURCE_FORMATS.md) · [便携终端与 SSH 部署](remote/README.md) · [Windows / Ubuntu 桌面版指南](desktop/README.zh-CN.md) · [发布签名说明](docs/release-signing.md)
-- CLI 集成与轮询设置参考了 [Orca 开源用量追踪方案](https://orca.dev/docs/agents/usage-tracking)。
-- 数据源格式参考：[TokenTracker（MIT，`c638d187`）](https://github.com/xiufengsun/TokenTracker/tree/c638d187a3774754bcac824fcaee28bd9de86cb1)。
+[MIT](LICENSE)
 
 ---
 

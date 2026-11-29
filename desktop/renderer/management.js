@@ -432,6 +432,8 @@ function appearancePanel(ctx) {
     selectRow(t('Tray material', '托盘材质'), p.surfaceAppearance?.menu || 'standard', material, value => ctx.perform(() => ctx.patch({ surfaceAppearance: { menu: value } }))),
     selectRow(t('Provider icons', '服务商图标'), p.logoStyle || 'official',
       [['official', t('Official', '官方色调')], ['monochrome', t('Monochrome', '单色')]], preference(ctx, 'logoStyle')),
+    selectRow(t('App icon', '应用图标'), p.appIcon || 'dark',
+      [['dark', t('Liquid Glass (Dark)', '液态玻璃（深色）')], ['light', t('Ceramic (Light)', '陶瓷玻璃（浅色）')]], preference(ctx, 'appIcon')),
     toggleRow(t('Show system tray icon', '显示系统托盘图标'), p.showMenuBar !== false, preference(ctx, 'showMenuBar')),
     toggleRow(t('Show in the taskbar', '在任务栏显示'), p.showDock !== false, preference(ctx, 'showDock')),
     selectRow(t('Activity calendar span', '活动日历范围'), p.calendarMonths || 5,

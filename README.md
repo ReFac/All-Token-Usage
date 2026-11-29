@@ -228,6 +228,7 @@ token-usage settings menu-token-sections cards,heatmap,trend,models
 token-usage settings menu-quota on
 token-usage settings quota-window fiveHour   # or: other
 token-usage settings logo-style official     # or: monochrome
+token-usage settings app-icon dark           # or: light
 
 # Polling
 token-usage settings polling codex usage 0.5
@@ -348,12 +349,9 @@ During testing under ad-hoc signing, macOS registered the WidgetKit extension, t
 
 ---
 
-## 📚 Documentation & Credits
+## License
 
-- [Cursor usage guide](docs/cursor-usage.md) · [Account & coding plan quotas](docs/account-quotas.md) · [Source integrations & WSL](docs/source-integrations.md)
-- [Supported tools, formats & limits](remote/SOURCE_FORMATS.md) · [Portable & SSH guide](remote/README.md) · [Windows & Ubuntu desktop guide](desktop/README.md) · [Release signing](docs/release-signing.md)
-- CLI integration and polling design informed by [Orca's open-source usage tracking](https://orca.dev/docs/agents/usage-tracking).
-- Source format reference: [TokenTracker (MIT, `c638d187`)](https://github.com/xiufengsun/TokenTracker/tree/c638d187a3774754bcac824fcaee28bd9de86cb1).
+[MIT](LICENSE)
 
 ---
 

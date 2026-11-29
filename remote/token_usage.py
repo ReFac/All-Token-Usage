@@ -1148,7 +1148,7 @@ def argument_parser():
     cmd.add_argument("--json", action="store_true")
     prefs = cmd.add_subparsers(dest="setting")
     for key, values in (("language", ("system", "en", "zh-CN", "english", "simplifiedChinese")),
-                        ("logo-style", ("official", "monochrome")), ("menu-bar", ("on", "off")),
+                        ("logo-style", ("official", "monochrome")), ("app-icon", ("dark", "light")), ("menu-bar", ("on", "off")),
                         ("menu-quota", ("on", "off")), ("menu-account-labels", ("on", "off")), ("dock", ("on", "off")), ("price-auto", ("on", "off")),
                         ("update-auto", ("on", "off")), ("menu-label", ("iconOnly", "tokensToday", "spendToday", "spendTotal", "quota")),
                         ("menu-layout", ("compact", "detailed")), ("menu-tab", ("plans", "tokens")), ("menu-trend", ("day", "week", "month", "total")),
@@ -1232,6 +1232,7 @@ def set_preferences(store, args, zh):
             return show_json(config)
         print(("语言" if zh else "Language") + " · " + config["language"])
         print(("提供商图标" if zh else "Provider logos") + " · " + (config.get("logoStyle") or "official"))
+        print(("应用图标" if zh else "App icon") + " · " + (config.get("appIcon") or "dark"))
         theme = config.get("theme") or "system"
         materials = config.get("surfaceAppearance") or {}
         for surface, value in (("app", theme), ("menu", config.get("menuTheme") or theme),
@@ -1341,6 +1342,8 @@ def set_preferences(store, args, zh):
             config["updateManifestURL"] = None if args.value == "off" else args.value
         elif args.setting == "logo-style":
             config["logoStyle"] = args.value
+        elif args.setting == "app-icon":
+            config["appIcon"] = args.value
         elif args.setting in ("theme", "surface-theme"):
             surface = "app" if args.setting == "theme" else args.surface
             if surface == "app" and args.value != "glass":

@@ -37,7 +37,7 @@
       { "from": "build/collector", "to": "collector" },
       { "from": "../remote", "to": "remote", "filter": ["*.py"] },
       { "from": "../Sources/UsageApp/ProviderLogos", "to": "ProviderLogos" },
-      { "from": "icons/icon.png", "to": "icons/icon.png" }
+      { "from": "icons", "to": "icons", "filter": ["*.png"] }
     ],
     "publish": {
       "provider": "github",

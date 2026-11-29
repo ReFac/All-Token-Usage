@@ -9,6 +9,7 @@ import Testing
     """.utf8)
     let settings = try JSONDecoder().decode(AppSettings.self, from: oldJSON)
     #expect(!settings.dashboardDisplay.enabled)
+    #expect(settings.appIconStyle == .dark)
     #expect(settings.activityCalendarMonths == 5)
     #expect(settings.dashboardDisplay.layout(for: .overall).visibleSections(in: .overall) == [
         .activitySummary, .usageSummary, .subscriptionQuota, .dailyActivity, .tokenDistribution, .providers,
@@ -58,4 +59,12 @@ import Testing
     restored.dashboardDisplay.setLayout(DashboardLayoutPreferences(), for: .overall)
     #expect(restored.dashboardDisplay.layout(for: .overall) == DashboardLayoutPreferences())
     #expect(restored.dashboardDisplay.layout(for: .provider) == provider)
+}
+
+@Test func appIconStylePersistsAndDefaultsToDark() throws {
+    var settings = AppSettings()
+    #expect(settings.appIconStyle == .dark)
+    settings.appIconStyle = .light
+    let restored = try JSONDecoder().decode(AppSettings.self, from: JSONEncoder().encode(settings))
+    #expect(restored.appIconStyle == .light)
 }

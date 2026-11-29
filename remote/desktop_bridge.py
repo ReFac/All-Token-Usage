@@ -200,6 +200,8 @@ def settings_patch(edit, patch):
                               for surface, material in surfaces.items()})
         elif key == "logoStyle":
             edit[key] = enum_value(value, ("official", "monochrome"), "provider icons")
+        elif key == "appIcon":
+            edit[key] = enum_value(value, ("dark", "light"), "app icon")
         elif key == "calendarMonths":
             edit[key] = integer_value(value, 3, 12, "Activity calendar months")
         elif key == "modelUsageColumns":

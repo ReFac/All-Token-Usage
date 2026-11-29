@@ -616,6 +616,7 @@ private struct Terminal {
             let months = settings.activityCalendarMonths
             print(language.text("Activity calendar · \(months) months", "活动日历 · \(months) 个月"))
             print(language.text("Provider logos", "提供商图标") + " · " + settings.providerLogoStyle.rawValue)
+            print(language.text("App icon", "应用图标") + " · " + settings.appIconStyle.rawValue)
             print(language.text("Menu bar", "菜单栏") + " · " + status(settings.showMenuBar))
             print(language.text("Show plan quota in menu", "菜单栏显示套餐配额") + " · " + status(settings.menuBar.showsPlanQuota))
             print(language.text("Preferred quota window", "优先显示的配额周期") + " · " + settings.menuBar.quotaWindowPreference.rawValue)
@@ -676,6 +677,11 @@ private struct Terminal {
                 throw settingsUsage()
             }
             update = { $0.providerLogoStyle = style }
+        case "app-icon":
+            guard arguments.count == 2, let style = AppIconStyle(rawValue: arguments[1].lowercased()) else {
+                throw settingsUsage()
+            }
+            update = { $0.appIconStyle = style }
         case "claude-switch":
             guard arguments.count == 2, let preference = ClaudeSwitchPreference(rawValue: arguments[1]) else {
                 throw settingsUsage()
@@ -1103,6 +1109,7 @@ private struct Terminal {
           token-usage settings activity-calendar MONTHS
             \(language.text("3–12 months. Default is 5.", "3–12 个月。默认 5 个月。"))
           token-usage settings logo-style official|monochrome
+          token-usage settings app-icon dark|light
           token-usage settings claude-switch ask|nextLaunch
           token-usage settings polling PROVIDER|all usage|quota|both MINUTES|off|default
             \(PollingInterval.inputHint(language))

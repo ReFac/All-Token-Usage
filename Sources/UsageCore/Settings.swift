@@ -43,6 +43,11 @@ public enum ProviderLogoStyle: String, CaseIterable, Codable, Identifiable, Send
     public var id: Self { self }
 }
 
+public enum AppIconStyle: String, CaseIterable, Codable, Identifiable, Sendable {
+    case dark, light
+    public var id: Self { self }
+}
+
 public enum MenuBarLabelStyle: String, CaseIterable, Codable, Sendable, Identifiable {
     case iconOnly, tokensToday, spendToday, spendTotal, quota
     public var id: String { rawValue }
@@ -215,6 +220,11 @@ public struct AppSettings: Codable, Equatable, Sendable {
     public var providerLogoStyle: ProviderLogoStyle {
         get { logoStyle ?? .official }
         set { logoStyle = newValue }
+    }
+    private var appIcon: AppIconStyle?
+    public var appIconStyle: AppIconStyle {
+        get { appIcon ?? .dark }
+        set { appIcon = newValue }
     }
     public var showMenuBar = true
     public var showDock = true

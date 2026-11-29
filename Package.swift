@@ -12,7 +12,7 @@ let package = Package(
         .target(name: "CZstd", exclude: ["LICENSE", "UPSTREAM.md"]),
         .target(name: "WidgetData"),
         .target(name: "UsageCore", dependencies: ["CZstd", "WidgetData"]),
-        .executableTarget(name: "UsageApp", dependencies: ["UsageCore", "WidgetData"], resources: [.copy("ProviderLogos")]),
+        .executableTarget(name: "UsageApp", dependencies: ["UsageCore", "WidgetData"], resources: [.copy("ProviderLogos"), .copy("AppIcons")]),
         .executableTarget(name: "UsageCLI", dependencies: ["UsageCore"]),
         .testTarget(name: "UsageCoreTests", dependencies: ["UsageCore"]),
         .testTarget(name: "UsageAppTests", dependencies: ["UsageApp", "UsageCore"]),

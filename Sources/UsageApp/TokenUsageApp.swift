@@ -240,6 +240,7 @@ final class UsageAppModel {
                 let revision = settingsRevision
                 let stored = try await engine.loadSettings()
                 acceptSettings(stored, readingRevision: revision)
+                updateAppIcon()
                 accept(try await engine.load(), readingRevision: revision)
                 installTerminal(automatically: true)
             } catch {
@@ -447,6 +448,7 @@ final class UsageAppModel {
         guard draft != previous else { return }
         settings = draft
         updateDock()
+        updateAppIcon()
         write(SettingsDelta(previous: previous, next: draft))
     }
 
@@ -466,6 +468,7 @@ final class UsageAppModel {
                 if let committed = try await pending.next(), revision == settingsRevision {
                     settings = committed
                     updateDock()
+                    updateAppIcon()
                 }
             } catch {
                 if revision == settingsRevision {
@@ -473,6 +476,7 @@ final class UsageAppModel {
                     if revision == settingsRevision {
                         settings = saved
                         updateDock()
+                        updateAppIcon()
                     }
                 }
                 actionMessage = language.text("Could not save settings.", "无法保存设置。")
@@ -488,6 +492,7 @@ final class UsageAppModel {
         if readingRevision == settingsRevision, settingsRevision == savedSettingsRevision, settings != incoming {
             settings = incoming
             updateDock()
+            updateAppIcon()
         }
     }
 
@@ -514,6 +519,12 @@ final class UsageAppModel {
     func updateDock() {
         let desired: NSApplication.ActivationPolicy = settings.showDock ? .regular : .accessory
         if NSApp.activationPolicy() != desired { NSApp.setActivationPolicy(desired) }
+    }
+
+    func updateAppIcon() {
+        if let icon = AppIconAsset.image(for: settings.appIconStyle) {
+            NSApp.applicationIconImage = icon
+        }
     }
 
     @ObservationIgnored private var terminalInstall: Task<Void, Never>?
@@ -777,6 +788,7 @@ private struct SettingsDelta: Sendable {
             current.activityCalendarMonths = next.activityCalendarMonths
         }
         if previous.providerLogoStyle != next.providerLogoStyle { current.providerLogoStyle = next.providerLogoStyle }
+        if previous.appIconStyle != next.appIconStyle { current.appIconStyle = next.appIconStyle }
         if previous.showMenuBar != next.showMenuBar { current.showMenuBar = next.showMenuBar }
         if previous.showDock != next.showDock { current.showDock = next.showDock }
         if previous.claudeSwitchPreference != next.claudeSwitchPreference {
@@ -848,6 +860,14 @@ private struct SettingsDelta: Sendable {
             values[key] = after[key]
         }
         current = values.isEmpty ? nil : values
+    }
+}
+
+enum AppIconAsset {
+    static func image(for style: AppIconStyle) -> NSImage? {
+        let name = style == .light ? "icon-light" : "icon-dark"
+        guard let url = Bundle.module.url(forResource: name, withExtension: "png", subdirectory: "AppIcons") else { return nil }
+        return NSImage(contentsOf: url)
     }
 }
 

@@ -15,7 +15,13 @@ const packaged = app.isPackaged
 const smoke = process.argv.includes('--desktop-smoke')
 const terminalFlag = process.argv.indexOf('--terminal')
 const logoDirectory = packaged ? join(process.resourcesPath, 'ProviderLogos') : join(workspace, 'Sources', 'UsageApp', 'ProviderLogos')
-const iconPath = packaged ? join(process.resourcesPath, 'icons', 'icon.png') : join(directory, 'icons', 'icon.png')
+const iconDirectory = packaged ? join(process.resourcesPath, 'icons') : join(directory, 'icons')
+function resolveIconPath(settings = preferences) {
+  return join(iconDirectory, settings?.appIcon === 'light' ? 'icon-light.png' : 'icon.png')
+}
+function currentAppIcon(settings = preferences) {
+  return nativeImage.createFromPath(resolveIconPath(settings))
+}
 const collector = new CollectorWorker(packaged)
 const monitor = new CollectorWorker(packaged)
 const pages = new Set(['overview', 'conversations', 'models', 'sources', 'accounts', 'settings', 'remote', 'pricing'])
@@ -65,7 +71,7 @@ function emit(kind, value) {
 function makeWindow(options) {
   const window = new BrowserWindow({
     show: false, title, backgroundColor: '#1f1f1f',
-    icon: nativeImage.createFromPath(iconPath),
+    icon: currentAppIcon(),
     autoHideMenuBar: true,
     ...options,
     webPreferences: {
@@ -164,11 +170,14 @@ function ensureTray() {
     return
   }
   if (!tray) {
-    const icon = nativeImage.createFromPath(iconPath)
+    const icon = currentAppIcon()
     if (icon.isEmpty()) return
     tray = new Tray(icon.resize({ width: 24, height: 24 }))
     tray.setToolTip(title)
     tray.on('click', showQuickView)
+  } else {
+    const icon = currentAppIcon()
+    if (!icon.isEmpty()) tray.setImage(icon.resize({ width: 24, height: 24 }))
   }
   const language = preferences?.language || 'english'
   const chinese = language === 'simplifiedChinese' ||
@@ -185,9 +194,14 @@ function ensureTray() {
 }
 
 function applyPreferences(settings, snapshot) {
+  const iconChanged = preferences?.appIcon !== settings?.appIcon
   preferences = settings
   ensureTray()
-  if (dashboard && !dashboard.isDestroyed()) dashboard.setSkipTaskbar(settings.showDock === false)
+  if (dashboard && !dashboard.isDestroyed()) {
+    dashboard.setSkipTaskbar(settings.showDock === false)
+    if (iconChanged) dashboard.setIcon(currentAppIcon(settings))
+  }
+  if (iconChanged && quickView && !quickView.isDestroyed()) quickView.setIcon(currentAppIcon(settings))
   if (!tray || !snapshot) return
   const label = settings.menuBarOptions?.label
   const value = snapshot.summary
