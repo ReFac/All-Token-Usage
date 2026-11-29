@@ -2,10 +2,10 @@ import { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, nativeTheme, ne
 import { spawn } from 'node:child_process'
 import { mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { isAbsolute, join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { CollectorWorker, collectorCommand } from './worker.mjs'
-import { checkRelease, installRelease, launchDetached, stageRelease } from './updates.mjs'
+import { checkNotice, checkRelease, installRelease, launchDetached, stageRelease } from './updates.mjs'
 
 const title = 'All Token Usage'
 const entryPoint = 'all-token://app/index.html'
@@ -25,6 +25,7 @@ const hostPattern = /^(?:[A-Za-z0-9_.-]+@)?(?:[A-Za-z0-9][A-Za-z0-9_.-]*|\[[0-9a
 let dashboard
 let quickView
 let tray
+let trayLanguage
 let quitting = false
 let preferences
 let refreshWork
@@ -69,7 +70,8 @@ function makeWindow(options) {
     ...options,
     webPreferences: {
       preload: join(directory, 'preload.cjs'), sandbox: true, contextIsolation: true,
-      nodeIntegration: false, webSecurity: true, devTools: !packaged
+      nodeIntegration: false, webSecurity: true, devTools: !packaged,
+      ...(smoke ? { partition: 'desktop-smoke' } : {})
     }
   })
   window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
@@ -149,21 +151,29 @@ function ensureTray() {
   if (smoke || preferences?.showMenuBar === false) {
     if (tray) tray.destroy()
     tray = undefined
-    quickView?.hide()
+    trayLanguage = undefined
+    if (quickView && !quickView.isDestroyed()) quickView.hide()
     return
   }
-  if (tray) return
-  const icon = nativeImage.createFromPath(iconPath)
-  if (icon.isEmpty()) return
-  tray = new Tray(icon.resize({ width: 24, height: 24 }))
-  tray.setToolTip(title)
+  if (!tray) {
+    const icon = nativeImage.createFromPath(iconPath)
+    if (icon.isEmpty()) return
+    tray = new Tray(icon.resize({ width: 24, height: 24 }))
+    tray.setToolTip(title)
+    tray.on('click', showQuickView)
+  }
+  const language = preferences?.language || 'english'
+  const chinese = language === 'simplifiedChinese' ||
+    language === 'system' && /^(zh-Hans(?:-|$)|zh(?:-CN|-SG)?$)/i.test(app.getLocale())
+  const locale = chinese ? 'zh' : 'en'
+  if (locale === trayLanguage) return
+  trayLanguage = locale
   tray.setContextMenu(Menu.buildFromTemplate([
-    { label: 'Plans and tokens / 套餐与用量', click: showQuickView },
-    { label: 'Open dashboard / 打开仪表盘', click: () => showDashboard() },
+    { label: chinese ? '套餐与用量' : 'Plans and tokens', click: showQuickView },
+    { label: chinese ? '打开仪表盘' : 'Open dashboard', click: () => showDashboard() },
     { type: 'separator' },
-    { label: 'Quit / 退出', click: () => app.quit() }
+    { label: chinese ? '退出' : 'Quit', click: () => app.quit() }
   ]))
-  tray.on('click', showQuickView)
 }
 
 function applyPreferences(settings, snapshot) {
@@ -288,8 +298,11 @@ async function installTerminal() {
   return { path, existing: false }
 }
 
-async function updates(action) {
+async function updates(action, automatic = false) {
   if (action === 'check') {
+    if (!automatic && preferences?.updateManifestURL) {
+      return checkNotice(preferences.updateManifestURL, app.getVersion())
+    }
     release = await checkRelease(app.getVersion())
     emit('update', release && { version: release.version, url: release.url, signed: Boolean(release.asset && release.signature) })
     return release && { version: release.version, url: release.url, signed: Boolean(release.asset && release.signature) }
@@ -363,9 +376,12 @@ function installHandlers() {
       return
     case 'update': return updates(value)
     case 'installTerminal': return installTerminal()
-    case 'sshTerminal':
+    case 'sshTerminal': {
       if (typeof value !== 'string' || !hostPattern.test(value)) throw new Error('Invalid SSH host.')
-      return inTerminal('ssh', [value])
+      const path = process.env.TOKEN_USAGE_SSH_CONFIG
+      if (path && !isAbsolute(path)) throw new Error('Use an absolute OpenSSH configuration path.')
+      return inTerminal('ssh', [...(path ? ['-F', path] : []), '--', value])
+    }
     default: throw new Error('Unknown desktop command.')
     }
   })
@@ -394,6 +410,24 @@ async function smokeCheck() {
         if (!exists) { passed = false; break }
       }
     }
+    if (passed) {
+      await dashboard.webContents.executeJavaScript(
+        'window.desktop.request("settings", { patch: { menuBarOptions: { menuTab: "tokens" } } })'
+      )
+      quickView = makeWindow({ width: 364, height: 520, frame: false, show: false })
+      await quickView.loadURL(entryPoint + '?surface=tray')
+      const until = Date.now() + 12_000
+      passed = false
+      while (Date.now() < until) {
+        passed = await quickView.webContents.executeJavaScript(
+          'document.documentElement.dataset.ready === "true" && document.querySelector("main")?.textContent.includes("Activity calendar")'
+        )
+        if (passed) break
+        await new Promise(resolve => setTimeout(resolve, 180))
+      }
+      quickView.destroy()
+      quickView = undefined
+    }
     if (process.env.ALL_TOKEN_USAGE_SMOKE_REPORT) {
       await writeFile(process.env.ALL_TOKEN_USAGE_SMOKE_REPORT, JSON.stringify({
         success: passed, platform: process.platform, architecture: process.arch
@@ -402,7 +436,10 @@ async function smokeCheck() {
   } finally {
     collector.close()
     monitor.close()
-    if (smokeRoot) await rm(smokeRoot, { recursive: true, force: true }).catch(() => {})
+    if (smokeRoot) {
+      dashboard?.destroy()
+      await rm(smokeRoot, { recursive: true, force: true }).catch(() => {})
+    }
     app.exit(passed ? 0 : 1)
   }
 }
@@ -426,7 +463,8 @@ async function start() {
   }
   await app.whenReady()
   Menu.setApplicationMenu(null)
-  protocol.handle('all-token', request => {
+  const browserSession = smoke ? session.fromPartition('desktop-smoke') : session.defaultSession
+  browserSession.protocol.handle('all-token', request => {
     const url = new URL(request.url)
     if (url.hostname !== 'app') return new Response(null, { status: 403 })
     const asset = url.pathname
@@ -440,7 +478,7 @@ async function start() {
     } else return new Response(null, { status: 404 })
     return net.fetch(pathToFileURL(path).href).catch(() => new Response(null, { status: 404 }))
   })
-  session.defaultSession.setPermissionRequestHandler((_contents, _permission, callback) => callback(false))
+  browserSession.setPermissionRequestHandler((_contents, _permission, callback) => callback(false))
   installHandlers()
   nativeTheme.on('updated', () => emit('theme', nativeTheme.shouldUseDarkColors))
   createDashboard()
@@ -456,7 +494,7 @@ async function start() {
   background.push(setInterval(() => refresh({ kind: 'all', force: false }).catch(() => {}), 15_000))
   const autoCheck = async () => {
     if (!packaged || preferences?.installUpdatesAutomatically === false) return
-    const update = await updates('check')
+    const update = await updates('check', true)
     if (update?.signed && preferences?.installUpdatesAutomatically === true && (process.platform === 'win32' || process.env.APPIMAGE)) {
       await updates('install')
     }

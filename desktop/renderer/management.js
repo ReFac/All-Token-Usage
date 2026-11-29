@@ -132,7 +132,7 @@ function sourcesPage(ctx) {
 
 const plans = [
   { kind: 'glm', provider: 'zcode', title: 'GLM Coding Plan', key: true, region: true },
-  { kind: 'kimi', provider: 'kimi', title: 'Kimi Membership', key: true, url: 'https://www.kimi.ai/membership/pricing' },
+  { kind: 'kimi', provider: 'kimi', title: 'Kimi Membership', key: true, region: true, url: 'https://www.kimi.ai/membership/pricing' },
   { kind: 'opencode', provider: 'opencode', title: 'OpenCode Go / Black', key: true, cookie: true, fields: ['workspace'] },
   { kind: 'minimax', provider: 'minimax', title: 'MiniMax', key: true, cookie: true, region: true, fields: ['group', 'model'] },
   { kind: 'cursor', provider: 'cursor', title: 'Cursor', cookie: true, url: 'https://cursor.com/dashboard' }
@@ -144,6 +144,11 @@ async function configurePlan(ctx, plan) {
   const options = current.options || {}
   const values = {}
   const fields = []
+  if (plan.key) {
+    values.authentication = picker(t('Quota authentication', '配额认证方式'), options.authentication || 'automatic',
+      [['automatic', t('Automatic', '自动')], ['account', t('Account', '账户')], ['apiKey', t('API key', 'API 密钥')]])
+    fields.push(formRow(t('Quota authentication', '配额认证方式'), values.authentication))
+  }
   if (plan.region) {
     values.region = picker(t('Plan region', '套餐站点'), options.region || 'global', [['global', t('Global', '国际')], ['cn', t('China', '中国')]])
     fields.push(formRow(t('Plan region', '套餐站点'), values.region))
@@ -412,6 +417,8 @@ function trayPanel(ctx) {
 function maintenance(ctx) {
   const t = ctx.t
   const p = ctx.settings
+  const feed = input(t('HTTPS update URL', 'HTTPS 更新网址'), p.updateManifestURL || '')
+  feed.placeholder = 'https://'
   const children = [
     panel(t('Terminal and data', '终端和数据'),
       e('div', { class: 'form-actions' },
@@ -429,10 +436,13 @@ function maintenance(ctx) {
           else if (update.signed && ctx.system.packaged) {
             if (await ctx.confirm(t('Install update?', '安装更新？'), 'v' + update.version, t('Install and restart', '安装并重启'))) {
               const result = await ctx.command('update', 'install')
-              if (result.manual) ctx.notify(t('Verified installer is ready in Downloads.', '安装包已验签，可在打开的目录中安装。'))
+              if (result.manual) ctx.notify(t('The verified installer is ready in the opened folder.', '安装包已验签，可在打开的目录中安装。'))
             }
           } else ctx.open(update.url)
-        }))),
+        })),
+      e('details', {}, e('summary', {}, t('Custom release notice', '自定义版本通知')),
+        formRow(t('HTTPS update URL', 'HTTPS 更新网址'), feed),
+        action(ctx, t('Save URL', '保存网址'), () => ctx.patch({ updateManifestURL: feed.value.trim() || null })))),
     panel(t('Account controls', '账户设置'),
       selectRow(t('Claude account switching', 'Claude 账户切换'), p.claudeSwitchPreference || 'ask',
         [['ask', t('Ask', '询问')], ['nextLaunch', t('Next launch', '下次启动')]], preference(ctx, 'claudeSwitchPreference')))]

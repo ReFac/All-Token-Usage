@@ -250,6 +250,15 @@ def select(store, provider, identity):
     store.mutate("accounts.json", {"profiles": [], "active": {}}, change)
 
 
+def mark_signed_in(store, row):
+    def edit(state):
+        if any(profile["id"] == row["id"] and profile["provider"] == row["provider"]
+               for profile in state["profiles"]):
+            state["signedIn"] = sorted(set(state.get("signedIn") or ()) | {row["id"]})
+
+    store.mutate("accounts.json", {"profiles": [], "active": {}}, edit)
+
+
 def login(store, secrets, row, zh):
     provider, method = row["provider"], row["loginMethod"]
     if method == "geminiKey":
@@ -293,13 +302,8 @@ def login(store, secrets, row, zh):
         raise ValueError("Install the provider CLI before signing in")
     status = subprocess.run([executable, *args], env=env, input=input_key, text=True).returncode
     if status == 0:
-        if method == "native" and provider in ("claude", "grok", "antigravity", "devin"):
-            def record_sign_in(state):
-                if any(profile["id"] == row["id"] and profile["provider"] == provider for profile in state["profiles"]):
-                    signed_in = set(state.get("signedIn") or ())
-                    signed_in.add(row["id"])
-                    state["signedIn"] = sorted(signed_in)
-            store.mutate("accounts.json", {"profiles": [], "active": {}}, record_sign_in)
+        if args:  # Launching a Kimi shell alone cannot verify an API sign-in.
+            mark_signed_in(store, row)
         if provider != "claude" or store.settings().get("claudeSwitchPreference") == "nextLaunch":
             select(store, provider, row["id"])
     return status

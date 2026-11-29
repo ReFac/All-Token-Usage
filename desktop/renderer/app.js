@@ -19,12 +19,19 @@ const state = {
   settings: {}, data: null, trayData: null, syncing: false, dark: false
 }
 
+let localFiltersRestored = false
 function saved() {
   try {
     const value = JSON.parse(localStorage.getItem(storageKey)) || {}
     if (validPages.has(value.page)) state.page = value.page
     if (value.ui && typeof value.ui === 'object') state.ui = value.ui
-    if (value.filters && typeof value.filters === 'object') state.filters = { ...state.filters, ...value.filters }
+    if (value.filters && typeof value.filters === 'object' &&
+        ['all', 'today', 'week', 'month', 'custom'].includes(value.filters.period) &&
+        (value.filters.period !== 'custom' ||
+          (Number.isFinite(Date.parse(value.filters.from)) && Number.isFinite(Date.parse(value.filters.until))))) {
+      state.filters = { ...state.filters, ...value.filters }
+      localFiltersRestored = true
+    }
   } catch { /* An incomplete local preference can be reset. */ }
 }
 saved()
@@ -199,38 +206,37 @@ function render() {
     form: showForm, confirm
   }
   if (tray) renderTray(main, context)
-  else if (analytics.has(state.page)) disposeAnalytics = renderAnalytics(main, context)
+  else if (analytics.has(state.page)) disposeAnalytics = renderAnalytics(main, {
+    ...context, update: changes => update(changes, !changes.filters)
+  })
   else renderManagement(main, state.page, context)
   status.ready = 'true'
 }
 
 async function reload() {
   const revision = ++fetchRevision
-  const prefs = state.settings.menuBarOptions || {}
-  const trayTokens = prefs.showPlanQuota === false || prefs.menuTab === 'tokens'
-  const query = tray
-    ? { period: 'all', origin: trayTokens ? prefs.tokenHost || 'all' : 'all' }
-    : { ...state.filters, sort: state.ui.modelSort?.field, ascending: state.ui.modelSort?.ascending }
+  const query = tray ? { period: 'all', origin: 'all' } : state.filters
   const data = await desktop.request('snapshot', query)
   if (fetchRevision !== revision) return
-  state.data = data
-  state.settings = data.settings
-  state.trayData = null
-  render()
+  let trayData = null
   if (tray && (data.settings.menuBarOptions?.showPlanQuota === false || data.settings.menuBarOptions?.menuTab === 'tokens')) {
     const menu = data.settings.menuBarOptions || {}
-    desktop.request('tray', { origin: menu.tokenHost || 'all', trend: menu.tokenTrend || 'week' }).then(result => {
-      if (fetchRevision === revision) {
-        state.trayData = result
-        render()
-      }
-    }).catch(() => {})
+    try {
+      trayData = await desktop.request('tray', { origin: menu.tokenHost || 'all', trend: menu.tokenTrend || 'week' })
+    } catch (issue) {
+      if (fetchRevision === revision) error(issue)
+    }
+    if (fetchRevision !== revision) return
   }
+  state.data = data
+  state.settings = data.settings
+  state.trayData = trayData
+  render()
 }
 
 function restoreSharedFilters() {
   const saved = state.settings.dashboardFilters
-  if (!saved || tray) return
+  if (!saved || tray || localFiltersRestored) return
   state.filters.period = saved.window || state.filters.period
   state.filters.origin = saved.origin || state.filters.origin
   const range = saved.customRange

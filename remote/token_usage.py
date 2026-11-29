@@ -619,13 +619,20 @@ class Collector:
         registry = portable_profiles.registry(self.store)
         active = registry["active"]
         named = {(row["provider"], row["id"]): row for row in registry["profiles"]}
+        cursor_reading = None
+        secrets = Store(self.store.root / "Credentials")
+        try:
+            plans_changed = (secrets.root / "plans.json").stat().st_mtime_ns
+        except OSError:
+            plans_changed = None
 
         def due(name, kind):
             field = kind + "Seconds"
             interval = polling_for(config, name).get(field)
             key = name, kind
             last = self.last_checked.get(key)
-            if kind == "quota" and self.last_quota_profile.get(name) != active.get(name):
+            selection = (active.get(name), plans_changed) if name == "cursor" else active.get(name)
+            if kind == "quota" and self.last_quota_profile.get(name) != selection:
                 last = None
             dirty = False
             if kind == "usage" and interval is not None and name in extended_hooks.PROVIDERS:
@@ -638,7 +645,7 @@ class Collector:
             if force or dirty or interval is not None and (last is None or now - last >= interval):
                 self.last_checked[key] = now
                 if kind == "quota":
-                    self.last_quota_profile[name] = active.get(name)
+                    self.last_quota_profile[name] = selection
                 return True
             return False
 
@@ -647,7 +654,6 @@ class Collector:
                       if choices.get(name, {}).get("mode") != "removed"]
         usage = [name for name in candidates if mode != "quota" and name in USAGE_PROVIDERS and due(name, "usage")]
         quota = [name for name in candidates if mode != "usage" and name in QUOTA_PROVIDERS and due(name, "quota")]
-        secrets = Store(self.store.root / "Credentials")
         if usage:
             profiles = [] if os.environ.get("TOKEN_USAGE_SKIP_MANAGED") else registry["profiles"]
             # This collector scans each managed profile itself to retain per-profile source diagnostics.
@@ -696,7 +702,15 @@ class Collector:
                     "checkedAt": (dt.datetime.now(dt.timezone.utc) - REFERENCE).total_seconds(),
                 }
                 continue
-            observed_accounts[name] = accounts.probe(name, NAMES[name], self.store.root, environment)
+            if name == "cursor":
+                credentials = accounts.cursor_usage_credentials(environment)
+                observed_accounts[name] = accounts.probe(name, NAMES[name], self.store.root, environment,
+                                                          cursor_credentials=credentials)
+                cursor_reading = read_cursor_dashboard(credentials)
+            else:
+                observed_accounts[name] = accounts.probe(name, NAMES[name], self.store.root, environment)
+        if "cursor" in usage and cursor_reading is None:
+            cursor_reading = read_cursor_dashboard(cursor_usage_credentials(self.store))
         if usage:
             for host in config.get("remoteHosts", []):
                 destination = host["destination"]
@@ -709,6 +723,8 @@ class Collector:
         if usage or quota:
             def edit(state):
                 state.setdefault("sources", {}).update(sources)
+                if cursor_reading:
+                    save_cursor_dashboard(state, cursor_reading)
                 if observed_accounts:
                     current = portable_profiles.registry(self.store)["active"]
                     selections = state.get("accountSelection") or {}
@@ -718,6 +734,8 @@ class Collector:
                         if current.get(name) != selected:
                             continue
                         account_cache[name] = reading
+                        if name == "cursor" and cursor_reading:
+                            state["cursorQuotaCredential"] = cursor_reading[1]
                         if selected:
                             selections[name] = selected
                         else:
@@ -1404,7 +1422,7 @@ def print_sources(state, selected, as_json, zh, store=None, show_all=False, sear
         print(f"{safe(host)} · {safe(status)}")
 
 
-def account_rows(state, chosen, store):
+def account_rows(state, chosen, store, cursor_credentials=None):
     active = portable_profiles.registry(store)["active"]
     selections = state.get("accountSelection") or {}
     values = []
@@ -1412,6 +1430,10 @@ def account_rows(state, chosen, store):
         if chosen and name != chosen:
             continue
         existing = state["accounts"].get(name) if active.get(name) == selections.get(name) else None
+        if name == "cursor" and existing and existing.get("windows"):
+            _, fingerprint, _ = cursor_credentials or cursor_usage_credentials(store)
+            if not fingerprint or state.get("cursorQuotaCredential") != fingerprint:
+                existing = None
         row = {"provider": name, "windows": [], **(existing or {"message": "Account quota has not been checked."})}
         row["executablePath"] = accounts.find_executable(name)
         if row.get("checkedAt") is not None:
@@ -1613,29 +1635,51 @@ def install_update(release, store):
                 raise
 
 
+def cursor_usage_credentials(store):
+    environment = portable_profiles.environment(store, Store(store.root / "Credentials"), "cursor", os.environ)
+    return accounts.cursor_usage_credentials(environment)
+
+
+def read_cursor_dashboard(credentials):
+    cookie, fingerprint, message = credentials
+    started = time.time()
+    report, message = accounts.cursor_dashboard(cookie) if cookie else (None, message)
+    return started, fingerprint, report, message
+
+
+def save_cursor_dashboard(state, reading):
+    started, fingerprint, report, message = reading
+    if started < state.get("cursorAccountCheckedAt", 0):
+        return
+    if report is not None:
+        state["cursorAccountUsage"] = report
+    elif not fingerprint or state.get("cursorAccountCredential") != fingerprint or message == accounts.CURSOR_AUTH_MESSAGE:
+        state.pop("cursorAccountUsage", None)
+    state["cursorAccountCredential"] = fingerprint
+    state["cursorAccountCheckedAt"] = started
+    state["cursorAccountUsageMessage"] = message
+
+
+def cached_cursor_dashboard(state, credentials):
+    _, fingerprint, message = credentials
+    if not fingerprint or state.get("cursorAccountCredential") != fingerprint:
+        return None, message
+    return state.get("cursorAccountUsage"), state.get("cursorAccountUsageMessage")
+
+
 def show_cursor_dashboard(store, args, zh):
     state = store.observations()
-    report, message = state.get("cursorAccountUsage"), state.get("cursorAccountUsageMessage")
-    environment = portable_profiles.environment(store, Store(store.root / "Credentials"), "cursor", os.environ)
     if args.imported:
         report = state.get("cursorImportedUsage")
         message = ("No Cursor usage CSV has been imported." if report is None else None)
-    elif environment.get("TOKEN_USAGE_PROFILE_AUTHENTICATION") == "apiKey":
-        report = None
-        message = "Account subscription quota is unavailable for this API or cloud credential."
-    elif not args.cached:
-        fresh, message = accounts.cursor_dashboard(environment)
-        if fresh is not None:
-            report = fresh
-
-        def edit(observations):
-            if fresh is not None:
-                observations["cursorAccountUsage"] = fresh
-            observations["cursorAccountUsageMessage"] = message
-
-        store.mutate("observations.json", {}, edit)
-    if report is None and not args.imported:
-        report = state.get("cursorImportedUsage")
+    else:
+        credentials = cursor_usage_credentials(store)
+        if not args.cached:
+            reading = read_cursor_dashboard(credentials)
+            state = store.mutate("observations.json", {}, lambda values: save_cursor_dashboard(values, reading))
+        report, message = cached_cursor_dashboard(state, credentials)
+        if report is None:
+            report = state.get("cursorImportedUsage")
     output = {}
     if report is not None:
         start = read_storage_date(report.get("startAt"))

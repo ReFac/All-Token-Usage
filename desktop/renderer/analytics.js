@@ -701,15 +701,25 @@ function breakdownPanel(view, id, rows) {
 }
 
 function cursorPanel(view) {
+  if(view.filters.provider!=='cursor' || view.filters.origin?.startsWith('remote:'))return null;
   const info=view.data.cursorUsage || view.data.cursorImportedUsage;
-  if(!info || view.filters.provider!=='cursor' || view.filters.origin?.startsWith('remote:'))return null;
-  const entries=info.buckets || info.report?.buckets || info.activityRows || info.rows || info.models || [];
-  if(!Array.isArray(entries) || !entries.length)return null;
+  const entries=info?.buckets || info?.report?.buckets || info?.activityRows || info?.rows || info?.models || [];
   const {l}=view;
-  return panel(view.section.cursorAccount,entries.slice(0,12).map(row=>e('div',{class:'an-breakdown'},
+  const expanded=view.ui.cursorDetailsExpanded===true;
+  return panel(view.section.cursorAccount,
+    e('div',{class:'form-actions'},
+      button(l('Refresh account usage','刷新账户用量'),()=>view.perform(()=>view.request('cursor',{action:'refresh'})),'button'),
+      button(l('Manage Cursor account','管理 Cursor 账户'),()=>{
+        view.update({ui:{accountsSearch:'Cursor'}});
+        view.choosePage('accounts');
+      },'button quiet')),
+    !entries.length && e('p',{class:'muted'},view.data.cursorMessage || l('No Cursor account activity is available.','暂无 Cursor 账户用量。')),
+    entries.slice(0,expanded?entries.length:12).map(row=>e('div',{class:'an-breakdown'},
     e('span',{},e('strong',{},row.model||row.name||l('Unknown model','未知模型')),
       e('small',{class:'muted'},[view.formatDate(row.day || row.date), row.source?.toUpperCase()].filter(Boolean).join(' · '))),
-    e('strong',{class:'an-number'},view.value(row.tokens?.total ?? row.total ?? (row.tokens?.input != null && row.tokens?.output != null ? row.tokens.input+row.tokens.output : null),true)))));
+    e('strong',{class:'an-number'},view.value(row.tokens?.total ?? row.total ?? (row.tokens?.input != null && row.tokens?.output != null ? row.tokens.input+row.tokens.output : null),true)))),
+    entries.length>12 && button(expanded?l('Show fewer','收起'):l('Show all','展开全部'),
+      ()=>view.update({ui:{cursorDetailsExpanded:!expanded}}),'button an-show-more'));
 }
 
 function queryPage(view, extra={}) {

@@ -92,6 +92,18 @@ export async function checkRelease(current) {
   }
 }
 
+export async function checkNotice(address, current) {
+  const url = new URL(address)
+  if (url.protocol !== 'https:' || url.username || url.password) throw new Error('Use an HTTPS update URL.')
+  const response = await fetch(url, { redirect: 'error', signal: AbortSignal.timeout(15_000) })
+  if (!response.ok || !response.body) throw new Error('The update notice could not be read.')
+  const notice = JSON.parse(await readSmall(response.body, 64_000))
+  if (!newer(notice.version, current)) return null
+  const page = new URL(notice.url)
+  if (page.protocol !== 'https:' || page.username || page.password) throw new Error('The update notice URL is invalid.')
+  return { version: notice.version, url: page.href, signed: false }
+}
+
 export async function stageRelease(release, directory) {
   if (!release.asset || !release.signature || !versionParts(release.version)) {
     throw new Error('A signed installer for this platform is unavailable.')

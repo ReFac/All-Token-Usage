@@ -2,6 +2,7 @@
 
 from contextlib import closing
 import datetime as dt
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
@@ -331,6 +332,7 @@ def run():
         target = root / "CLI Test Bin"
         env = dict(os.environ, TOKEN_USAGE_DATA_DIR=str(root / "state"), PYTHONUTF8="1")
         env["USERPROFILE" if os.name == "nt" else "HOME"] = str(root)
+        env["CURSOR_USER_DATA_DIR"] = str(root / "isolated-cursor")
         env.pop("CURSOR_USAGE_COOKIE", None)
         if os.name == "nt":
             invoke(["pwsh", "-NoProfile", "-File", str(ROOT / "remote" / "install.ps1"), str(target)], env)
@@ -338,7 +340,8 @@ def run():
         else:
             invoke(["sh", str(ROOT / "remote" / "install.sh"), str(target)], env)
             launcher = [str(target / "token-usage")]
-        check_live_polling(root, target)
+        with mock.patch.dict(os.environ, env, clear=True):
+            check_live_polling(root, target)
 
         def terminal(*arguments):
             return invoke(launcher + list(arguments), env)
@@ -535,6 +538,8 @@ def run():
 
         observations = root / "state" / "observations.json"
         current = json.loads(observations.read_bytes())
+        env["CURSOR_USAGE_COOKIE"] = "WorkosCursorSessionToken=isolated-fixture-session"
+        current["cursorAccountCredential"] = sha256(b"cursor-account-usage\0" + env["CURSOR_USAGE_COOKIE"].encode()).hexdigest()
         current["cursorAccountUsage"] = {"startAt": 0, "fetchedAt": 100, "buckets": [
             {"day": 0, "events": 1, "model": "fixture-model", "tokens": {"total": 23}},
         ]}
@@ -550,6 +555,7 @@ def run():
         imported = json.loads(terminal("cursor-usage", "--imported", "--json"))["report"]
         assert imported["importedFromCSV"] is True and imported["buckets"][0]["tokens"]["total"] == 17
         assert json.loads(terminal("cursor-usage", "--cached", "--json"))["report"] == dashboard
+        env.pop("CURSOR_USAGE_COOKIE")
         assert json.loads(terminal("sessions", "--provider", "cursor", "--cached", "--json")) == conversations
 
         hooks = root / ".cursor" / "hooks.json"

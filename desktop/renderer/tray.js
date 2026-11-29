@@ -31,11 +31,19 @@ function resetDistance(row) {
 function renderPlans(ctx) {
   const t = ctx.t
   const menu = ctx.settings.menuBarOptions || {}
-  const quota = ctx.data.planQuota?.length ? ctx.data.planQuota : (ctx.data.quotas || []).filter(row =>
-    row.windows?.length && (menu.visibleProviders == null || menu.visibleProviders.includes(row.provider)) &&
-    ctx.settings.polling?.[row.provider]?.quotaSeconds !== null)
-  let rows = quota
-  if (menu.order === 'name') rows = [...rows].sort((a, b) => String(a.providerName || a.provider).localeCompare(String(b.providerName || b.provider), ctx.language))
+  const enabled = id => (menu.visibleProviders == null || menu.visibleProviders.includes(id)) &&
+    ctx.settings.polling?.[id]?.quotaSeconds !== null &&
+    ctx.settings.sourceOptions?.[id]?.mode !== 'removed'
+  const codex = enabled('codex') ? (ctx.data.codexAccounts || []).filter(row => row.status?.windows?.length) : []
+  const providers = new Map((ctx.data.providers || []).map(item => [item.id, item.name]))
+  const name = id => providers.get(id) || id
+  const quotas = ctx.data.planQuota?.length ? ctx.data.planQuota : ctx.data.quotas || []
+  let rows = quotas.filter(row => row.windows?.length && enabled(row.provider))
+  if (codex.length && !rows.some(row => row.provider === 'codex')) {
+    const account = codex.find(item => item.isSelected) || codex[0]
+    rows.push({ ...account.status, provider: 'codex' })
+  }
+  if (menu.order === 'name') rows.sort((a, b) => name(a.provider).localeCompare(name(b.provider), ctx.language))
   if (menu.order === 'mostUsed') rows = [...rows].sort((a, b) => widthFor(firstWindow(b)) - widthFor(firstWindow(a)))
   if (menu.order === 'nearestReset') rows = [...rows].sort((a, b) => resetDistance(a) - resetDistance(b))
   const order = menu.customOrder || []
@@ -45,8 +53,7 @@ function renderPlans(ctx) {
   }
   const detail = rows.find(row => row.provider === ctx.ui.trayDetail)
   const entries = e('div', { class: 'tray-cards stack' }, rows.map(row => {
-    const provider = ctx.data.providers.find(p => p.id === row.provider)
-    const title = provider?.name || row.provider
+    const title = name(row.provider)
     const open = detail?.provider === row.provider
     return e('div', { 'data-sort-id': row.provider, class: 'control-row', style: 'flex-wrap:nowrap' },
       e('button', { class: 'tray-row', 'aria-expanded': open ? 'true' : 'false', onclick: () => {
@@ -54,7 +61,7 @@ function renderPlans(ctx) {
         ctx.command('trayWidth', open ? 'compact' : 'details').catch(ctx.error)
       } },
       e('div', { class: 'quota-value' },
-        e('div', { class: 'provider-head' }, providerMark(row.provider), e('strong', {}, title),
+        e('div', { class: 'provider-head' }, providerMark(row.provider, { monochrome: ctx.settings.logoStyle === 'monochrome' }), e('strong', {}, title),
           row.planName && e('span', { class: 'muted' }, row.planName)),
         e('span', { class: 'muted' }, open ? '‹' : '›')),
       menu.density === 'detailed' ? quotaWindows(row, t, ctx.language) : span(row, ctx)),
@@ -67,10 +74,8 @@ function renderPlans(ctx) {
     reorderList(entries, ids => ctx.perform(() => ctx.patch({ menuBarOptions: { customOrder: ids } })))
   }
   if (!detail) return entries
-  const name = ctx.data.providers.find(provider => provider.id === detail.provider)?.name || detail.provider
-  const codex = detail.provider === 'codex' ? (ctx.data.codexAccounts || []).filter(row => row.status?.windows?.length) : []
-  const details = panel(name,
-    codex.length > 1 ? codex.map(account => e('section', { class: 'stack' },
+  const details = panel(name(detail.provider),
+    detail.provider === 'codex' && codex.length > 1 ? codex.map(account => e('section', { class: 'stack' },
       e('strong', {}, account.label), quotaWindows(account.status, t, ctx.language)))
       : quotaWindows(detail, t, ctx.language),
     button(t('Manage accounts', '管理账户'), () => ctx.command('show', 'accounts'), 'quiet'))
@@ -79,7 +84,7 @@ function renderPlans(ctx) {
 }
 
 function activityGrid(ctx) {
-  const days = ctx.data.activity || []
+  const days = ctx.trayData?.activity || []
   if (!days.length) return empty(ctx.t('No calendar data.', '暂无日历数据。'))
   const max = Math.max(1, ...days.map(day => day.total || 0))
   const detail = e('small', { class: 'muted' })
@@ -89,15 +94,16 @@ function activityGrid(ctx) {
   const show = day => {
     detail.textContent = day.date + ' · ' + number(day.total ?? 0, ctx.language) + ' Token'
   }
-  show(days.find(day => day.date === ctx.ui.trayActivityDay) || days.at(-1))
+  let selected = ctx.ui.trayActivityDay
+  show(days.find(day => day.date === selected) || days.at(-1))
   for (const day of days) {
     const label = day.date + ' · ' + number(day.total ?? 0, ctx.language) + ' Token'
     const level = day.total > 0 ? Math.ceil(Math.sqrt(day.total / max) * 4) : 0
     grid.append(e('button', { class: 'tray-tile', 'data-level': level, type: 'button', title: label, 'aria-label': label,
       onmouseenter: () => show(day), onfocus: () => show(day),
-      onclick: () => { ctx.update({ ui: { trayActivityDay: day.date } }); show(day) } }))
+      onclick: () => { selected = day.date; ctx.update({ ui: { trayActivityDay: selected } }); show(day) } }))
   }
-  grid.addEventListener('mouseleave', () => show(days.find(day => day.date === ctx.ui.trayActivityDay) || days.at(-1)))
+  grid.addEventListener('mouseleave', () => show(days.find(day => day.date === selected) || days.at(-1)))
   return e('div', { class: 'tray-section' }, grid, detail)
 }
 
@@ -139,15 +145,15 @@ function tokenPanels(ctx) {
   const prefs = ctx.settings.menuBarOptions || {}
   const sections = prefs.tokenDisplay || {}
   const trend = prefs.tokenTrend || 'week'
-  const rows = ctx.trayData?.trend || ctx.data.daily || []
+  const rows = ctx.trayData?.trend || []
   const host = prefs.tokenHost || 'all'
   const elements = []
   if (sections.cards !== false) {
     elements.push(e('div', { class: 'tray-summary' },
       [['day', t('Today', '今天'), 1], ['week', t('7 days', '7 天'), 7], ['month', t('30 days', '30 天'), 30]].map(([id, title, length]) => {
         const summary = ctx.trayData?.cards?.[id]
-        const history = (ctx.data.daily || []).slice(-length)
-        const total = summary?.total?.sum ?? history.reduce((sum, day) => sum + (day.total || 0), 0)
+        const history = (ctx.trayData?.activity || []).slice(-length)
+        const total = summary?.total?.knownEvents && !summary.total.overflowed ? summary.total.sum : null
         const cost = summary?.cost
         return panel(null, e('small', { class: 'muted' }, title), e('strong', { class: 'mono' }, compact(total, ctx.language)),
           e('small', { class: 'muted' }, cost?.pricedEvents
@@ -165,7 +171,7 @@ function tokenPanels(ctx) {
       smoothTrend(rows, ctx)))
   }
   if (sections.models !== false) {
-    const items = (ctx.trayData?.models || ctx.data.models || []).slice(0, 5)
+    const items = (ctx.trayData?.models || []).slice(0, 5)
     elements.push(panel(t('Models', '模型'), items.length ? items.map(item => e('div', { class: 'row' },
       e('span', {}, item.model || item.name || t('Unknown model', '未知模型')),
       e('strong', { class: 'mono' }, compact(item.usage?.total?.sum ?? item.tokens, ctx.language)))) : empty(t('No model data.', '暂无模型数据。'))))

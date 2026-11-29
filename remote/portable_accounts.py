@@ -32,6 +32,8 @@ EXECUTABLES = {
 }
 REFERENCE = dt.datetime(2001, 1, 1, tzinfo=dt.timezone.utc)
 PERIODS = {300: "Five-hour limit", 1440: "Daily limit", 10080: "Weekly limit", 43200: "Monthly limit"}
+CURSOR_API_KEY_MESSAGE = "Account subscription quota is unavailable for this API or cloud credential."
+CURSOR_AUTH_MESSAGE = "Cursor rejected this session. Sign in again or update the saved session cookie."
 
 
 class NoRedirect(request.HTTPRedirectHandler):
@@ -228,7 +230,7 @@ def cursor_cookie(env):
     """Find a current Cursor sign-in without accessing protected browser or platform key storage."""
     provided = cookie_header(env.get("CURSOR_USAGE_COOKIE"), "WorkosCursorSessionToken")
     if provided:
-        return provided, None
+        return "WorkosCursorSessionToken=" + cookie_value(provided, "WorkosCursorSessionToken"), None
 
     def from_token(token):
         if not isinstance(token, str) or len(token) > 24_000:
@@ -423,12 +425,15 @@ def cursor_csv_report(path):
     return {**report, "importedFromCSV": True}
 
 
-def cursor_dashboard(env):
+def cursor_usage_credentials(env):
     if env.get("TOKEN_USAGE_PROFILE_AUTHENTICATION") == "apiKey":
-        return None, "Account subscription quota is unavailable for this API or cloud credential."
-    cookie, reason = cursor_cookie(env)
-    if not cookie:
-        return None, reason
+        return None, None, CURSOR_API_KEY_MESSAGE
+    cookie, message = cursor_cookie(env)
+    fingerprint = sha256(b"cursor-account-usage\0" + cookie.encode("utf-8")).hexdigest() if cookie else None
+    return cookie, fingerprint, message
+
+
+def cursor_dashboard(cookie):
     headers = {"Cookie": cookie, "Origin": "https://cursor.com", "Referer": "https://cursor.com/dashboard/usage"}
     end = dt.datetime.now(dt.timezone.utc)
     start = end.replace(hour=0, minute=0, second=0, microsecond=0) - dt.timedelta(days=29)
@@ -453,6 +458,10 @@ def cursor_dashboard(env):
                 break
             cursors.add(next_page)
             query["cursor"] = next_page
+    except error.HTTPError as issue:
+        if issue.code in (401, 403):
+            return None, CURSOR_AUTH_MESSAGE
+        return None, "Cursor dashboard token usage is temporarily unavailable."
     except (OSError, ValueError):
         return None, "Cursor dashboard token usage is temporarily unavailable."
     return None, ("Cursor dashboard returned an incomplete usage history." if items else
@@ -785,7 +794,7 @@ def grok(executable, environment):
     return present([window(name, percent, period.get("end") or value.get("billingPeriodEnd"))]), value.get("planName")
 
 
-def probe(provider, title, store, env=None):
+def probe(provider, title, store, env=None, *, cursor_credentials=None):
     env = os.environ if env is None else env
     executable = find_executable(provider, env)
     lookup = {
@@ -806,7 +815,7 @@ def probe(provider, title, store, env=None):
         elif provider == "claude":
             windows, plan, message = claude(env, store)
         elif provider == "cursor":
-            cookie, message = cursor_cookie(env)
+            cookie, _, message = cursor_credentials or cursor_usage_credentials(env)
             windows, plan = cursor(env, cookie) if cookie else ([], None)
         else:
             windows, plan = lookup[provider]()

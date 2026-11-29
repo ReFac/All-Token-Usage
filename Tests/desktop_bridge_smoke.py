@@ -100,6 +100,36 @@ def run():
         assert cursor_plan["hasCookie"] and cursor_key not in json.dumps(cursor_plan)
         env = desktop.portable_profiles.environment(store, bridge.secrets, "cursor", {})
         assert env["CURSOR_USAGE_COOKIE"] == cursor_key
+        report = {"startAt": 0, "fetchedAt": 100, "buckets": [
+            {"day": 0, "events": 1, "model": "fixture-model", "tokens": {"total": 23}},
+        ]}
+        store.mutate("observations.json", {}, lambda state: state.update(
+            cursorImportedUsage={**report, "importedFromCSV": True}))
+        with mock.patch.object(desktop.portable_accounts, "cursor_dashboard", return_value=(report, None)) as fetch, \
+                mock.patch.object(desktop.portable_accounts, "cursor", return_value=(
+                    [{"name": "Plan", "usedPercent": 23}], "Pro")):
+            bridge.dispatch("refresh", {"provider": "cursor", "kind": "quota"})
+            fetch.assert_called_once_with(cursor_key)
+        snapshot = bridge.dispatch("snapshot", {"provider": "cursor"})
+        assert snapshot["cursorUsage"]["buckets"][0]["tokens"]["total"] == 23
+        assert any(row["provider"] == "cursor" for row in snapshot["planQuota"])
+        cursor_api = bridge.dispatch("accounts", {"action": "add", "provider": "cursor",
+                                                  "name": "Cursor API", "loginMethod": "apiKey"})["profile"]
+        bridge.dispatch("accounts", {"action": "login", "provider": "cursor",
+                                     "profile": cursor_api["id"], "secret": "fixture-api"})
+        snapshot = desktop.DesktopBridge(store).dispatch("snapshot", {"provider": "cursor"})
+        assert snapshot["cursorUsage"] is None and snapshot["cursorImportedUsage"]["importedFromCSV"]
+        assert snapshot["cursorMessage"] == desktop.portable_accounts.CURSOR_API_KEY_MESSAGE
+        bridge.dispatch("accounts", {"action": "use", "provider": "cursor", "profile": "default"})
+        bridge.dispatch("accounts", {"action": "planConfigure", "kind": "cursor",
+                                     "cookie": "WorkosCursorSessionToken=a-different-session"})
+        snapshot = bridge.dispatch("snapshot", {"provider": "cursor"})
+        assert snapshot["cursorUsage"] is None and snapshot["cursorImportedUsage"]["importedFromCSV"]
+        assert not any(row["provider"] == "cursor" for row in snapshot["planQuota"])
+        with mock.patch.object(desktop.portable_accounts, "cursor_dashboard", return_value=(None, "Fixture failure")):
+            cached = bridge.dispatch("cursor", {"action": "refresh"})
+        assert cached["message"] == "Fixture failure" and cached["report"]["importedFromCSV"]
+
         cursor_home = root / "cursor-os"
         ide = cursor_home / "User" / "globalStorage"
         ide.mkdir(parents=True)

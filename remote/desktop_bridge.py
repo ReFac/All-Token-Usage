@@ -374,7 +374,7 @@ class DesktopBridge:
         state = self.store.observations()
         catalog = self.store.read("prices.json", {})
         query = self.query(params, config)
-        _, origin, period, lower, upper, _, _ = query
+        selected, origin, period, lower, upper, _, _ = query
         order = usage.display_order(config)
         rows = list(self.scoped_rows(query, self.records()))
         report = usage.build_report("overview", rows, catalog, order)
@@ -384,7 +384,11 @@ class DesktopBridge:
             bool_value(ascending, "sort direction")
         models = usage.build_report("models", rows, catalog, order, sort_by=sort, ascending=ascending)["rows"]
         usage_rows = {item["provider"]: item["usage"] for item in report["rows"]}
-        quotas = [row for row in usage.account_rows(state, None, self.store)
+        cursor_credentials = (usage.cursor_usage_credentials(self.store)
+                              if selected == "cursor" or state.get("cursorAccountUsage")
+                              or (state["accounts"].get("cursor") or {}).get("windows") else (None, None, None))
+        cursor_report, cursor_message = usage.cached_cursor_dashboard(state, cursor_credentials)
+        quotas = [row for row in usage.account_rows(state, None, self.store, cursor_credentials)
                   if row["provider"] in usage.overview_providers(config)]
         quota_rows = {item["provider"]: item for item in quotas}
         projects = []
@@ -424,9 +428,9 @@ class DesktopBridge:
             "codexAccounts": codex_accounts,
             "trayLabel": self.tray_label(config, catalog, quota_rows, codex_accounts),
             "scannedAt": usage.read_storage_date(state.get("scannedAt")),
-            "cursorUsage": self.cursor_report(state.get("cursorAccountUsage")),
+            "cursorUsage": self.cursor_report(cursor_report),
             "cursorImportedUsage": self.cursor_report(state.get("cursorImportedUsage")),
-            "cursorMessage": state.get("cursorAccountUsageMessage"),
+            "cursorMessage": cursor_message,
         }
 
     def tray_label(self, config, catalog, quotas, codex_accounts):
@@ -731,6 +735,7 @@ class DesktopBridge:
                                     input=secret + "\n", stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60)
             if result.returncode:
                 raise ValueError("Codex did not accept the API key.")
+            portable_profiles.mark_signed_in(self.store, profile)
         else:
             self.secrets.mutate("profile-api-keys.json", {}, lambda values: values.update({identity: secret}))
         if provider != "claude" or self.store.settings().get("claudeSwitchPreference") == "nextLaunch":
