@@ -17,6 +17,7 @@ struct UsageWidgetEntry: TimelineEntry {
     let data: UsageWidgetSnapshot?
     let isPlaceholder: Bool
     var material: WidgetMaterial = .app
+    var quotaLayout: QuotaWidgetLayout = .automatic
 }
 
 struct UsageTimelineProvider<Options: WidgetOptions>: AppIntentTimelineProvider {
@@ -44,7 +45,8 @@ struct UsageTimelineProvider<Options: WidgetOptions>: AppIntentTimelineProvider 
 
     private func entry(_ config: Options, data: UsageWidgetSnapshot?, placeholder: Bool) -> UsageWidgetEntry {
         UsageWidgetEntry(date: Date(), period: config.period, provider: config.provider?.providerID, host: config.host ?? .local, accent: config.accent,
-                         appearance: config.appearance, data: data, isPlaceholder: placeholder, material: config.material)
+                         appearance: config.appearance, data: data, isPlaceholder: placeholder, material: config.material,
+                         quotaLayout: (config as? QuotaConfiguration)?.quotaLayout ?? .automatic)
     }
 }
 

@@ -1,4 +1,5 @@
 import AppKit
+import CoreServices
 import CryptoKit
 import Darwin
 import Foundation
@@ -195,6 +196,8 @@ public enum GitHubUpdates {
             throw UsageError.operation("The new application instance did not start.")
         }
         for former in formerInstances where former.processIdentifier != currentProcess { _ = former.terminate() }
+        // Refresh this installed bundle after an atomic swap or rename, even if its directory timestamp is unchanged.
+        _ = await Task.detached(priority: .utility) { LSRegisterURL(destination as CFURL, true) }.value
     }
 
     public static func installTerminal(_ update: AppUpdate, paths: AppPaths = AppPaths(), current: URL) async throws {

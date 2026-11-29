@@ -19,6 +19,21 @@ cp Packaging/Widgets-Info.plist "$extension_info"
 /usr/libexec/PlistBuddy -c "Add :CFBundleVersion string $(plutil -extract CFBundleVersion raw "$host_info")" "$extension_info"
 cp -R Sources/UsageWidgets/Resources/. "$resources/"
 
+# Widget Gallery looks up the localized app name separately from each widget's title.
+app_name="$(plutil -extract CFBundleDisplayName raw "$host_info")"
+name_strings="$metadata/InfoPlist.strings"
+plutil -create binary1 "$name_strings"
+plutil -insert CFBundleName -string "$app_name" "$name_strings"
+plutil -insert CFBundleDisplayName -string "$app_name" "$name_strings"
+for language in en zh-Hans; do
+    for resource_directory in "$app/Contents/Resources" "$resources"; do
+        mkdir -p "$resource_directory/$language.lproj"
+        cp "$name_strings" "$resource_directory/$language.lproj/InfoPlist.strings"
+    done
+done
+mkdir -p "$resources/ProviderLogos"
+cp -R Sources/UsageApp/ProviderLogos/. "$resources/ProviderLogos/"
+
 sources=("$PWD"/Sources/UsageWidgets/*.swift "$PWD"/Sources/WidgetData/*.swift)
 sdk="$(xcrun --sdk macosx --show-sdk-path)"
 toolchain="$(dirname "$(dirname "$(dirname "$(xcrun --find swiftc)")")")"

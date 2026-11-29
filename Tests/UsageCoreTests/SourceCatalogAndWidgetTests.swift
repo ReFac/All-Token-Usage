@@ -286,3 +286,26 @@ import WidgetData
     #expect(snapshot.measuredProviders.isEmpty && snapshot.usageRevision == nil)
     #expect(snapshot.widgetSnapshot(now: after, calendar: calendar, cache: &cache).days.isEmpty)
 }
+
+@Test func quotaWidgetGroupsAccountsAndUsesPreferredActiveWindowsWithinItsRowBudget() {
+    let now = Date()
+    func window(_ name: String, expired: Bool = false) -> UsageWidgetWindow {
+        UsageWidgetWindow(name: name, usedPercent: 16, resetsAt: expired ? now : nil,
+                          remainingAmount: nil, limitAmount: nil, unit: nil)
+    }
+    func account(_ alias: String?, _ windows: [UsageWidgetWindow]) -> UsageWidgetAccount {
+        UsageWidgetAccount(provider: "codex", planName: "Pro", windows: windows, checkedAt: now, accountName: alias)
+    }
+    let accounts = [account(nil, []), account("Work", [window("old", expired: true), window("5h"), window("week")]),
+                    account("Personal", [window("primary"), window("secondary")]), account("Test", [window("single")])]
+    let compact = WidgetQuotaList(accounts: accounts, now: now, slots: 2, detailed: false)
+    #expect(compact.groups.map(\.account.accountName) == ["Work", "Personal"])
+    #expect(compact.groups.map { $0.windows.map(\.name) } == [["5h"], ["primary"]])
+    #expect(compact.hiddenCount == 1)
+    let detailed = WidgetQuotaList(accounts: accounts, now: now, slots: 8, detailed: true)
+    #expect(detailed.groups.map { $0.windows.map(\.name) } == [["5h", "week"], ["primary", "secondary"], ["single"]])
+    #expect(detailed.hiddenCount == 1)
+    let single = WidgetQuotaList(accounts: [accounts[1]], now: now, slots: 6, detailed: true)
+    #expect(single.groups.first?.windows.map(\.name) == ["5h", "week", "old"])
+    #expect(single.hiddenCount == 0)
+}

@@ -117,7 +117,7 @@ private actor WidgetPublisher {
         guard next.days != previous?.days || next.models != previous?.models || next.accounts != previous?.accounts
                 || next.remoteHosts != previous?.remoteHosts || next.quotaScopes != previous?.quotaScopes
                 || next.glass != previous?.glass || next.darkAppearance != previous?.darkAppearance
-                || next.language != previous?.language else { return }
+                || next.monochromeLogos != previous?.monochromeLogos || next.language != previous?.language else { return }
         do {
             let group = Bundle.main.object(forInfoDictionaryKey: "UsageWidgetAppGroup") as? String
             let directory = UsageWidgetSnapshot.storageDirectory(home: group?.isEmpty == false ? nil : AppPaths().home)
@@ -192,7 +192,8 @@ final class UsageAppModel {
     private(set) var tokenMenuRevision = 0
     var settings = AppSettings() {
         didSet {
-            if widgetRevision > 0, oldValue.menuBar.quotaWindowPreference != settings.menuBar.quotaWindowPreference {
+            if widgetRevision > 0, oldValue.menuBar.quotaWindowPreference != settings.menuBar.quotaWindowPreference
+                || oldValue.providerLogoStyle != settings.providerLogoStyle {
                 publishWidgets()
             }
         }

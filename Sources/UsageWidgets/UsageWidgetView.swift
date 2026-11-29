@@ -39,7 +39,8 @@ struct UsageWidgetView: View {
             case .activity: activity(data)
             case .overview: overview(data)
             case .models: models(data)
-            case .quota: quotas(data)
+            case .quota:
+                WidgetQuotaView(accounts: data.accounts, entry: entry, language: l, palette: palette, narrow: compact, large: expanded)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
@@ -71,7 +72,11 @@ struct UsageWidgetView: View {
                 .widgetAccentable()
                 .accessibilityHidden(true)
             Text(parts.0).fontWeight(.semibold).lineLimit(1).layoutPriority(1)
-            if !compact || scope != nil {
+            if layout == .quota {
+                Spacer(minLength: 2)
+                let details = [scope, l.text("Used", "已用")].compactMap { $0 }.joined(separator: " · ")
+                Text(details).foregroundStyle(palette.secondary).lineLimit(1)
+            } else if !compact || scope != nil {
                 Spacer(minLength: 2)
                 let details = [compact ? nil : providerTitle, scope].compactMap { $0 }.joined(separator: " · ")
                 Text(details).foregroundStyle(palette.secondary).lineLimit(1)
@@ -199,103 +204,6 @@ struct UsageWidgetView: View {
         }
         .font(.system(size: compact ? 10 : 11, weight: .medium))
         .accessibilityElement(children: .combine)
-    }
-
-    private func quotas(_ data: WidgetDataView) -> some View {
-        let accounts = data.accounts.map { account in
-            // A window can expire between app snapshots. Keep active windows in their saved preference order.
-            let windows = account.windows.sorted {
-                ($0.resetsAt ?? .distantFuture) > entry.date && ($1.resetsAt ?? .distantFuture) <= entry.date
-            }
-            return (account: account, windows: windows)
-        }
-        let periods = accounts.map { $0.windows.count }.max() ?? 0
-        let windows = (0..<periods).flatMap { index in
-            accounts.compactMap { account, windows -> (account: UsageWidgetAccount, window: UsageWidgetWindow)? in
-                guard windows.indices.contains(index) else { return nil }
-                return (account, windows[index])
-            }
-        }
-        return VStack(alignment: .leading, spacing: expanded ? 8 : 5) {
-            if windows.isEmpty {
-                Text(l.text("No reported quotas", "暂无可用配额"))
-                    .font(.caption).foregroundStyle(palette.secondary)
-                Text(l.text("Check your accounts in All Token Usage.", "请在 All Token Usage 中检查账户。"))
-                    .font(.caption2).foregroundStyle(palette.secondary)
-            } else {
-                ForEach(Array(windows.prefix(expanded ? 7 : compact ? 2 : 3).enumerated()), id: \.offset) { index, item in
-                    quotaRow(account: item.account, window: item.window, color: palette.rankColor(index))
-                }
-            }
-        }
-    }
-
-    private func quotaRow(account: UsageWidgetAccount, window: UsageWidgetWindow, color: Color) -> some View {
-        let value = window.remainingPercent / 100
-        let percent = value.formatted(.percent.precision(.fractionLength(0...1)).locale(l.locale))
-        let label = quotaName(window.name)
-        let owner = account.accountName ?? (entry.provider == nil ? widgetProviderName(account.provider) : nil)
-        let host = entry.host.id == "all" ? account.origin : nil
-        let title = [owner, label].compactMap { $0 }.joined(separator: " · ")
-        return VStack(alignment: .leading, spacing: 3) {
-            HStack(spacing: 4) {
-                Text(verbatim: title).lineLimit(1).layoutPriority(1)
-                Spacer(minLength: 1)
-                Text(l.text("\(percent) left", "剩余 \(percent)"))
-                    .monospacedDigit().fixedSize().foregroundStyle(palette.secondary)
-            }
-            allowanceBar(value: value, color: color).frame(height: 4)
-            if host != nil || expanded || !compact || window.resetsAt != nil {
-                HStack(spacing: 3) {
-                    if let host {
-                        Text(host).lineLimit(1)
-                    }
-                    if let amount = window.remainingAmount, !compact {
-                        Text(quotaAmount(amount, unit: window.unit)).lineLimit(1)
-                    }
-                    Spacer(minLength: 2)
-                    if let reset = window.resetsAt {
-                        if reset <= entry.date {
-                            Text(l.text("Reset due", "等待重置"))
-                        } else {
-                            let relative = quotaResetDuration(reset)
-                            Text(l.text("Resets \(relative)", "\(relative)重置"))
-                        }
-                    }
-                }
-                .font(.system(size: 9)).foregroundStyle(palette.secondary)
-            }
-        }
-        .font(.system(size: compact ? 10 : 11, weight: .medium))
-        .privacySensitive()
-        .accessibilityElement(children: .combine)
-    }
-
-    private func quotaResetDuration(_ time: Date) -> String {
-        time.formatted(.relative(presentation: .numeric, unitsStyle: .abbreviated).locale(l.locale))
-    }
-
-    private func quotaName(_ value: String) -> String {
-        guard l.chinese else { return value }
-        return value.replacingOccurrences(of: "Five-hour limit", with: "5 小时配额")
-            .replacingOccurrences(of: "Weekly limit", with: "每周配额")
-            .replacingOccurrences(of: "Monthly membership credits", with: "每月会员积分")
-            .replacingOccurrences(of: "Monthly limit", with: "每月配额")
-            .replacingOccurrences(of: "Cursor Models", with: "Cursor 模型")
-            .replacingOccurrences(of: "Other Models", with: "其他模型")
-            .replacingOccurrences(of: "Plan", with: "套餐")
-    }
-
-    private func quotaAmount(_ amount: Double, unit: String?) -> String {
-        if unit?.lowercased() == "usd" { return amount.formatted(.currency(code: "USD").locale(l.locale)) }
-        let number = amount.formatted(.number.notation(.compactName).locale(l.locale))
-        let label = switch unit?.lowercased() {
-        case "credit", "credits": l.text("credits", "积分")
-        case "request", "requests": l.text("requests", "次请求")
-        case "token", "tokens": l.text("tokens", "Token")
-        default: unit ?? ""
-        }
-        return label.isEmpty ? number : number + " " + label
     }
 
     private func metric(_ title: String, _ summary: WidgetPeriodSummary, emphasized: Bool = false) -> some View {

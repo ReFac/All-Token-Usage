@@ -15,7 +15,7 @@ const validPages = new Set([...analytics, ...management])
 const storageKey = 'all-token-usage-desktop-ui' + (tray ? '-tray' : '')
 const status = document.documentElement.dataset
 const state = {
-  page: 'overview', filters: { origin: 'all', period: 'all' }, ui: {}, system: { version: '1.6.5' },
+  page: 'overview', filters: { origin: 'all', period: 'all' }, ui: {}, system: { version: '1.6.6' },
   settings: {}, data: null, trayData: null, syncing: false, dark: false
 }
 

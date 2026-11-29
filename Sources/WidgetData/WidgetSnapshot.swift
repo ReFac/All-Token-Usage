@@ -99,6 +99,7 @@ public struct UsageWidgetSnapshot: Codable, Equatable, Sendable {
     public static let filename = "widget-snapshot.json"
     public let glass: Bool?
     public let darkAppearance: Bool?
+    public let monochromeLogos: Bool?
     public let language: String?
     public let generatedAt: Date
     public let days: [UsageWidgetDay]
@@ -109,9 +110,10 @@ public struct UsageWidgetSnapshot: Codable, Equatable, Sendable {
 
     public init(generatedAt: Date, days: [UsageWidgetDay], models: [UsageWidgetModelDay], accounts: [UsageWidgetAccount],
                 glass: Bool? = nil, darkAppearance: Bool? = nil, language: String? = nil,
-                remoteHosts: [String]? = nil, quotaScopes: [String: [UsageWidgetAccount]]? = nil) {
+                remoteHosts: [String]? = nil, quotaScopes: [String: [UsageWidgetAccount]]? = nil, monochromeLogos: Bool? = nil) {
         self.glass = glass
         self.darkAppearance = darkAppearance
+        self.monochromeLogos = monochromeLogos
         self.language = language
         self.generatedAt = generatedAt
         self.days = days

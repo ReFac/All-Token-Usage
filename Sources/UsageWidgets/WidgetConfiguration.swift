@@ -74,7 +74,7 @@ struct WidgetProviders: EntityQuery {
         var names = Set(["codex", "claude", "antigravity", "grok", "cursor", "opencode", "zcode", "kimi", "devin", "minimax"])
         if let data = WidgetSnapshotReader.read() {
             names.formUnion(data.days.map(\.provider))
-            names.formUnion(data.accounts.map(\.provider))
+            names.formUnion(data.quotaAccounts(for: "all").map(\.provider))
         }
         return [.all] + names.sorted { widgetProviderName($0).localizedStandardCompare(widgetProviderName($1)) == .orderedAscending }
             .map(WidgetProviderEntity.init(id:))
@@ -161,11 +161,21 @@ struct ActivityConfiguration: WidgetOptions {
     @Parameter(title: "Material", default: .app) var material: WidgetMaterial
 }
 
+enum QuotaWidgetLayout: String, AppEnum {
+    case automatic, compact, detailed
+
+    static let typeDisplayRepresentation: TypeDisplayRepresentation = "Quota layout"
+    static let caseDisplayRepresentations: [Self: DisplayRepresentation] = [
+        .automatic: "Automatic", .compact: "Compact", .detailed: "Detailed",
+    ]
+}
+
 struct QuotaConfiguration: WidgetOptions {
     static let title: LocalizedStringResource = "Plan quota"
     static let description: IntentDescription = "Choose the CLI, host, and appearance for reported account quotas."
 
     var period: WidgetPeriod { .week }
+    @Parameter(title: "Quota layout", default: .automatic) var quotaLayout: QuotaWidgetLayout
     @Parameter(title: "CLI") var provider: WidgetProviderEntity?
     @Parameter(title: "Host") var host: WidgetHostEntity?
     @Parameter(title: "Accent", default: .blue) var accent: WidgetAccent

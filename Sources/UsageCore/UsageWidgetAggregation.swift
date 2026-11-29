@@ -135,6 +135,7 @@ public extension UsageSnapshot {
                                    glass: settings.appearance(for: .widgets) == .glass,
                                    darkAppearance: settings.theme(for: .widgets).prefersDark,
                                    language: settings.language.locale.identifier,
-                                   remoteHosts: hosts.isEmpty ? nil : hosts, quotaScopes: quotaScopes.isEmpty ? nil : quotaScopes)
+                                   remoteHosts: hosts.isEmpty ? nil : hosts, quotaScopes: quotaScopes.isEmpty ? nil : quotaScopes,
+                                   monochromeLogos: settings.providerLogoStyle == .monochrome ? true : nil)
     }
 }

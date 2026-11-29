@@ -232,11 +232,22 @@ struct DashboardView: View {
     private var sidebar: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 11) {
-                Image(systemName: "chart.bar.xaxis")
-                    .font(.system(size: 15, weight: .semibold))
-                    .foregroundStyle(.white)
-                    .frame(width: 34, height: 34)
-                    .background(palette.accent, in: RoundedRectangle(cornerRadius: 9))
+                Group {
+                    if let icon = AppIconAsset.image(for: model.settings.appIconStyle) {
+                        Image(nsImage: icon)
+                            .resizable()
+                            .scaledToFit()
+                            .scaleEffect(1 / AppIconArtwork.visibleFraction)
+                            .saturation(0)
+                    } else {
+                        Image(systemName: "chart.bar.xaxis")
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                            .background(.quaternary, in: RoundedRectangle(cornerRadius: 9))
+                    }
+                }
+                .frame(width: 34, height: 34)
+                .accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 2) {
                     Text("All Token Usage").font(.headline)
                     Text(l.text("CLI activity", "CLI 活动")).font(.caption).foregroundStyle(.secondary)
