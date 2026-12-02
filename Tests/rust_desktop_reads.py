@@ -91,11 +91,14 @@ def verify(binary, root):
                         "payload": {"response_id": "fixture-response", "usage": {"input_tokens": value, "output_tokens": 2}}}]
             log.write_text("".join(json.dumps(v) + "\n" for v in content), encoding="utf-8")
         write_usage(10)
+        initial_write = log.stat()
         refresh = {"kind": "usage", "provider": "codex", "origin": "local"}
         assert rpc("refresh", **refresh, force=False)["scannedAt"] is None
         rpc("refresh", **refresh, force=True)
         assert next(iter(json.loads(data_path.read_text()).values()))["tokens"]["input"] == 10
         write_usage(12)
+        # Two same-length writes can share a filesystem timestamp on Windows.
+        os.utime(log, ns=(initial_write.st_atime_ns, initial_write.st_mtime_ns))
         assert rpc("refresh", **refresh, force=False)["revision"] == rpc("refresh", **refresh, force=False)["revision"]
         assert next(iter(json.loads(data_path.read_text()).values()))["tokens"]["input"] == 10
         rpc("settings", patch={"polling": {"codex": {"usageSeconds": 900}}})

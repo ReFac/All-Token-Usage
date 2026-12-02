@@ -5,11 +5,18 @@ use std::{
     fs, io,
     path::{Path, PathBuf},
     sync::{Mutex, OnceLock},
-    time::SystemTime,
+    time::{Duration, SystemTime},
 };
 
 #[derive(PartialEq, Eq)]
-struct Stamp(Option<SystemTime>, u64, u64);
+struct Stamp(SystemTime, u64, u64);
+impl Stamp {
+    fn settled(&self, now: SystemTime) -> bool {
+        // A same-length rewrite within one coarse filesystem clock tick has the same stamp.
+        now.duration_since(self.0)
+            .is_ok_and(|age| age >= Duration::from_secs(2))
+    }
+}
 fn stamp(path: &Path) -> Option<Stamp> {
     let meta = fs::metadata(path).ok()?;
     #[cfg(unix)]
@@ -19,7 +26,7 @@ fn stamp(path: &Path) -> Option<Stamp> {
     };
     #[cfg(not(unix))]
     let inode = 0;
-    Some(Stamp(meta.modified().ok(), meta.len(), inode))
+    Some(Stamp(meta.modified().ok()?, meta.len(), inode))
 }
 
 struct Entry {
@@ -87,7 +94,13 @@ pub(super) fn read(format: &'static str, path: &Path) -> io::Result<Rollout> {
         };
         (main, wal)
     };
+    let read_at = SystemTime::now();
     let before = signature();
+    if before.0.as_ref().is_none_or(|s| !s.settled(read_at))
+        || before.1.as_ref().is_some_and(|s| !s.settled(read_at))
+    {
+        return transcript::read(format, path);
+    }
     {
         let mut cache = cache.lock().unwrap_or_else(|e| e.into_inner());
         cache.sequence = cache.sequence.wrapping_add(1);
