@@ -151,6 +151,7 @@ extension String {
 final class ScanContext {
     let home: URL
     let environment: [String: String]
+    var recentFrom: Date?
     private var cache: [URL: CachedFile] = [:]
     private var visited: Set<URL> = []
 
@@ -200,15 +201,19 @@ final class ScanContext {
         var result = SourceScan()
         for file in files where FileManager.default.fileExists(atPath: file.path) {
             result.files += 1
-            visited.insert(file)
             let paths = sqlite ? [file.path, file.path + "-wal"] : [file.path]
             let fingerprint = paths.map(makeFingerprint)
+            if let recentFrom, !fingerprint.contains(where: { ($0.date ?? .distantPast) >= recentFrom }) { continue }
+            visited.insert(file)
             if let existing = cache[file], existing.fingerprint == fingerprint {
                 result.records += existing.records
                 continue
             }
             do {
-                let records = try parse(file)
+                let parsed = try parse(file)
+                let records = recentFrom.map { start in
+                    parsed.filter { $0.timestamp.map { $0 >= start } == true }
+                } ?? parsed
                 // A writer may append after EOF or commit while a SQLite snapshot is being read.
                 if fingerprint == paths.map(makeFingerprint) {
                     cache[file] = CachedFile(fingerprint: fingerprint, records: records)

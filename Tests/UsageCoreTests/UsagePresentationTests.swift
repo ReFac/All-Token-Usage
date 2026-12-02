@@ -34,6 +34,7 @@ import Testing
     settings.menuBar.quotaWindowPreference = .other
     let restored = try JSONDecoder().decode(AppSettings.self, from: JSONEncoder().encode(settings))
     #expect(!restored.menuBar.showsPlanQuota)
+    #expect(restored.menuBar.showsStatusQuota)
     #expect(restored.menuBar.quotaWindowPreference == .other)
     let window = QuotaWindow(name: "Weekly", usedPercent: 48, resetsAt: nil)
     #expect(window.remainingPercent == 52)
@@ -43,6 +44,17 @@ import Testing
     settings.setPolling(PollingSettings(usageSeconds: 900, quotaSeconds: nil), for: .kimi)
     let tracked = settings.trackedQuotaAccounts(in: [account(.kimi, [window]), account(.claude, []), account(.codex, [window])])
     #expect(tracked.map(\.provider) == [.codex])
+}
+
+@Test func disablingQuotaInLegacyPreferencesMigratesBothSurfaces() throws {
+    let legacy = Data(#"{"label":"quota","density":"compact","measure":"used","order":"configured","showPlanQuota":false}"#.utf8)
+    var prefs = try JSONDecoder().decode(MenuBarPreferences.self, from: legacy)
+    #expect(!prefs.showsPlanQuota)
+    #expect(!prefs.showsStatusQuota)
+    prefs.showsPlanQuota = true
+    let restored = try JSONDecoder().decode(MenuBarPreferences.self, from: JSONEncoder().encode(prefs))
+    #expect(restored.showsPlanQuota)
+    #expect(!restored.showsStatusQuota)
 }
 
 @Test func preferredQuotaPeriodUsesAvailableWindowsAndRecognizesOlderReadings() {

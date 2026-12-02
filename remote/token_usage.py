@@ -14,6 +14,7 @@ import json
 import os
 import math
 from pathlib import Path
+import platform
 import re
 import shlex
 import shutil
@@ -32,7 +33,7 @@ import extended_hooks
 
 VERSION = "1.6.8"
 NAMES = {
-    "codex": "Codex", "claude": "Claude Code", "antigravity": "Antigravity", "grok": "Grok", "cursor": "Cursor",
+    "codex": "Codex", "claude": "Claude Code", "antigravity": "Antigravity", "grok": "Grok Build CLI", "cursor": "Grok Build",
     "opencode": "OpenCode", "zcode": "ZCode", "kimi": "KIMI", "devin": "Devin", "minimax": "MiniMax",
 }
 QUOTA_PROVIDERS = (*NAMES, "qoder", "qoder-cn")
@@ -98,6 +99,21 @@ GITHUB_RELEASE = f"https://api.github.com/repos/{GITHUB_REPOSITORY}/releases/lat
 SERVER_ASSET = "All-Token-Usage-server.zip"
 LEGACY_SERVER_ASSET = "Clis-Token-Usage-server.zip"
 SIGNING_PUBLIC_KEY = "DSSB65hsVNP2FnR26cKjM1pV00EjOKNM0/6hhMoUFzM="
+
+
+def status_quota_enabled(menu):
+    status_quota = menu.get("showStatusQuota")
+    if status_quota is None:
+        status_quota = menu.get("showPlanQuota")
+    return status_quota is not False
+
+
+def set_menu_plan_quota(menu, enabled):
+    previous = menu.get("showPlanQuota") is not False
+    if enabled != previous and menu.get("showStatusQuota") is None:
+        # Preserve the inline setting inherited by a legacy configuration.
+        menu["showStatusQuota"] = previous
+    menu["showPlanQuota"] = enabled
 
 
 def data_root():
@@ -192,6 +208,126 @@ def as_date(raw):
 
 def wire_date(value):
     return value.astimezone(dt.timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def output_token_speed(rows):
+    minutes = {}
+    missing = 0
+    for row in rows:
+        count = row["tokens"].get("output")
+        stamp = row.get("_desktopDate") or as_date(row.get("timestamp"))
+        if count is None or stamp is None:
+            missing += 1
+        elif count > 0:
+            minute = stamp.astimezone(dt.timezone.utc).replace(second=0, microsecond=0)
+            minutes[minute] = minutes.get(minute, 0) + count
+    result = {"activeMinutes": len(minutes), "average": None, "peak": None,
+              "latestHour": [], "missingEvents": missing}
+    if minutes:
+        peak = max(minutes, key=lambda minute: (minutes[minute], minute))
+        latest = max(minutes)
+        recent = [latest - dt.timedelta(minutes=offset) for offset in range(59, -1, -1)]
+        result.update(average=sum(minutes.values()) / len(minutes),
+                      peak={"start": wire_date(peak), "tokens": minutes[peak]},
+                      latestHour=[{"start": wire_date(minute), "tokens": minutes.get(minute, 0)} for minute in recent])
+    return result
+
+
+def live_speed_interval(config):
+    value = config.get("liveSpeedSeconds")
+    return value if type(value) is int and 15 <= value <= 60 else 15
+
+
+class LiveOutputObserver:
+    def __init__(self):
+        self.known = {}
+        self.deltas = []
+        self.cache = {}
+
+    def read(self, store, config, origin="all", provider=None, cached=None):
+        start = dt.datetime.now(dt.timezone.utc) - dt.timedelta(minutes=3)
+        options = config.get("sourceOptions") or {}
+        remotes = store.observations().get("hostSettings") or {}
+        hosts = {row["destination"] for row in config["remoteHosts"]}
+        rows = {}
+
+        def add(incoming):
+            for row in incoming:
+                stamp = row.get("_desktopDate") or as_date(row.get("timestamp"))
+                if stamp is None or stamp < start:
+                    continue
+                if row["eventID"].startswith("cursor-dashboard:"):
+                    continue
+                tool = row["provider"]
+                host = row.get("origin")
+                selection = "remote:" + host if host else "local"
+                if origin not in ("all", selection) or provider not in (None, tool):
+                    continue
+                if not host_cli_switch(config, tool, host, "usageEnabled"):
+                    continue
+                source = options.get(tool, {}) if not host else (
+                    (remotes.get(host, {}).get("sources") or {}).get(tool, {}).get("preference", {}))
+                if (host and host not in hosts) or source.get("mode") == "removed":
+                    continue
+                output = row["tokens"].get("output")
+                if output is not None:
+                    key = record_id(row)
+                    if key not in rows or output > rows[key]["tokens"]["output"]:
+                        rows[key] = {**row, "_desktopDate": stamp}
+
+        add(records(store) if cached is None else cached)
+        if origin in ("all", "local"):
+            secrets = Store(store.root / "Credentials")
+            profiles = portable_profiles.registry(store)["profiles"]
+            for tool in ("codex", "claude", "antigravity", "grok", "cursor", "opencode", "zcode", "kimi"):
+                option = options.get(tool, {})
+                if (provider not in (None, tool) or option.get("mode") == "removed"
+                        or not host_cli_switch(config, tool, None, "usageEnabled")):
+                    continue
+                add(agent.scan(tool, status={}, override=option.get("path"), recent_since=start, recent_cache=self.cache))
+                for profile in profiles:
+                    if profile["provider"] != tool:
+                        continue
+                    try:
+                        env = portable_profiles.profile_environment(store, secrets, profile, os.environ)
+                        add(agent.scan(tool, status={}, environment=env, recent_since=start, recent_cache=self.cache))
+                    except (OSError, ValueError, KeyError):
+                        continue
+            self.cache = {key: cached for key, cached in self.cache.items()
+                          if max(cached[0][0], cached[0][2]) / 1_000_000_000 >= start.timestamp()}
+        ranks = {}
+        preferred = [(row, source_priority(row)) for row in rows.values()]
+        for _, priority in preferred:
+            if priority:
+                group, rank = priority
+                ranks[group] = max(ranks.get(group, rank), rank)
+        return [row for row, priority in preferred if not priority or ranks[priority[0]] == priority[1]]
+
+    def sample(self, rows, now, interval):
+        window = max(30, interval * 2)
+        start = now - dt.timedelta(seconds=window)
+        self.known = {key: seen for key, seen in self.known.items() if (now - seen[1]).total_seconds() < 300}
+        self.deltas = [item for item in self.deltas if start < item[0] <= now]
+        for row in rows:
+            stamp = row["_desktopDate"]
+            if stamp > now:
+                continue
+            key = record_id(row)
+            count = row["tokens"]["output"]
+            before = self.known.get(key)
+            self.known[key] = (max(before[0] if before else 0, count), now)
+            added = count - (before[0] if before else 0)
+            reported = now if before else stamp
+            if added > 0 and reported > start:
+                self.deltas.append((reported, row, added))
+        groups = {}
+        for _, row, amount in self.deltas:
+            identity = tuple(row.get(field) for field in ("provider", "conversationID", "origin", "model"))
+            session = groups.setdefault(identity, dict(zip(("provider", "conversationID", "origin", "model"), identity),
+                                                        output=0, title=row.get("title")))
+            session["output"] += amount
+        sessions = sorted(groups.values(), key=lambda row: (-row["output"], row["provider"], row["conversationID"]))
+        return {"sampledAt": wire_date(now), "windowSeconds": window, "sessions": sessions}
 
 
 def storage_date(raw):
@@ -327,9 +463,12 @@ def merge(store, incoming):
 
 
 def provider(value):
+    exact = next((key for key, title in NAMES.items() if title.casefold() == value.strip().casefold()), None)
+    if exact is not None:
+        return exact
     folded = re.sub(r"[^a-z0-9]", "", value.lower())
     aliases = {"claudecode": "claude", "codexcli": "codex", "pidots": "dots", "astudio": "acode",
-               "grokbuild": "grok", "kimicli": "kimi", "kimicode": "kimi", "copilotcli": "copilot",
+               "grokbuild": "grok", "grokbuilddesktop": "cursor", "kimicli": "kimi", "kimicode": "kimi", "copilotcli": "copilot",
                "githubcopilot": "copilot", "githubcopilotchat": "copilot-chat", "copilototel": "copilot-chat"}
     value = aliases.get(folded, next((key for key, title in NAMES.items()
                        if folded in (re.sub(r"[^a-z0-9]", "", title.lower()), key.replace("-", ""))), value.lower()))
@@ -386,9 +525,39 @@ def overview_providers(config, selected=None):
             and options.get(name, {}).get("mode") != "removed"}
 
 
+def host_cli_switch(config, provider, origin, field):
+    host = "remote:" + origin if origin else "local"
+    return (config.get("hostCLISwitches") or {}).get(host + "/" + provider, {}).get(field) is not False
+
+
 def polling_for(config, name):
-    return config.get("polling", {}).get(name, {"usageSeconds": DEFAULT_POLLING_SECONDS,
-                                                 "quotaSeconds": DEFAULT_POLLING_SECONDS})
+    if name in (config.get("polling") or {}):
+        # Swift's synthesized Codable omits explicitly disabled fields.
+        current = config["polling"][name]
+        return {key: current.get(key) for key in ("usageSeconds", "quotaSeconds")}
+    return {"usageSeconds": DEFAULT_POLLING_SECONDS, "quotaSeconds": DEFAULT_POLLING_SECONDS}
+
+
+def set_host_polling(store, name, usage, quota):
+    updates = {}
+    for field, value in (("usageSeconds", usage), ("quotaSeconds", quota)):
+        if value is None:
+            continue
+        if value != "off" and (not re.fullmatch(r"[0-9]{1,5}", value) or not 15 <= int(value) <= 86_400):
+            raise ValueError("Invalid polling interval.")
+        updates[field] = None if value == "off" else int(value)
+    if not updates or name not in (*PROVIDERS, "all"):
+        raise ValueError("Choose a CLI and at least one polling interval.")
+
+    def edit(config):
+        for selected in PROVIDERS if name == "all" else (name,):
+            fields = {key: value for key, value in updates.items()
+                      if name != "all" or selected in (USAGE_PROVIDERS if key == "usageSeconds" else QUOTA_PROVIDERS)}
+            if fields:
+                current = polling_for(config, selected)
+                config.setdefault("polling", {})[selected] = {**current, **fields}
+
+    return store.mutate("settings.json", dict(DEFAULTS), edit)
 
 
 def toggle(value):
@@ -570,16 +739,49 @@ def fetch_remote(host, providers):
     return received, status, inventory
 
 
-def fetch_host_settings(host, refresh=False):
+def fetch_host_settings(host, refresh=False, polling=None, force_quota=None):
     try:
         runner = ssh_runner(host)
-        reply = ssh(host, [*runner, "metadata", *(["--refresh"] if refresh else [])])
+        reply = ssh(host, [*runner, "metadata", *(["--refresh"] if refresh else []), *(polling or []),
+                           *(["--force-quota", force_quota] if force_quota else [])])
         if reply.returncode:
             raise OSError("The remote collector could not read host settings.")
         reading = clean_host_settings(json.loads(reply.stdout))
         return reading, "Connected"
     except (OSError, ValueError, TypeError, subprocess.SubprocessError) as error:
         return None, safe(error)
+
+
+def update_remote_polling(store, host, provider, usage, quota):
+    if host not in {item["destination"] for item in store.settings()["remoteHosts"]}:
+        raise ValueError("Choose a configured SSH host.")
+    flags = ["--polling-provider", provider]
+    for flag, value in (("--usage-seconds", usage), ("--quota-seconds", quota)):
+        if value is not None:
+            flags.extend((flag, value))
+    reading, status = fetch_host_settings(host, polling=flags)
+    if reading is None:
+        raise ValueError(status)
+
+    save_remote_readings(store, {host: (reading, status)})
+    return reading
+
+
+def save_remote_readings(store, results):
+    def save(state):
+        current = {item["destination"] for item in store.settings()["remoteHosts"]}
+        readings = state.setdefault("hostSettings", {})
+        errors = state.setdefault("hostSettingsStatus", {})
+        for host, (reading, status) in results.items():
+            if host not in current:
+                continue
+            if reading is None:
+                errors[host] = status
+            elif (readings.get(host, {}).get("checkedAt") or 0) <= (reading.get("checkedAt") or 0):
+                readings[host] = reading
+                errors.pop(host, None)
+
+    store.mutate("observations.json", {}, save)
 
 
 def fetch_remote_cursor_inventory(host, runner):
@@ -632,8 +834,9 @@ class Collector:
         self.hook_versions = {}
         self.last_quota_profile = {}
         self.last_prices = None
+        self.last_host_quota = {}
 
-    def tick(self, selector=None, mode="usage", force=False, refresh_pricing=True):
+    def tick(self, selector=None, mode="usage", force=False, refresh_pricing=True, origin="all"):
         config = self.store.settings()
         now = time.monotonic()
         sources, results, remote, observed_accounts = {}, [], {}, {}
@@ -642,22 +845,25 @@ class Collector:
         active = registry["active"]
         named = {(row["provider"], row["id"]): row for row in registry["profiles"]}
         cursor_reading = None
+        remote_settings = self.store.observations().get("hostSettings") or {}
         secrets = Store(self.store.root / "Credentials")
         try:
             plans_changed = (secrets.root / "plans.json").stat().st_mtime_ns
         except OSError:
             plans_changed = None
 
-        def due(name, kind):
+        def due(name, kind, host=None):
             field = kind + "Seconds"
-            interval = polling_for(config, name).get(field)
-            key = name, kind
+            remote_reading = (remote_settings.get(host) or {}).get("polling", {}) if host else None
+            interval = (polling_for(config, name) if remote_reading is None
+                        else remote_reading.get(name, {})).get(field, DEFAULT_POLLING_SECONDS)
+            key = host, name, kind
             last = self.last_checked.get(key)
             selection = (active.get(name), plans_changed) if name == "cursor" else active.get(name)
             if kind == "quota" and self.last_quota_profile.get(name) != selection:
                 last = None
             dirty = False
-            if kind == "usage" and interval is not None and name in extended_hooks.PROVIDERS:
+            if host is None and kind == "usage" and interval is not None and name in extended_hooks.PROVIDERS:
                 try:
                     version = (self.store.root / "HookNotifications" / (name + ".stamp")).stat().st_mtime_ns
                     dirty = self.hook_versions.get(name) != version
@@ -672,10 +878,12 @@ class Collector:
             return False
 
         choices = config.get("sourceOptions") or {}
-        candidates = [name for name in ([selector] if selector else display_order(config))
-                      if choices.get(name, {}).get("mode") != "removed"]
-        usage = [name for name in candidates if mode != "quota" and name in USAGE_PROVIDERS and due(name, "usage")]
-        quota = [name for name in candidates if mode != "usage" and name in QUOTA_PROVIDERS and due(name, "quota")]
+        requested = [selector] if selector else display_order(config)
+        candidates = [name for name in requested if choices.get(name, {}).get("mode") != "removed"]
+        local = origin in ("all", "local")
+        usage = [name for name in candidates if local and mode != "quota" and name in USAGE_PROVIDERS
+                 and host_cli_switch(config, name, None, "usageEnabled") and due(name, "usage")]
+        quota = [name for name in candidates if local and mode != "usage" and name in QUOTA_PROVIDERS and due(name, "quota")]
         if usage:
             profiles = [] if os.environ.get("TOKEN_USAGE_SKIP_MANAGED") else registry["profiles"]
             # This collector scans each managed profile itself to retain per-profile source diagnostics.
@@ -733,16 +941,45 @@ class Collector:
                 observed_accounts[name] = accounts.probe(name, NAMES[name], self.store.root, environment)
         if "cursor" in usage and cursor_reading is None:
             cursor_reading = read_cursor_dashboard(cursor_usage_credentials(self.store))
-        if usage:
+        if origin != "local" and mode != "quota":
             for host in config.get("remoteHosts", []):
                 destination = host["destination"]
-                actual, status, inventory = fetch_remote(destination, usage)
+                if origin not in ("all", "remote:" + destination):
+                    continue
+                sources_remote = (remote_settings.get(destination) or {}).get("sources") or {}
+                selected = [name for name in requested if name in USAGE_PROVIDERS
+                            and ((sources_remote.get(name) or {}).get("preference") or {}).get("mode") != "removed"
+                            and host_cli_switch(config, name, destination, "usageEnabled")
+                            and due(name, "usage", destination)]
+                if not selected:
+                    continue
+                actual, status, inventory = fetch_remote(destination, selected)
                 results.extend(actual)
                 remote[destination] = status
                 if inventory is not None:
                     inventory_by_origin[destination] = inventory
+        if origin != "local" and mode != "usage":
+            readers = []
+            for host in config.get("remoteHosts", []):
+                destination = host["destination"]
+                if origin not in ("all", "remote:" + destination):
+                    continue
+                intervals = [values.get("quotaSeconds") for name, values in
+                             (remote_settings.get(destination) or {}).get("polling", {}).items()
+                             if name in QUOTA_PROVIDERS]
+                interval = min([900, *(seconds for seconds in intervals if type(seconds) is int and seconds >= 15)])
+                if force or now - self.last_host_quota.get(destination, -10**9) >= interval:
+                    self.last_host_quota[destination] = now
+                    readers.append(destination)
+            if readers:
+                target = (selector or "all") if force else None
+                with ThreadPoolExecutor(max_workers=4) as pool:
+                    readings = dict(zip(readers, pool.map(lambda host: fetch_host_settings(
+                        host, refresh=True, force_quota=target), readers)))
+                save_remote_readings(self.store, readings)
+        if usage or remote:
             merge(self.store, results)
-        if usage or quota:
+        if usage or quota or remote:
             def edit(state):
                 state.setdefault("sources", {}).update(sources)
                 if cursor_reading:
@@ -774,7 +1011,7 @@ class Collector:
                                 row = {**row, "timestamp": storage_date(row["timestamp"])}
                             remaining.append(row)
                     state["inventory"] = remaining
-                if usage:
+                if usage or remote:
                     state["scannedAt"] = (dt.datetime.now(dt.timezone.utc) - REFERENCE).total_seconds()
             self.store.mutate("observations.json", {}, edit)
         if (refresh_pricing and mode == "all" and not selector and config.get("refreshPricesAutomatically")
@@ -1121,12 +1358,16 @@ def argument_parser():
     sub = root.add_subparsers(dest="command", required=True)
     for command, description in {
         "overview": "Total usage and usage by CLI", "sessions": "Usage by conversation and model",
-        "models": "Usage by model", "sources": "Check local sources and remote connections",
+        "models": "Usage by model", "speed": "Recorded output tokens per minute",
+        "sources": "Check local sources and remote connections",
         "accounts": "Account plans and quota windows", "scan": "Refresh usage and quota immediately",
         "watch": "Follow automatically refreshed usage and quotas",
     }.items():
         node = sub.add_parser(command, help=description, description=description)
         query_options(node)
+        if command == "speed":
+            node.add_argument("--live", action="store_true", help="Read output tokens reported by running CLI sessions")
+            node.add_argument("--follow", action="store_true", help="Keep sampling live output")
         if command == "sources":
             node.add_argument("--all", action="store_true", help="Show the full tool catalog")
             node.add_argument("action", nargs="?", choices=("add", "remove", "restore", "path", "hooks", "notify"))
@@ -1150,7 +1391,9 @@ def argument_parser():
     prefs = cmd.add_subparsers(dest="setting")
     for key, values in (("language", ("system", "en", "zh-CN", "english", "simplifiedChinese")),
                         ("logo-style", ("official", "monochrome")), ("app-icon", ("dark", "light")), ("menu-bar", ("on", "off")),
-                        ("menu-quota", ("on", "off")), ("menu-account-labels", ("on", "off")), ("dock", ("on", "off")), ("price-auto", ("on", "off")),
+                        ("menu-quota", ("on", "off")), ("menu-status-quota", ("on", "off")),
+                        ("menu-live-speed", ("on", "off")),
+                        ("menu-account-labels", ("on", "off")), ("dock", ("on", "off")), ("price-auto", ("on", "off")),
                         ("update-auto", ("on", "off")), ("menu-label", ("iconOnly", "tokensToday", "spendToday", "spendTotal", "quota")),
                         ("menu-layout", ("compact", "detailed")), ("menu-tab", ("plans", "tokens")), ("menu-trend", ("day", "week", "month", "total")),
                         ("menu-order", ("configured", "mostUsed", "nearestReset", "name"))):
@@ -1172,6 +1415,9 @@ def argument_parser():
                         metavar="PROVIDER|all")
     option.add_argument("kind", type=str.lower, choices=("usage", "quota", "both"), metavar="usage|quota|both")
     option.add_argument("minutes", type=duration, metavar="MINUTES|off|default")
+    option.add_argument("--host", metavar="SSH_HOST", help="Save the intervals on a configured SSH host")
+    option = prefs.add_parser("live-speed", help="Set live CLI output updates to 0.25–1 minute")
+    option.add_argument("minutes", type=duration, metavar="MINUTES")
     option = prefs.add_parser("update-feed", help="Configure an HTTPS update feed")
     option.add_argument("value")
     option = prefs.add_parser("surface", help="Set materials independently for the Mac app, menu or widgets")
@@ -1211,14 +1457,14 @@ def argument_parser():
     node = sub.add_parser("export", help="Export normalized usage as JSON")
     node.add_argument("file")
     query_options(node)
-    node = sub.add_parser("cursor-usage", help="Show separate Cursor dashboard billing totals by UTC day and model")
+    node = sub.add_parser("cursor-usage", help="Show separate Grok Build dashboard billing totals by UTC day and model")
     node.add_argument("--days", type=day_count, metavar="N")
     node.add_argument("--json", action="store_true")
     node.add_argument("--cached", action="store_true", help="Use the saved account report without a dashboard request")
-    node.add_argument("--imported", action="store_true", help="Show the imported Cursor dashboard CSV report")
-    hooks = sub.add_parser("cursor-hooks", help="Manage Cursor desktop turn capture")
+    node.add_argument("--imported", action="store_true", help="Show the imported Grok Build dashboard CSV report")
+    hooks = sub.add_parser("cursor-hooks", help="Manage Grok Build desktop turn capture")
     hooks.add_argument("action", choices=("enable", "disable", "status", "record"))
-    node = sub.add_parser("capture", help="Import structured Cursor or Grok results from stdin")
+    node = sub.add_parser("capture", help="Import structured Grok Build results from stdin")
     node.add_argument("provider", choices=("cursor", "grok"))
     sub.add_parser("help", help="Print command help").add_argument("topic", nargs="*")
     sub.add_parser("version", help="Show the installed version")
@@ -1252,8 +1498,11 @@ def set_preferences(store, args, zh):
             print(label[zh] + " · " + (("开启" if config.get(key, default) else "关闭") if zh
                                        else ("On" if config.get(key, default) else "Off")))
         menu = {**MENU_DEFAULTS, **(config.get("menuBarOptions") or {})}
-        print(("菜单栏显示套餐配额" if zh else "Show plan quota in menu") + " · " +
-              (("开启" if zh else "On") if menu.get("showPlanQuota", True) else ("关闭" if zh else "Off")))
+        for label, visible in (
+            (("Show plans in menu", "在弹出菜单中显示套餐"), menu.get("showPlanQuota") is not False),
+            (("Show quota in menu bar", "在菜单栏显示配额"), status_quota_enabled(menu)),
+        ):
+            print(label[zh] + " · " + (("开启" if zh else "On") if visible else ("关闭" if zh else "Off")))
         print(("菜单栏布局" if zh else "Menu layout") + " · " + " / ".join(menu.get(key, "plans") for key in ("label", "density", "menuTab", "order")))
         print(("菜单栏 Token 主机" if zh else "Menu token host") + " · " + safe(menu.get("tokenHost") or "all"))
         print(("优先显示的配额周期" if zh else "Preferred quota window") + " · " +
@@ -1266,18 +1515,22 @@ def set_preferences(store, args, zh):
             print(f"{NAMES[name]} · {'用量' if zh else 'Usage'} {usage} · {'配额' if zh else 'Quota'} {quota}")
         return
 
+    if args.setting == "polling":
+        value = str(args.minutes) if args.minutes is not None else "off"
+        usage = value if args.kind in ("usage", "both") else None
+        quota = value if args.kind in ("quota", "both") else None
+        if args.host:
+            update_remote_polling(store, args.host, args.provider, usage, quota)
+        else:
+            set_host_polling(store, args.provider, usage, quota)
+        print("设置已保存。" if zh else "Settings saved.")
+        return
+
     def edit(config):
-        if args.setting == "polling":
-            selected = PROVIDERS if args.provider == "all" else (args.provider,)
-            for name in selected:
-                current = {**polling_for(config, name)}
-                if args.kind in ("usage", "both") and (args.provider != "all" or name in USAGE_PROVIDERS):
-                    current["usageSeconds"] = args.minutes
-                elif args.kind == "usage":
-                    continue
-                if args.kind in ("quota", "both"):
-                    current["quotaSeconds"] = args.minutes
-                config.setdefault("polling", {})[name] = current
+        if args.setting == "live-speed":
+            if args.minutes is None or not 15 <= args.minutes <= 60:
+                raise ValueError("Enter 0.25–1 minute for live output updates.")
+            config["liveSpeedSeconds"] = args.minutes
         elif args.setting == "surface":
             values = config.get("surfaceAppearance") or {}
             if args.value == "theme":
@@ -1328,13 +1581,24 @@ def set_preferences(store, args, zh):
                                              ("customOrder" if args.setting == "menu-custom-order" else "visibleProviders"): identifiers}
         elif args.setting == "menu-account-labels":
             config["menuBarOptions"] = {**MENU_DEFAULTS, **(config.get("menuBarOptions") or {}), "showMultipleAccountLabels": args.value == "on"}
-        elif args.setting == "menu-quota":
-            config["menuBarOptions"] = {**MENU_DEFAULTS, **(config.get("menuBarOptions") or {}),
-                                        "showPlanQuota": args.value == "on"}
+        elif args.setting in ("menu-quota", "menu-status-quota", "menu-live-speed"):
+            menu = {**MENU_DEFAULTS, **(config.get("menuBarOptions") or {})}
+            if args.setting == "menu-quota":
+                set_menu_plan_quota(menu, args.value == "on")
+            elif args.setting == "menu-status-quota":
+                menu["showStatusQuota"] = args.value == "on"
+                if menu["showStatusQuota"]:
+                    menu["label"] = "quota"
+            else:
+                menu["showLiveSpeed"] = args.value == "on"
+            config["menuBarOptions"] = menu
         elif args.setting in ("menu-label", "menu-layout", "menu-tab", "menu-trend", "menu-order", "quota-window"):
             key = {"menu-label": "label", "menu-layout": "density", "menu-tab": "menuTab", "menu-trend": "tokenTrend",
                    "menu-order": "order", "quota-window": "quotaWindowPreference"}[args.setting]
-            config["menuBarOptions"] = {**MENU_DEFAULTS, **(config.get("menuBarOptions") or {}), key: args.value}
+            menu = {**MENU_DEFAULTS, **(config.get("menuBarOptions") or {}), key: args.value}
+            if args.setting == "menu-label" and args.value == "quota":
+                menu["showStatusQuota"] = True
+            config["menuBarOptions"] = menu
         elif args.setting == "language":
             config["language"] = {"en": "english", "zh-CN": "simplifiedChinese"}.get(args.value, args.value)
         elif args.setting == "update-feed":
@@ -1436,11 +1700,11 @@ def print_sources(state, selected, as_json, zh, store=None, show_all=False, sear
         print(f"{NAMES[source['provider']]} · {source['files']} {'个文件' if zh else 'files'} · "
               f"{source['events']} {'个事件' if zh else 'events'} · {source['failures']} {'项错误' if zh else 'errors'}")
         if source.get("note") == agent.CURSOR_IDE_NOTE:
-            print("已读取 Cursor IDE 的会话信息。只有 Cursor 提供该会话的用量时，才显示 Token 计数。"
-                  if zh else agent.CURSOR_IDE_NOTE)
+            print("已读取 Grok Build IDE 的会话信息。只有 Grok Build 提供该会话的用量时，才显示 Token 计数。"
+                  if zh else agent.CURSOR_IDE_NOTE.replace("Cursor", "Grok Build"))
         elif source.get("note") == agent.CURSOR_HOOK_NOTE:
-            print("  " + ("读取 Cursor 桌面端钩子记录的每轮用量。子智能体用量和自动路由的实际模型可能缺失。"
-                  if zh else agent.CURSOR_HOOK_NOTE))
+            print("  " + ("读取 Grok Build 桌面端钩子记录的每轮用量。子智能体用量和自动路由的实际模型可能缺失。"
+                  if zh else agent.CURSOR_HOOK_NOTE.replace("Cursor", "Grok Build")))
         elif source.get("note"):
             note = source["note"]
             localized = {
@@ -1551,7 +1815,7 @@ def clean_host_settings(payload):
     return {"sources": sources, "polling": polling, "accounts": entries, "checkedAt": date(payload.get("checkedAt"))}
 
 
-def host_settings(store, refresh=False, state=None, local_sources=None, cursor_credentials=None):
+def host_settings(store, refresh=False, state=None, local_sources=None, cursor_credentials=None, force_quota=None):
     config = store.settings()
     state = store.observations() if state is None else state
     secrets = Store(store.root / "Credentials")
@@ -1580,15 +1844,17 @@ def host_settings(store, refresh=False, state=None, local_sources=None, cursor_c
     known.update(provider for provider, row in state["accounts"].items() if row.get("windows") or row.get("executablePath"))
     known.update(profiled | configured)
     now = (dt.datetime.now(dt.timezone.utc) - REFERENCE).total_seconds()
-    if refresh:
+    if refresh or force_quota:
         due = []
         for provider in QUOTA_PROVIDERS:
             if provider not in known or options.get(provider, {}).get("mode") == "removed":
                 continue
+            if force_quota and force_quota not in ("all", provider):
+                continue
             interval = polling_for(config, provider).get("quotaSeconds")
             previous = state["accounts"].get(provider, {}).get("checkedAt")
             selected = (state.get("accountSelection") or {}).get(provider)
-            if interval and (type(previous) not in (int, float) or now - previous >= interval or selected != active.get(provider)):
+            if force_quota or (interval and (type(previous) not in (int, float) or now - previous >= interval or selected != active.get(provider))):
                 due.append(provider)
         if due:
             def read_quota(provider):
@@ -1636,6 +1902,8 @@ def host_settings(store, refresh=False, state=None, local_sources=None, cursor_c
                 identity, label = identity_for(provider, profile)
             status = reading if selected == profile_id else {"provider": provider, "windows": [],
                                                                "executablePath": executables.get(provider)}
+            if provider == "antigravity" and selected == profile_id:
+                identity = reading.get("hostIdentityKey") or identity
             quotas.append({"provider": provider, "profileID": profile_id, "identityKey": identity,
                            "label": aliases.get(profile_id or "default") or (profile["name"] if profile else label),
                            "isSelected": selected == profile_id, "status": status})
@@ -1646,7 +1914,8 @@ def host_settings(store, refresh=False, state=None, local_sources=None, cursor_c
 
 
 def plan_allowance(config, entries):
-    rows = {row["provider"]: row for row in entries if row.get("windows") and polling_for(config, row["provider"]).get("quotaSeconds")}
+    rows = {row["provider"]: row for row in entries if row.get("windows") and polling_for(config, row["provider"]).get("quotaSeconds")
+            and host_cli_switch(config, row["provider"], None, "quotaVisible")}
     return [{"provider": name, "planName": row.get("planName"), "checkedAt": row.get("checkedAt"),
              "windows": [{**window, "remainingPercent": 100 - min(100, max(0, window["usedPercent"]))}
                          for window in row["windows"]]}
@@ -1680,7 +1949,8 @@ def print_accounts(values, as_json, zh=False):
             print("  " + safe(row["executablePath"]))
         for window in row["windows"]:
             remaining = 100 - min(100, max(0, window["usedPercent"]))
-            detail = [safe(labels.get(window["name"], window["name"])),
+            name = window["name"].replace("Cursor Models", "Grok Build 模型" if zh else "Grok Build Models")
+            detail = [safe(labels.get(name, name)),
                       f"{remaining:.2f}% " + ("剩余" if zh else "remaining"),
                       f"{window['usedPercent']:.2f}% " + ("已用" if zh else "used")]
             if window.get("remainingAmount") is not None:
@@ -1690,7 +1960,7 @@ def print_accounts(values, as_json, zh=False):
                 detail.append(("重置 " if zh else "resets ") + window["resetsAt"])
             print("  " + " · ".join(detail))
         if row.get("message"):
-            print("  " + safe(labels.get(row["message"], row["message"])))
+            print("  " + safe(labels.get(row["message"], row["message"]).replace("Cursor", "Grok Build")))
 
 
 def version_parts(value):
@@ -1767,10 +2037,17 @@ def verified_asset(release, name, maximum):
     return data
 
 
-def portable_release_package(release):
+def terminal_variant():
+    os_name = {"linux": "linux", "win32": "windows", "darwin": "macos"}.get(sys.platform)
+    arch = {"x86_64": "x64", "amd64": "x64", "aarch64": "arm64", "arm64": "arm64"}.get(platform.machine().lower())
+    return f"{os_name}-{arch}" if os_name and arch else None
+
+
+def portable_release_package(release, variant=None):
     names = {item.get("name") for item in release.get("assets") or [] if item.get("state") == "uploaded"}
-    name = SERVER_ASSET if SERVER_ASSET in names else LEGACY_SERVER_ASSET
-    if name not in names:
+    specific = f"All-Token-Usage-terminal-{variant}.zip" if variant else None
+    name = next((name for name in (specific, SERVER_ASSET, LEGACY_SERVER_ASSET) if name in names), None)
+    if name is None:
         raise ValueError("This release does not contain a portable Terminal update")
     if "update.json" in names:
         manifest = obj_release(json.loads(verified_asset(release, "update.json", 64 * 1024)))
@@ -1831,9 +2108,23 @@ def verify_signature(payload, signature, staging, public_key=SIGNING_PUBLIC_KEY)
 
 def install_update(release, store):
     runtime = Path(__file__).resolve().parent
-    if runtime.name != ".token-usage-runtime" and not (runtime / "token-usage.cmd").is_file():
+    terminal = None
+    marker = runtime / "terminal.sha256"
+    variant = None
+    installed_digest = None
+    if frontend := os.environ.get("TOKEN_USAGE_FRONTEND"):
+        terminal = (runtime if os.name == "nt" else runtime.parent) / ("token-usage.exe" if os.name == "nt" else "token-usage")
+        if Path(frontend).resolve() != terminal.resolve() or not terminal.is_file() or not marker.is_file():
+            raise ValueError("Run the installed portable token-usage command to install updates")
+        installed_digest = hashlib.sha256(terminal.read_bytes()).hexdigest()
+        if installed_digest != marker.read_text().strip().lower():
+            raise ValueError("Run the installed portable token-usage command to install updates")
+        variant = terminal_variant()
+        if not variant:
+            raise ValueError("This Terminal platform is unsupported")
+    elif runtime.name != ".token-usage-runtime" and not (runtime / "token-usage.cmd").is_file():
         raise ValueError("Run the installed portable token-usage command to install updates")
-    name, signed = portable_release_package(release)
+    name, signed = portable_release_package(release, variant)
     data = verified_asset(release, name, 20_000_000)
     with tempfile.TemporaryDirectory(prefix=".update-", dir=runtime) as scratch:
         staging = Path(scratch)
@@ -1849,19 +2140,47 @@ def install_update(release, store):
                 if not 0 < member.file_size < 2_000_000:
                     raise ValueError("The signed update does not contain a valid portable runtime")
                 (staging / name).write_bytes(archive.read(member))
+            if terminal:
+                member = f"{roots[0]}/bin/{variant}/{terminal.name}"
+                if member not in names or not 0 < archive.getinfo(member).file_size < 20_000_000:
+                    raise ValueError("The signed update does not contain this Terminal executable")
+                replacement = staging / terminal.name
+                replacement.write_bytes(archive.read(member))
+                replacement.chmod(0o755)
         check = subprocess.run((sys.executable, str(staging / "token_usage.py"), "--version"),
                                capture_output=True, text=True, timeout=10, check=False)
         if check.returncode or check.stdout.strip() != "token-usage " + release["version"]:
             raise ValueError("The signed runtime version does not match the release")
+        if terminal:
+            check = subprocess.run((str(replacement), "--version"), capture_output=True, text=True, timeout=10, check=False)
+            if check.returncode or check.stdout.strip() != "token-usage " + release["version"]:
+                raise ValueError("The signed Terminal executable version does not match the release")
         with store.lock():
+            if terminal and hashlib.sha256(terminal.read_bytes()).hexdigest() != installed_digest:
+                raise ValueError("Another process updated the Terminal command")
             for name in RUNTIME_FILES:
                 (staging / ("old-" + name)).write_bytes((runtime / name).read_bytes())
             changed = []
+            old_terminal = None
+            saved_terminal = False
             try:
                 for name in RUNTIME_FILES:
                     os.replace(staging / name, runtime / name)
                     changed.append(name)
+                if terminal:
+                    old_terminal = (runtime / ".token-usage-previous.exe") if os.name == "nt" else staging / "old-terminal"
+                    if os.name == "nt":
+                        # Windows keeps an image mapped while its parent waits for this updater.
+                        os.replace(terminal, old_terminal)
+                    else:
+                        shutil.copy2(terminal, old_terminal)
+                    saved_terminal = True
+                    (staging / marker.name).write_text(hashlib.sha256(replacement.read_bytes()).hexdigest() + "\n")
+                    os.replace(replacement, terminal)
+                    os.replace(staging / marker.name, marker)
             except OSError:
+                if saved_terminal:
+                    os.replace(old_terminal, terminal)
                 for name in changed:
                     os.replace(staging / ("old-" + name), runtime / name)
                 raise
@@ -1929,7 +2248,7 @@ def show_cursor_dashboard(store, args, zh):
         output["message"] = message
     if args.json:
         return show_json(output)
-    print("Cursor 账户活动" if zh else "Cursor account activity")
+    print("Grok Build 账户活动" if zh else "Grok Build account activity")
     if report is not None:
         if report.get("importedFromCSV"):
             stamp_label = "已导入 CSV" if zh else "CSV imported"
@@ -1951,7 +2270,7 @@ def show_cursor_dashboard(store, args, zh):
             "No Cursor usage CSV has been imported.": "尚未导入 Cursor 用量 CSV。",
             "Account subscription quota is unavailable for this API or cloud credential.": "此 API 或云端凭证无法读取账户订阅配额。",
         }
-        print(safe(localized.get(message, message) if zh else message))
+        print(safe((localized.get(message, message) if zh else message).replace("Cursor", "Grok Build")))
 
 
 def configure_cursor_hook(action):
@@ -1970,6 +2289,29 @@ def run(root, store, args):
                                                          os.environ.get("LANG", "").lower().startswith("zh_cn"))
     collector = Collector(store)
     command = args.command
+    if command == "speed" and (args.live or args.follow):
+        if not args.live or args.start or args.until or args.days or args.cached or args.search:
+            raise ValueError("Use --live with --follow, --provider, --model, --session, or --json.")
+        observer = LiveOutputObserver()
+        interval = live_speed_interval(config)
+        while True:
+            rows = [row for row in observer.read(store, config, provider=args.provider)
+                    if (not args.model or (row.get("model") or "").casefold() == args.model.casefold())
+                    and (not args.session or args.session in (row["conversationID"], row.get("parentConversationID")))]
+            sample = observer.sample(rows, dt.datetime.now(dt.timezone.utc), interval)
+            if args.json:
+                show_json(sample, compact=args.follow)
+            elif sample["sessions"]:
+                unit = "Token/秒" if zh else "tokens/s"
+                for row in sample["sessions"]:
+                    label = [NAMES[row["provider"]], row["model"], row["title"] or row["conversationID"], row["origin"]]
+                    print(" · ".join(safe(value) for value in label if value) +
+                          f" · {row['output'] / sample['windowSeconds']:.2f} {unit}", flush=True)
+            else:
+                print("等待 CLI 报告输出…" if zh else "Waiting for a CLI to report output…", flush=True)
+            if not args.follow:
+                return
+            time.sleep(interval)
     if command == "sources" and args.action:
         return manage_source(store, args, zh)
     if command in ("account", "plan"):
@@ -1993,13 +2335,14 @@ def run(root, store, args):
         else:
             enabled = configure_cursor_hook(args.action)
             if enabled:
-                print("已启用 Cursor 桌面端采集。" if zh else "Cursor desktop capture is enabled.")
+                print("已启用 Grok Build 桌面端采集。" if zh else "Grok Build desktop capture is enabled.")
             else:
-                print("已关闭 Cursor 桌面端采集。" if zh else "Cursor desktop capture is disabled.")
+                print("已关闭 Grok Build 桌面端采集。" if zh else "Grok Build desktop capture is disabled.")
     elif command == "refresh":
         state = collector.tick(selector=args.provider, mode="all", force=True, refresh_pricing=False)
         visible = overview_providers(config, args.provider)
-        entries = [row for row in records(store) if row["provider"] in visible]
+        entries = [row for row in records(store) if row["provider"] in visible
+                   and host_cli_switch(config, row["provider"], row.get("origin"), "usageEnabled")]
         report = build_report("overview", entries, store.read("prices.json", {}), display_order(config))
         quotas = [row for row in account_rows(state, args.provider, store, display_settings=config) if row["provider"] in visible]
         if args.json:
@@ -2010,7 +2353,7 @@ def run(root, store, args):
         print_sources(state, args.provider, False, zh, store=store, include_removed=False)
         print("账户配额" if zh else "Account quota")
         print_accounts(quotas, False, zh)
-    elif command in ("overview", "sessions", "models", "scan", "watch", "sources", "accounts", "export"):
+    elif command in ("overview", "sessions", "models", "speed", "scan", "watch", "sources", "accounts", "export"):
         mode = "quota" if command == "accounts" else "all" if command in ("overview", "scan", "watch") else "usage"
         while True:
             state = store.observations() if args.cached else collector.tick(
@@ -2031,13 +2374,30 @@ def run(root, store, args):
             metadata = {conversation_key(row): {key: row[key] for key in ("title", "project", "source") if key in row}
                         for row in inventory}
             stored = records(store)
+            if command != "export":
+                stored = [row for row in stored if host_cli_switch(config, row["provider"], row.get("origin"), "usageEnabled")]
             is_overview = command in ("overview", "scan", "watch")
-            if is_overview:
+            if is_overview or command == "speed":
                 config = store.settings()
                 visible = overview_providers(config, args.provider)
                 stored = [row for row in stored if row["provider"] in visible]
             family = conversation_hierarchy(stored, inventory)[1] if args.session else None
             rows = list(select(({**metadata.get(conversation_key(row), {}), **row} for row in stored), args, family))
+            if command == "speed":
+                speed = output_token_speed(rows)
+                if args.json:
+                    return show_json(speed)
+                print("已记录的输出 Token 速度" if zh else "Recorded output token speed")
+                if speed["peak"]:
+                    unit = "Token/分钟" if zh else "tokens/min"
+                    peak = speed["peak"]
+                    print(("活跃分钟平均" if zh else "Average per active minute") + f" · {speed['average']:,.1f} {unit}")
+                    print(("峰值分钟" if zh else "Peak minute") + f" · {peak['tokens']:,} {unit} · {peak['start']}")
+                else:
+                    print("当前视图没有带时间的输出用量。" if zh else "No timed output usage in this view.")
+                if speed["missingEvents"]:
+                    print(("不完整记录" if zh else "Incomplete records") + f" · {speed['missingEvents']:,}")
+                return
             if command == "export":
                 if args.file == "-":
                     return show_json(rows)
@@ -2066,7 +2426,7 @@ def run(root, store, args):
             report = accounts.cursor_csv_report(args.file)
             store.mutate("observations.json", {}, lambda state: state.update(cursorImportedUsage=report))
             count = sum(bucket["events"] for bucket in report["buckets"])
-            print(f"{count} {'条 Cursor 账户事件已导入' if zh else 'Cursor account events imported'}")
+            print(f"{count} {'条 Grok Build 账户事件已导入' if zh else 'Grok Build account events imported'}")
             return
         if command == "capture":
             with tempfile.TemporaryDirectory(prefix="token-usage-capture-") as folder:
@@ -2107,10 +2467,12 @@ def run(root, store, args):
             print_sources(collector.tick(args.provider, force=True), args.provider, output_json, zh)
     elif command == "pricing":
         prices = accounts.refresh_prices(store, REFERENCE) if args.action == "refresh" else store.read("prices.json", {})
+        sources = accounts.pricing_sources(prices)
         if getattr(args, "json", False):
-            return show_json(prices or {"sources": accounts.PRICE_SOURCES})
-        for source in prices.get("sources", accounts.PRICE_SOURCES):
-            print(f"{source['name']} · {source['url']} · {len(source.get('rates', []))} {'个价格条目' if zh else 'rates'}")
+            return show_json({**prices, "sources": sources})
+        for source in sources:
+            name = NAMES["cursor"] if source["id"] == "cursor" else source["name"]
+            print(f"{name} · {source['url']} · {len(source.get('rates', []))} {'个价格条目' if zh else 'rates'}")
             if source.get("message"):
                 print("  " + safe(source["message"]))
     elif command == "updates":
@@ -2130,15 +2492,44 @@ def run(root, store, args):
             print("当前已是最新版本。" if zh else "You're using the latest version.")
 
 
+def prepare_rust_report(store, arguments):
+    parser = argparse.ArgumentParser(prog="token-usage")
+    parser.add_argument("mode", choices=("overview", "usage"))
+    parser.add_argument("--provider", type=provider)
+    parser.add_argument("--cached", action="store_true")
+    parser.add_argument("--text", action="store_true")
+    options = parser.parse_args(arguments)
+    overview = options.mode == "overview"
+    state = (store.observations() if options.cached else
+             Collector(store).tick(selector=options.provider, mode="all" if overview else "usage"))
+    quotas = []
+    text = io.StringIO()
+    if overview:
+        config = store.settings()
+        visible = overview_providers(config, options.provider)
+        results = account_rows(state, options.provider, store, display_settings=config)
+        quotas = plan_allowance(config, [result for result in results if result["provider"] in visible])
+        if options.text and quotas:
+            zh = config["language"] == "simplifiedChinese" or (
+                config["language"] == "system" and os.environ.get("LANG", "").lower().startswith("zh_cn"))
+            with contextlib.redirect_stdout(text):
+                print("套餐剩余额度" if zh else "Remaining plan allowance")
+                print_accounts(quotas, False, zh)
+    show_json({"planQuota": quotas, "quotaText": text.getvalue()}, compact=True)
+
+
 def main():
     agent.require_supported_mac()
-    parser = argument_parser()
+    store = Store(data_root())
     args = sys.argv[1:] or ["overview"]
-    if args[0] in {"--provider", "--days", "--model", "--search", "--session", "--json", "--cached"}:
-        args.insert(0, "overview")
-    parsed = parser.parse_args(args)
     try:
-        result = run(parser, Store(data_root()), parsed)
+        if args[0] == "__prepare-rust-report":
+            prepare_rust_report(store, args[1:])
+            return 0
+        parser = argument_parser()
+        if args[0] in {"--provider", "--days", "--model", "--search", "--session", "--json", "--cached"}:
+            args.insert(0, "overview")
+        result = run(parser, store, parser.parse_args(args))
     except KeyboardInterrupt:
         return 130
     except (ValueError, OSError, KeyError, zipfile.BadZipFile, subprocess.SubprocessError, argparse.ArgumentTypeError) as error:

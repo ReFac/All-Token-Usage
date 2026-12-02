@@ -1,14 +1,18 @@
 # Portable Terminal and SSH collector
 
-The portable Terminal archive runs on Linux x64/ARM64 and Windows x64/ARM64 with Python 3.9 or later available for the platform. Use the native Terminal archive on Apple silicon macOS 26 or later for desktop integration. Codex Zstandard archives on the portable edition require Python 3.14 or the `zstd` command.
+The same Rust Terminal CLI runs on Linux x64 and ARM64, Windows x64 and ARM64, and Apple silicon macOS 26 or later. It reads the shared usage history and settings. Native collectors still handle provider discovery, authentication, and SSH. The standalone Linux and Windows installers require Python 3.9 or later for the collector. Codex Zstandard archives require Python 3.14 or the `zstd` command.
 
 ## Install
 
-On Linux, run `./install.sh` from the extracted directory. The default destination is `~/.local/bin`. For a different location, pass an existing PATH directory as the first argument.
+Choose a platform ZIP from Releases. On Linux, extract it and run `./install.sh`. The default destination is `~/.local/bin`. For a different location, pass an existing PATH directory as the first argument.
 
-On Windows, run `.\install.ps1` in PowerShell. It installs per-user launchers and adds their directory to the user's PATH. Open a new shell after installation.
+On Windows, run `.\install.ps1` in PowerShell. It installs `token-usage.exe` for the current user and adds its directory to the user's PATH. Open a new shell after installation.
 
 Each installation includes `token-usage` for reports, settings, accounts, coding plans, import/export, and SSH operations. It also includes `token-usage-agent` for older clients. Use `token-usage help`, `token-usage help account`, or `token-usage help plan configure` for command syntax. The portable update installer requires OpenSSL 3 on PATH to verify signatures for new public releases.
+
+## Build
+
+With stable Rust installed, run `cargo build --release --locked --manifest-path terminal/Cargo.toml` from the repository root. To package a Linux or Windows build for installation, run `python3 Scripts/package-terminal.py --binary PLATFORM=PATH --output ARCHIVE.zip`. The platform ID is `linux-x64`, `linux-arm64`, `windows-x64`, or `windows-arm64`. On macOS, `Scripts/package.sh` builds the Swift adapter and Rust binary together. Set `TERMINAL_SERVER_BIN_DIR` to a directory containing `PLATFORM/token-usage` or `PLATFORM/token-usage.exe` to include other platform builds in the combined server archive and the signed update manifest.
 
 ## Deploy from the macOS client
 

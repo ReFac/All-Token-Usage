@@ -1,10 +1,6 @@
 import { providerMark } from './analytics.js'
-import { button, element as e, empty, number, panel, picker, quotaWindows, reorderList } from './dom.js'
+import { button, checkbox, compactTokens, element as e, empty, number, panel, picker, quotaWindows, reorderList } from './dom.js'
 import { hostAccountPicker, hostLabel, hostOrigin, hostPicker, refreshHostView, selectedHostViews } from './host-ui.js'
-
-function compact(value, locale) {
-  return Number.isFinite(value) ? new Intl.NumberFormat(locale, { notation: 'compact', maximumFractionDigits: 1 }).format(value) : '—'
-}
 
 function widthFor(window) {
   return Math.min(100, Math.max(0, window?.usedPercent || 0))
@@ -26,6 +22,7 @@ function renderPlans(ctx) {
   const menu = ctx.settings.menuBarOptions || {}
   const enabled = id => (menu.visibleProviders == null || menu.visibleProviders.includes(id)) &&
     ctx.settings.polling?.[id]?.quotaSeconds !== null &&
+    ctx.settings.hostCLISwitches?.['local/' + id]?.quotaVisible !== false &&
     ctx.settings.sourceOptions?.[id]?.mode !== 'removed'
   const codex = enabled('codex') ? (ctx.data.codexAccounts || []).filter(row => row.status?.windows?.length) : []
   const providers = new Map((ctx.data.providers || []).map(item => [item.id, item.name]))
@@ -156,7 +153,7 @@ function smoothTrend(points, ctx) {
   stroke.setAttribute('stroke-width', '2.2')
   svg.append(region, stroke)
   return e('div', { class: 'tray-section' }, svg, e('div', { class: 'quota-value muted' },
-    e('small', {}, points[0].date?.slice(0, 10)), e('small', {}, compact(max, ctx.language)), e('small', {}, points.at(-1).date?.slice(0, 10))))
+    e('small', {}, points[0].date?.slice(0, 10)), e('small', {}, compactTokens(max)), e('small', {}, points.at(-1).date?.slice(0, 10))))
 }
 
 function tokenPanels(ctx) {
@@ -174,7 +171,7 @@ function tokenPanels(ctx) {
         const history = (ctx.trayData?.activity || []).slice(-length)
         const total = summary?.total?.knownEvents && !summary.total.overflowed ? summary.total.sum : null
         const cost = summary?.cost
-        return panel(null, e('small', { class: 'muted' }, title), e('strong', { class: 'mono' }, compact(total, ctx.language)),
+        return panel(null, e('small', { class: 'muted' }, title), e('strong', { class: 'mono' }, compactTokens(total)),
           e('small', { class: 'muted' }, cost?.pricedEvents
             ? new Intl.NumberFormat(ctx.language, { style: 'currency', currency: 'USD' }).format(cost.estimatedUSD)
             : history.filter(day => day.total > 0).length + ' ' + t('active days', '个活跃日')))
@@ -193,13 +190,15 @@ function tokenPanels(ctx) {
     const items = (ctx.trayData?.models || []).slice(0, 5)
     elements.push(panel(t('Models', '模型'), items.length ? items.map(item => e('div', { class: 'row' },
       e('span', {}, item.model || item.name || t('Unknown model', '未知模型')),
-      e('strong', { class: 'mono' }, compact(item.usage?.total?.sum ?? item.tokens, ctx.language)))) : empty(t('No model data.', '暂无模型数据。'))))
+      e('strong', { class: 'mono' }, compactTokens(item.usage?.total?.sum ?? item.tokens)))) : empty(t('No model data.', '暂无模型数据。'))))
   }
   const hosts = [...new Set(['all', 'local', ...(ctx.data.hosts || []).map(row => 'remote:' + row.destination), host])].map(id =>
     [id, { all: t('All hosts', '所有主机'), local: t('This computer', '本机') }[id] || id.replace(/^remote:/, '')])
   return [
     e('div', { class: 'quota-value' }, e('span', { class: 'muted' }, t('Host', '主机')),
       picker(t('Host', '主机'), host, hosts, value => ctx.perform(() => ctx.patch({ menuBarOptions: { tokenHost: value } })))),
+    e('label', { class: 'quota-value' }, t('Show live CLI output speed', '显示 CLI 实时输出速度'),
+      checkbox(prefs.showLiveSpeed === true, value => ctx.perform(() => ctx.patch({ menuBarOptions: { showLiveSpeed: value } })))),
     elements
   ]
 }

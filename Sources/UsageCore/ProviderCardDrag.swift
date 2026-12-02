@@ -1,9 +1,9 @@
 import Foundation
 
-public struct ProviderCardDrag: Sendable {
-    public let provider: Provider
+public struct CardDrag<Item: Hashable & Sendable>: Sendable {
+    public let item: Item
     public let initialFrame: CGRect
-    public private(set) var order: [Provider]
+    public private(set) var order: [Item]
 
     private let grabOffset: CGSize
     private var pointer: CGPoint
@@ -13,9 +13,9 @@ public struct ProviderCardDrag: Sendable {
         CGPoint(x: pointer.x - grabOffset.width, y: pointer.y - grabOffset.height)
     }
 
-    public init?(provider: Provider, order: [Provider], start: CGPoint, frames: [Provider: CGRect]) {
-        guard order.contains(provider), let frame = Self.usableFrame(frames[provider]) else { return nil }
-        self.provider = provider
+    public init?(item: Item, order: [Item], start: CGPoint, frames: [Item: CGRect]) {
+        guard order.contains(item), let frame = Self.usableFrame(frames[item]) else { return nil }
+        self.item = item
         self.order = order
         initialFrame = frame
         grabOffset = CGSize(width: start.x - frame.minX, height: start.y - frame.minY)
@@ -23,7 +23,7 @@ public struct ProviderCardDrag: Sendable {
         slots = order.map { Self.usableFrame(frames[$0]) }
     }
 
-    public mutating func update(at point: CGPoint, frames: [Provider: CGRect]) {
+    public mutating func update(at point: CGPoint, frames: [Item: CGRect]) {
         pointer = point
         // Keep measured slot boundaries fixed during the drag so that the same
         // pointer position still targets the same slot while cards shift.
@@ -31,13 +31,23 @@ public struct ProviderCardDrag: Sendable {
             slots[index] = Self.usableFrame(frames[order[index]])
         }
         guard let target = slots.firstIndex(where: { $0?.contains(point) == true }),
-              let previous = order.firstIndex(of: provider), target != previous else { return }
+              let previous = order.firstIndex(of: item), target != previous else { return }
         order.remove(at: previous)
-        order.insert(provider, at: target)
+        order.insert(item, at: target)
     }
 
     private static func usableFrame(_ frame: CGRect?) -> CGRect? {
         guard let frame, !frame.isEmpty, !frame.isInfinite else { return nil }
         return frame
+    }
+}
+
+public typealias ProviderCardDrag = CardDrag<Provider>
+
+public extension CardDrag where Item == Provider {
+    var provider: Provider { item }
+
+    init?(provider: Provider, order: [Provider], start: CGPoint, frames: [Provider: CGRect]) {
+        self.init(item: provider, order: order, start: start, frames: frames)
     }
 }

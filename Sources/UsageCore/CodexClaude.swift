@@ -3,14 +3,16 @@ import Foundation
 enum CodexAdapter {
     static func scan(_ context: ScanContext) -> SourceScan {
         let root = context.directory(".codex", environment: "CODEX_HOME")
-        let names = titles(at: root.appending(path: "session_index.jsonl"))
-        let files = ["sessions", "archived_sessions"].flatMap {
+        let recent = context.recentFrom != nil
+        let names = recent ? [:] : titles(at: root.appending(path: "session_index.jsonl"))
+        let files = (recent ? ["sessions"] : ["sessions", "archived_sessions"]).flatMap {
             context.files(in: root.appending(path: $0)) {
                 $0.lastPathComponent.hasPrefix("rollout-")
                     && ["jsonl", "zst"].contains($0.pathExtension)
             }
         }
         var scan = context.collect(files) { try parse($0, titles: names) }
+        if recent { return scan }
         let index = CodexHistoryIndex(home: root, titles: names)
         for i in scan.records.indices {
             let record = scan.records[i]

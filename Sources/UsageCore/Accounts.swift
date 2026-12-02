@@ -48,6 +48,7 @@ public struct AccountStatus: Codable, Equatable, Identifiable, Sendable {
     public let checkedAt: Date?
     public let message: String?
     public let planName: String?
+    let hostIdentityKey: String?
 
     public var id: Provider { provider }
 
@@ -59,7 +60,7 @@ public struct AccountStatus: Codable, Equatable, Identifiable, Sendable {
 
     public init(
         provider: Provider, executablePath: String?, windows: [QuotaWindow], checkedAt: Date?,
-        message: String?, planName: String? = nil
+        message: String?, planName: String? = nil, hostIdentityKey: String? = nil
     ) {
         self.provider = provider
         self.executablePath = executablePath
@@ -67,6 +68,7 @@ public struct AccountStatus: Codable, Equatable, Identifiable, Sendable {
         self.checkedAt = checkedAt
         self.message = message
         self.planName = planName
+        self.hostIdentityKey = hostIdentityKey
     }
 }
 
@@ -75,6 +77,7 @@ enum AccountProbe {
         let windows: [QuotaWindow]
         var planName: String? = nil
         var message: String? = nil
+        var hostIdentityKey: String? = nil
     }
 
     static func scan(
@@ -94,6 +97,8 @@ enum AccountProbe {
                 reading = try await claudeQuota(home: home, environment: environment)
             case (.cursor, _):
                 reading = try await cursorQuota(home: home, environment: environment, allowPrompt: allowCursorKeychainPrompt)
+            case (.antigravity, _):
+                reading = try await antigravityQuota(executable: executable, environment: environment)
             case (.opencode, _), (.kimi, _), (.zcode, _), (.minimax, _):
                 let plan = try await CodingPlanQuotaProbe.scan(provider, home: home, environment: environment)
                 reading = Reading(windows: plan.windows, planName: plan.planName, message: plan.message)
@@ -106,7 +111,8 @@ enum AccountProbe {
         let message = reading.message ?? (reading.windows.isEmpty ? missingMessage(provider, installed: executable != nil) : nil)
         return AccountStatus(
             provider: provider, executablePath: executable?.path,
-            windows: reading.windows, checkedAt: Date(), message: message, planName: reading.planName
+            windows: reading.windows, checkedAt: Date(), message: message, planName: reading.planName,
+            hostIdentityKey: reading.hostIdentityKey
         )
     }
 
@@ -130,7 +136,7 @@ enum AccountProbe {
         let directories = path.filter { $0.hasPrefix("/") } + local + ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"]
         let appResources: [String] = switch provider {
         case .codex: ["/Applications/Codex.app/Contents/Resources/codex"]
-        case .cursor: ["/Applications/Cursor.app/Contents/Resources/app/bin/cursor-agent"]
+        case .cursor: ["Grok Build.app", "Cursor.app"].map { "/Applications/\($0)/Contents/Resources/app/bin/cursor-agent" }
         case .antigravity: ["/Applications/Antigravity.app/Contents/Resources/app/bin/agy"]
         default: []
         }
@@ -164,13 +170,8 @@ enum AccountProbe {
         _ provider: Provider, executable: URL?, home: URL, environment: [String: String]
     ) async throws -> [QuotaWindow] {
         switch provider {
-        case .codex, .claude, .cursor, .opencode, .kimi, .zcode, .minimax, .devin:
+        case .codex, .claude, .cursor, .opencode, .kimi, .zcode, .minimax, .devin, .antigravity:
             return []
-        case .antigravity:
-            guard let executable else { return [] }
-            let english = environment.merging(["LC_ALL": "C", "LANG": "C"]) { _, override in override }
-            let data = try await run(executable, arguments: ["-p", "/usage"], environment: english)
-            return parseAntigravity(String(decoding: data, as: UTF8.self))
         case .grok:
             guard let executable else { return [] }
             let grokEnvironment = environment.merging(["GROK_DISABLE_AUTOUPDATER": "1"]) { _, override in override }
@@ -391,6 +392,33 @@ enum AccountProbe {
             }
         }
         return windows.filter { names.insert($0.name).inserted }
+    }
+
+    private static func antigravityQuota(executable: URL?, environment: [String: String]) async throws -> Reading {
+        guard let executable else { return Reading(windows: []) }
+        let english = environment.merging(["LC_ALL": "C", "LANG": "C"]) { _, override in override }
+        let root = FileManager.default.temporaryDirectory.appending(path: "antigravity-quota-" + UUID().uuidString)
+        if (try? FileManager.default.createDirectory(at: root, withIntermediateDirectories: false,
+                                                     attributes: [.posixPermissions: 0o700])) != nil {
+            defer { try? FileManager.default.removeItem(at: root) }
+            let log = root.appending(path: "quota.log")
+            if let data = try? await run(executable, arguments: ["-p", "/usage", "--log-file", log.path], environment: english) {
+                let windows = parseAntigravity(String(decoding: data, as: UTF8.self))
+                let text = if let size = try? log.resourceValues(forKeys: [.fileSizeKey]).fileSize, size <= 250_000 {
+                    (try? String(contentsOf: log, encoding: .utf8)) ?? ""
+                } else { "" }
+                return Reading(windows: windows, hostIdentityKey: windows.isEmpty ? nil : antigravityIdentity(in: text))
+            }
+        }
+        let data = try await run(executable, arguments: ["-p", "/usage"], environment: english)
+        return Reading(windows: parseAntigravity(String(decoding: data, as: UTF8.self)))
+    }
+
+    static func antigravityIdentity(in log: String) -> String? {
+        guard let line = log.split(whereSeparator: \.isNewline).last(where: { $0.contains("] applyAuthResult:") }),
+              let matched = line.range(of: #"(?<=\] applyAuthResult: email=)[A-Za-z0-9._+%-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}(?=, authMethod=consumer, quotaProject=\s*$)"#,
+                                       options: .regularExpression) else { return nil }
+        return HostAccountIdentity.digest(String(line[matched]))
     }
 
     static func parseAntigravity(_ text: String) -> [QuotaWindow] {

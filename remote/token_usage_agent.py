@@ -466,17 +466,17 @@ def codex_file(path, titles, parents=None):
             yield row
 
 
-def codex_sources():
+def codex_sources(recent=False):
     home = directory(".codex", "CODEX_HOME")
     titles = {}
     index = home / "session_index.jsonl"
-    if index.is_file():
+    if not recent and index.is_file():
         for _, line in json_lines(index):
             if isinstance(line.get("id"), str) and isinstance(line.get("thread_name"), str):
                 titles[line["id"]] = line["thread_name"]
 
     parents = {}
-    versions = [(int(path.stem[6:]), path) for path in home.glob("state_*.sqlite") if path.stem[6:].isdigit()]
+    versions = [] if recent else [(int(path.stem[6:]), path) for path in home.glob("state_*.sqlite") if path.stem[6:].isdigit()]
     if versions:
         with contextlib.suppress(sqlite3.Error), database(max(versions)[1]) as db:
             columns = {row[1] for row in db.execute("PRAGMA table_info(threads)")}
@@ -492,7 +492,7 @@ def codex_sources():
     def parse(path):
         return codex_file(path, titles, parents)
 
-    for subdirectory in ("sessions", "archived_sessions"):
+    for subdirectory in (("sessions",) if recent else ("sessions", "archived_sessions")):
         for path in sorted((home / subdirectory).rglob("rollout-*")):
             if path.is_file() and path.suffix in (".jsonl", ".zst"):
                 yield path, parse
@@ -1440,7 +1440,7 @@ SOURCES = {
 }
 
 
-def scan(provider, status=None, environment=None, override=None):
+def scan(provider, status=None, environment=None, override=None, recent_since=None, recent_cache=None):
     import extended_scan
     if provider in extended_scan.TOOLS:
         env = environment if environment is not None else scan_env()
@@ -1463,7 +1463,7 @@ def scan(provider, status=None, environment=None, override=None):
     if environment is not None:
         scope = SCAN_ENVIRONMENT.set(environment)
         try:
-            return scan(provider, status=status)
+            return scan(provider, status=status, recent_since=recent_since, recent_cache=recent_cache)
         finally:
             SCAN_ENVIRONMENT.reset(scope)
     result = {}
@@ -1472,9 +1472,27 @@ def scan(provider, status=None, environment=None, override=None):
         failures = 0
         succeeded = 0
         sessions_by_parser = {}
-        for path, parse in SOURCES[name]():
+        files = codex_sources(recent=True) if name == "codex" and recent_since is not None else SOURCES[name]()
+        for path, parse in files:
             try:
-                rows = list(parse(path))
+                if recent_since is None:
+                    rows = list(parse(path))
+                else:
+                    stamp = path.stat()
+                    wal = Path(str(path) + "-wal") if path.suffix in (".db", ".sqlite", ".vscdb") else None
+                    wal_stamp = wal.stat() if wal and wal.exists() else None
+                    if max(stamp.st_mtime, wal_stamp.st_mtime if wal_stamp else 0) < recent_since.timestamp():
+                        continue
+                    key = name, path, parse.__name__
+                    fingerprint = stamp.st_mtime_ns, stamp.st_size, wal_stamp.st_mtime_ns if wal_stamp else 0
+                    found = (recent_cache or {}).get(key)
+                    if found and found[0] == fingerprint:
+                        rows = found[1]
+                    else:
+                        rows = [row for row in parse(path) if row and row.get("timestamp")
+                                and datetime.datetime.fromisoformat(row["timestamp"].replace("Z", "+00:00")) >= recent_since]
+                        if recent_cache is not None:
+                            recent_cache[key] = fingerprint, rows
             except (OSError, UnicodeError, ValueError, sqlite3.Error):
                 failures += 1
                 continue
@@ -1504,7 +1522,7 @@ def scan(provider, status=None, environment=None, override=None):
                             old.setdefault("parentConversationID", row["parentConversationID"])
                             if "parentTitle" in row:
                                 old.setdefault("parentTitle", row["parentTitle"])
-        if not os.environ.get("TOKEN_USAGE_SKIP_MANAGED") and name in ("codex", "claude", "antigravity", "grok", "cursor", "opencode", "kimi"):
+        if recent_since is None and not os.environ.get("TOKEN_USAGE_SKIP_MANAGED") and name in ("codex", "claude", "antigravity", "grok", "cursor", "opencode", "kimi"):
             try:
                 import portable_profiles
                 from token_usage import Store, data_root
@@ -1517,7 +1535,7 @@ def scan(provider, status=None, environment=None, override=None):
             for row in profile_rows:
                 key = (row["provider"], row["conversationID"], row["eventID"])
                 result.setdefault(key, row)
-        if name == "cursor":
+        if name == "cursor" and recent_since is None:
             desktop = [row for key, row in result.items() if key[0] == name and row.get("source") == "ide"]
             if desktop:
                 inventory, _ = scan_cursor_ide()
@@ -1564,6 +1582,10 @@ def main():
     inventory.add_argument("--provider", choices=("cursor",), default="cursor")
     metadata = commands.add_parser("metadata", help="Read this host's sources, polling and account quota summaries")
     metadata.add_argument("--refresh", action="store_true", help="Read eligible account quotas on this host")
+    metadata.add_argument("--polling-provider", choices=("all", *tools, "glm-plan", "opencode-go"))
+    metadata.add_argument("--usage-seconds", metavar="SECONDS|off")
+    metadata.add_argument("--quota-seconds", metavar="SECONDS|off")
+    metadata.add_argument("--force-quota", choices=("all", *tools, "glm-plan", "opencode-go"))
     args = parser.parse_args()
     if args.command == "batch":
         rows = {}
@@ -1585,8 +1607,14 @@ def main():
         if status["failures"]:
             raise SystemExit(1)
     elif args.command == "metadata":
-        from token_usage import Store, data_root, host_settings
-        rows = host_settings(Store(data_root()), refresh=args.refresh)
+        from token_usage import Store, data_root, host_settings, set_host_polling
+        store = Store(data_root())
+        if args.polling_provider or args.usage_seconds is not None or args.quota_seconds is not None:
+            try:
+                set_host_polling(store, args.polling_provider, args.usage_seconds, args.quota_seconds)
+            except ValueError as error:
+                parser.error(str(error))
+        rows = host_settings(store, refresh=args.refresh, force_quota=args.force_quota)
     else:
         rows = scan(args.provider)
     json.dump(rows, sys.stdout, ensure_ascii=True, separators=(",", ":"))

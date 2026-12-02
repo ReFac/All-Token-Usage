@@ -8,6 +8,41 @@ private func allowance(_ provider: Provider, _ used: Double) -> AccountStatus {
     ], checkedAt: nil, message: nil)
 }
 
+@Test func antigravityMatchesFreshConsumerIdentityAndHostSwitchesStayIndependent() throws {
+    let log = "I1202 09:39:18.173941       1 server_oauth.go:221] applyAuthResult: email=Sample@Example.test, authMethod=consumer, quotaProject="
+    let identity = try #require(AccountProbe.antigravityIdentity(in: log))
+    #expect(identity == HostAccountIdentity.digest("sample@example.test"))
+    #expect(AccountProbe.antigravityIdentity(in: log.replacingOccurrences(of: "consumer", with: "cloud")) == nil)
+    #expect(AccountProbe.antigravityIdentity(in: log + "\nI1202] applyAuthResult: email=other@example.test, authMethod=cloud, quotaProject=my-project") == nil)
+    var snapshot = UsageSnapshot()
+    let server = try RemoteHost(destination: "remote")
+    snapshot.settings.remoteHosts = [server]
+    let local = AccountStatus(provider: .antigravity, executablePath: nil, windows: allowance(.antigravity, 10).windows,
+                              checkedAt: nil, message: nil, hostIdentityKey: identity)
+    snapshot.accounts = [local]
+    snapshot.remoteHostSettings[server.destination] = RemoteHostSettings(sources: [:], polling: [:], accounts: [
+        RemoteAccountReading(status: allowance(.antigravity, 30), identityKey: identity, isSelected: true),
+    ], checkedAt: nil)
+    let remote = UsageOrigin.remote(server.destination)
+    let merged = try #require(QuotaMenuData.trackedGroups(snapshot: snapshot, settings: snapshot.settings, origin: .all).first?.preferred)
+    #expect(merged.host == .local)
+    #expect(merged.availableHosts == [.local, remote])
+
+    var preferences = snapshot.settings
+    preferences.setPreferredHost(remote, for: try #require(merged.identityKey))
+    preferences.setCLISwitch(.antigravity, on: remote, quota: false)
+    let visible = QuotaMenuData.trackedGroups(snapshot: snapshot, settings: preferences, origin: .all)
+    #expect(visible.first?.preferred?.host == .local)
+    #expect(UsageSourceExclusions(snapshot: snapshot, settings: preferences).includes(.antigravity, origin: server.destination))
+
+    preferences.setCLISwitch(.antigravity, on: .local, usage: false)
+    let persisted = try JSONDecoder().decode(AppSettings.self, from: JSONEncoder().encode(preferences))
+    #expect(!UsageSourceExclusions(snapshot: snapshot, settings: persisted).includes(.antigravity, origin: nil))
+    #expect(persisted.showsCLIQuota(.antigravity, on: .local))
+    #expect(persisted.tracksCLIUsage(.antigravity, on: remote))
+    #expect(!persisted.showsCLIQuota(.antigravity, on: remote))
+}
+
 @Test func sharedAccountKeepsLocalByDefaultAndRestoresPreferredRemoteHost() throws {
     let digest = try #require(HostAccountIdentity.digest(" Name@Example.test "))
     let quotaDigest = try #require(HostAccountIdentity.codexQuotaDigest(digest))

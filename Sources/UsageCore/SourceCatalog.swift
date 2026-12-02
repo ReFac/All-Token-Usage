@@ -15,7 +15,8 @@ public enum SourceCatalog {
     ]
 
     private static let aliases: [String: Provider] = [
-        "claudecode": .claude, "codexcli": .codex, "grokbuild": .grok, "kimicode": .kimi, "kimicli": .kimi,
+        "claudecode": .claude, "codexcli": .codex, "grokbuild": .grok, "grokbuilddesktop": .cursor,
+        "kimicode": .kimi, "kimicli": .kimi,
         "astudio": .acode, "geminicli": .gemini, "githubcopilot": .copilot, "copilotcli": .copilot,
         "githubcopilotchat": .copilotChat, "copilototel": .copilotChat, "ohmypi": .omp, "pidots": .dots,
         "deepseekharness": .dsh, "traeintl": .trae, "traeworkcn": .traeCN,
@@ -24,6 +25,7 @@ public enum SourceCatalog {
     public static func match(_ identity: String) -> Provider? {
         let text = identity.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         if let provider = Provider(rawValue: text) { return provider }
+        if text == Provider.cursor.name.lowercased() { return .cursor }
         let key = normalized(text)
         guard !key.isEmpty else { return nil }
         return aliases[key] ?? Provider.allCases.first { normalized($0.rawValue) == key || normalized($0.name) == key }
@@ -150,12 +152,18 @@ public struct UsageSourceExclusions: Equatable, Sendable {
 
     public init(snapshot: UsageSnapshot, settings: AppSettings) {
         var result: [String?: Set<Provider>] = [:]
-        for provider in Provider.allCases where settings.sourcePreference(for: provider).mode == .removed {
+        for provider in Provider.allCases where settings.sourcePreference(for: provider).mode == .removed
+            || !settings.tracksCLIUsage(provider, on: .local) {
             result[nil, default: []].insert(provider)
         }
         for (host, readings) in snapshot.remoteHostSettings {
             for entry in readings.sources.values where entry.preference.mode == .removed {
                 result[host, default: []].insert(entry.provider)
+            }
+        }
+        for host in snapshot.remoteOrigins {
+            for provider in Provider.usageProviders where !settings.tracksCLIUsage(provider, on: .remote(host)) {
+                result[host, default: []].insert(provider)
             }
         }
         removed = result

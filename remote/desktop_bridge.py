@@ -34,7 +34,7 @@ ACCOUNT_URLS = {
     "claude": "https://claude.ai/settings/usage",
     "antigravity": "https://antigravity.google/",
     "grok": "https://grok.com/",
-    "cursor": "https://cursor.com/dashboard",
+    "cursor": "https://grok.com/dashboard",
     "opencode": "https://opencode.ai/",
     "zcode": "https://z.ai/subscribe",
     "kimi": "https://www.kimi.ai/membership/pricing",
@@ -223,6 +223,28 @@ def settings_patch(edit, patch):
                     raise ValueError("Choose a configured host for this account.")
                 current[field] = origin
             edit[key] = current
+        elif key == "hostCLISwitches":
+            saved = dict(edit.get(key) or {})
+            for address, changes in object_value(value, "host CLI switches").items():
+                host, _, provider = address.partition("/")
+                if origin_value(host) == "all":
+                    raise ValueError("Choose a specific host.")
+                enum_value(provider, usage.PROVIDERS, "provider")
+                fields = dict(saved.get(address) or {})
+                for field, enabled in object_value(changes, "CLI switches").items():
+                    enum_value(field, ("usageEnabled", "quotaVisible"), "CLI switch")
+                    if bool_value(enabled, field):
+                        fields.pop(field, None)
+                    else:
+                        fields[field] = False
+                if fields:
+                    saved[address] = fields
+                else:
+                    saved.pop(address, None)
+            edit[key] = saved or None
+        elif key == "liveSpeedSeconds":
+            seconds = usage.duration(value) if isinstance(value, str) else value
+            edit[key] = integer_value(seconds, 15, 60, "live output interval")
         elif key == "polling":
             polling = edit["polling"] = dict(edit.get("polling") or {})
             for provider, fields in object_value(value, "polling").items():
@@ -244,7 +266,9 @@ def settings_patch(edit, patch):
                          "menuTab": ("plans", "tokens"), "tokenTrend": ("day", "week", "month", "total")}
                 if field in enums:
                     current[field] = enum_value(item, enums[field], field)
-                elif field in ("showPlanQuota", "showMultipleAccountLabels"):
+                elif field == "showPlanQuota":
+                    usage.set_menu_plan_quota(current, bool_value(item, field))
+                elif field in ("showStatusQuota", "showMultipleAccountLabels", "showLiveSpeed"):
                     current[field] = bool_value(item, field)
                 elif field in ("customOrder", "visibleProviders"):
                     current[field] = id_list(item, usage.PROVIDERS, field)
@@ -333,6 +357,8 @@ class DesktopBridge:
         self.cached_records = []
         self.counts_by_origin = {}
         self.analytics_cache = None
+        self.speed_cache = None
+        self.live_speed = {}
         self.price_revision = None
         self.cached_prices = portable_accounts.PriceIndex({})
         self.session_cache_key = None
@@ -389,11 +415,13 @@ class DesktopBridge:
         return origin == "all" or (not record.get("origin") if origin == "local"
                                     else record.get("origin") == origin[7:])
 
-    def scoped_rows(self, query, rows):
+    def scoped_rows(self, query, rows, config):
         _, origin, _, lower, upper, visible, search = query
         for row in rows:
             stamp = row["_desktopDate"]
             if row["provider"] not in visible or not self.includes_origin(row, origin):
+                continue
+            if not usage.host_cli_switch(config, row["provider"], row.get("origin"), "usageEnabled"):
                 continue
             if ((lower or upper) and not stamp or lower and stamp < lower or upper and stamp >= upper):
                 continue
@@ -402,6 +430,29 @@ class DesktopBridge:
                 continue
             yield row
 
+    @staticmethod
+    def project_query(params):
+        project = params.get("project")
+        if project is None:
+            return None
+        return (string_value(project, "project", empty=True),
+                origin_value(params.get("projectOrigin") or "all"))
+
+    def project_rows(self, rows, project, inventory):
+        if project is None:
+            return rows
+        path, origin = project
+        _, family = usage.conversation_hierarchy(rows, inventory)
+        paths = {usage.conversation_key(row): row["project"] for row in inventory if row.get("project")}
+        for row in rows:
+            key = usage.conversation_key(row)
+            if row.get("project") and not row.get("agentID") and key == family(row):
+                paths.setdefault(key, row["project"])
+        for row in rows:
+            if row.get("project"):
+                paths.setdefault(family(row), row["project"])
+        return [row for row in rows if self.includes_origin(row, origin) and paths.get(family(row), "") == path]
+
     def dispatch(self, method, params):
         if not isinstance(method, str):
             raise ValueError("Invalid desktop operation.")
@@ -409,12 +460,40 @@ class DesktopBridge:
                       "settings": self.settings, "sources": self.sources, "accounts": self.accounts,
                       "quota": self.quota, "ssh": self.ssh, "pricing": self.pricing, "hostSettings": self.host_settings,
                       "transfer": self.transfer, "reset": self.reset, "cursor": self.cursor, "tray": self.tray,
-                      "trayStatus": self.tray_status}
+                      "trayStatus": self.tray_status, "remotePolling": self.remote_polling, "liveSpeed": self.live_output}
         if method not in operations:
             raise ValueError("Unknown desktop operation.")
         return operations[method](object_value(params, "parameters"))
 
-    def analytics(self, params, config, state, catalog, order):
+    def live_output(self, params):
+        config = self.store.settings()
+        origin = origin_value(params.get("origin", "all"))
+        provider = params.get("provider")
+        if provider is not None:
+            provider = enum_value(provider, usage.PROVIDERS, "provider")
+        project = self.project_query(params)
+        interval = usage.live_speed_interval(config)
+        key = origin, provider, project, interval, config.get("hostCLISwitches"), config.get("sourceOptions")
+        channel = bool_value(params.get("tray", False), "tray speed observer")
+        now = dt.datetime.now(dt.timezone.utc)
+        observer = usage.LiveOutputObserver()
+        matches = [entry for entry in self.live_speed.values() if entry[0] == key]
+        if matches:
+            _, previous_time, cached_observer, sample = max(matches, key=lambda entry: entry[1])
+            age = (now - previous_time).total_seconds()
+            if 0 <= age < interval:
+                return sample
+            if 0 <= age < interval * 3:
+                observer = cached_observer
+        rows = observer.read(self.store, config, origin=origin, provider=provider, cached=self.records())
+        if project:
+            path, scope = project
+            rows = [row for row in rows if row.get("project", "") == path and self.includes_origin(row, scope)]
+        sample = observer.sample(rows, dt.datetime.now(dt.timezone.utc), interval)
+        self.live_speed[channel] = key, dt.datetime.now(dt.timezone.utc), observer, sample
+        return sample
+
+    def analytics(self, params, config, state, catalog, order, speed_only=False):
         query = self.query(params, config)
         _, origin, period, lower, upper, visible, search = query
         sort = enum_value(params.get("sort", "tokens"), MODEL_FIELDS, "model sort")
@@ -424,14 +503,27 @@ class DesktopBridge:
         months = config.get("calendarMonths", 5)
         months = months if type(months) is int and 3 <= months <= 12 else 5
         records = self.records()
+        project = self.project_query(params)
+        inventory = state.get("inventory") or ()
         # Only inventory parent links can change the analytics without a usage or pricing change.
-        parents = tuple((usage.conversation_key(row), row["parentConversationID"])
-                        for row in state.get("inventory") or () if row.get("parentConversationID"))
+        parents = tuple((usage.conversation_key(row), row.get("parentConversationID"), row.get("project"))
+                        for row in inventory if row.get("parentConversationID") or row.get("project"))
         key = (self.record_revision, self.price_revision, tuple(order), frozenset(visible), origin,
-               period, lower, upper, search, sort, ascending, months, dt.date.today(), parents)
-        if self.analytics_cache and self.analytics_cache[0] == key:
-            return self.analytics_cache[1]
-        rows = list(self.scoped_rows(query, records))
+               period, lower, upper, search, sort, ascending, months, dt.date.today(), parents, project,
+               config.get("hostCLISwitches"))
+        cached = self.speed_cache if speed_only else self.analytics_cache
+        if cached and cached[0] == key:
+            return cached[1]
+        rows = list(self.scoped_rows(query, records, config))
+        project_options = {(row["project"], row.get("origin") or "") for source in (rows, inventory)
+                           for row in source if row.get("project") and row.get("provider") in visible
+                           and self.includes_origin(row, origin)}
+        rows = self.project_rows(rows, project, inventory)
+        workspace_projects = [{"path": path, "origin": host} for path, host in sorted(project_options)]
+        if speed_only:
+            result = {"outputSpeed": usage.output_token_speed(rows), "workspaceProjects": workspace_projects}, {}
+            self.speed_cache = key, result
+            return result
         report = usage.build_report("overview", rows, catalog, order)
         models = usage.build_report("models", rows, catalog, order, sort_by=sort,
                                     ascending=ascending, include_summary=False)["rows"]
@@ -451,6 +543,7 @@ class DesktopBridge:
             "activeDays": len({row["_desktopDate"].astimezone().date() for row in rows
                                if row["_desktopDate"] and any(row["tokens"].values())}),
             "daily": daily, "activity": activity, "hourly": hourly,
+            "workspaceProjects": workspace_projects,
         }, {item["provider"]: item["usage"] for item in report["rows"]}
         self.analytics_cache = key, result
         return result
@@ -462,24 +555,28 @@ class DesktopBridge:
         order = usage.display_order(config)
         origin = origin_value(params.get("origin", "all"))
         selected = params.get("provider")
-        content = enum_value(params.get("content", "analytics"), ("analytics", "management"), "snapshot content")
-        analytics, usage_rows = self.analytics(params, config, state, catalog, order) if content == "analytics" else ({}, {})
+        content = enum_value(params.get("content", "analytics"), ("analytics", "speed", "management"), "snapshot content")
+        analytics, usage_rows = ({}, {}) if content == "management" else self.analytics(
+            params, config, state, catalog, order, speed_only=content == "speed")
         cursor_credentials = (usage.cursor_usage_credentials(self.store)
                               if selected == "cursor" or state.get("cursorAccountUsage")
                               or (state["accounts"].get("cursor") or {}).get("windows") else (None, None, None))
         cursor_report, cursor_message = usage.cached_cursor_dashboard(state, cursor_credentials)
         visible = usage.overview_providers(config)
         quotas = [desktop_quota(row, config) for row in usage.account_rows(state, None, self.store, cursor_credentials)
-                  if row["provider"] in visible]
+                  if row["provider"] in visible and usage.host_cli_switch(config, row["provider"], None, "quotaVisible")]
         quota_rows = {item["provider"]: item for item in quotas}
         sources = self.source_rows(state, config, order)
         hosts = [{"destination": item["destination"], "status": state["remoteStatus"].get(item["destination"])}
                  for item in config["remoteHosts"]]
         wants_host_settings = bool_value(params.get("hostViews", False), "include host settings")
         menu_origin = (config.get("hostViewOrigins") or {}).get("menuPlans", "local")
-        host_views = self.host_views(state, config, sources, cursor_credentials) if wants_host_settings or menu_origin != "local" else []
+        dashboard_needs_hosts = content == "analytics" and origin != "local" and bool(hosts)
+        host_views = (self.host_views(state, config, sources, cursor_credentials)
+                      if wants_host_settings or menu_origin != "local" or dashboard_needs_hosts else [])
         management_accounts = self.host_accounts(host_views, config, (config.get("hostViewOrigins") or {}).get("settings", "local"))
-        menu_accounts = self.host_accounts(host_views, config, menu_origin)
+        menu_accounts = self.host_accounts(host_views, config, menu_origin, quota_only=True)
+        dashboard_accounts = self.host_accounts(host_views, config, origin, quota_only=True) if dashboard_needs_hosts else None
         codex_accounts = self.codex_accounts(config)
         return {
             "revision": str(hash(tuple(self.revision(name) for name in
@@ -497,6 +594,7 @@ class DesktopBridge:
             "sources": sources, "hosts": hosts, "profiles": self.profiles(),
             "hostViews": host_views if wants_host_settings else [], "hostedAccounts": management_accounts,
             "menuAccounts": menu_accounts,
+            "dashboardAccounts": dashboard_accounts,
             "codexAccounts": codex_accounts,
             "trayLabel": self.tray_label(config, catalog, quota_rows, codex_accounts, menu_accounts),
             "scannedAt": usage.read_storage_date(state.get("scannedAt")),
@@ -512,7 +610,7 @@ class DesktopBridge:
         if config.get("showMenuBar", True) and menu["label"] != "iconOnly":
             if menu["label"] != "quota":
                 label = self.tray_label(config, self.prices(), {}, [], None)
-            elif menu.get("showPlanQuota", True):
+            elif usage.status_quota_enabled(menu):
                 state = self.store.observations()
                 quotas = {row["provider"]: desktop_quota(row, config) for row in usage.account_rows(state, None, self.store)
                           if (config.get("sourceOptions") or {}).get(row["provider"], {}).get("mode") != "removed"}
@@ -521,7 +619,7 @@ class DesktopBridge:
                 if origin != "local":
                     sources = self.source_rows(state, config, usage.display_order(config))
                     credentials = usage.cursor_usage_credentials(self.store)
-                    hosted = self.host_accounts(self.host_views(state, config, sources, credentials), config, origin)
+                    hosted = self.host_accounts(self.host_views(state, config, sources, credentials), config, origin, quota_only=True)
                 codex = self.codex_accounts(config)
                 label = self.tray_label(config, {}, quotas, codex, hosted)
         return {"settings": config, "trayLabel": label}
@@ -536,10 +634,11 @@ class DesktopBridge:
             providers = usage.overview_providers(config)
             now = dt.datetime.now().astimezone().date()
             records = self.records()
-            key = (self.record_revision, self.price_revision, label, origin, now, frozenset(providers))
+            key = (self.record_revision, self.price_revision, label, origin, now, frozenset(providers), config.get("hostCLISwitches"))
             if self.tray_cache is not None and self.tray_cache[0] == key:
                 return self.tray_cache[1]
             rows = [row for row in records if row["provider"] in providers
+                    and usage.host_cli_switch(config, row["provider"], row.get("origin"), "usageEnabled")
                     and self.includes_origin(row, origin) and (label == "spendTotal" or row["_desktopDate"]
                     and row["_desktopDate"].astimezone().date() == now)]
             if label == "tokensToday":
@@ -551,7 +650,7 @@ class DesktopBridge:
                         if summary["pricedEvents"] else None)
             self.tray_cache = key, text
             return text
-        if label != "quota" or not menu.get("showPlanQuota", True):
+        if label != "quota" or not usage.status_quota_enabled(menu):
             return None
         names = menu.get("visibleProviders")
         order = tuple(dict.fromkeys([*(menu.get("customOrder") or []), *usage.display_order(config)]))
@@ -559,7 +658,8 @@ class DesktopBridge:
         groups = {}
         if menu_accounts is None:
             for provider, status in quotas.items():
-                if usage.polling_for(config, provider).get("quotaSeconds"):
+                if (usage.polling_for(config, provider).get("quotaSeconds")
+                        and usage.host_cli_switch(config, provider, None, "quotaVisible")):
                     groups[provider] = [{"status": status, "origin": "local"}]
             signed = [row for row in codex_accounts if row["status"].get("primaryWindow")]
             if signed and "codex" in groups:
@@ -614,10 +714,12 @@ class DesktopBridge:
         visible = usage.overview_providers(config)
         months = config.get("calendarMonths", 5)
         months = months if type(months) is int and 3 <= months <= 12 else 5
-        key = (self.record_revision, self.price_revision, frozenset(visible), months, origin, trend, now.date())
+        key = (self.record_revision, self.price_revision, frozenset(visible), months, origin, trend, now.date(),
+               config.get("hostCLISwitches"))
         if self.tray_report_cache and self.tray_report_cache[0] == key:
             return self.tray_report_cache[1]
-        rows = [row for row in records if row["provider"] in visible and self.includes_origin(row, origin)]
+        rows = [row for row in records if row["provider"] in visible and self.includes_origin(row, origin)
+                and usage.host_cli_switch(config, row["provider"], row.get("origin"), "usageEnabled")]
         windows = {"day": now.date(), "week": now.date() - dt.timedelta(days=6),
                    "month": now.date() - dt.timedelta(days=29)}
         recent = {period: [] for period in windows}
@@ -683,6 +785,20 @@ class DesktopBridge:
                  "polling": usage.polling_for(config, name)}
                 for name in order]
 
+    def remote_polling(self, params):
+        origin = origin_value(params.get("origin"))
+        if not origin.startswith("remote:"):
+            raise ValueError("Choose a configured SSH host.")
+        selected = params.get("provider", "all")
+        if selected != "all":
+            selected = usage.provider(selected)
+        values = []
+        for key in ("usageMinutes", "quotaMinutes"):
+            raw = params.get(key)
+            seconds = usage.duration(raw) if raw is not None else None
+            values.append(None if raw is None else "off" if seconds is None else str(seconds))
+        return usage.update_remote_polling(self.store, origin[7:], selected, *values)
+
     def host_settings(self, params):
         origin = origin_value(params.get("origin", "all"))
         if origin == "local":
@@ -702,20 +818,7 @@ class DesktopBridge:
             return {}
         with ThreadPoolExecutor(max_workers=4) as pool:
             results = dict(zip(hosts, pool.map(lambda host: usage.fetch_host_settings(host, refresh), hosts)))
-        def save(state):
-            current = {item["destination"] for item in self.store.settings()["remoteHosts"]}
-            readings = dict(state.get("hostSettings") or {})
-            statuses = dict(state.get("hostSettingsStatus") or {})
-            for host, (reading, status) in results.items():
-                if host not in current:
-                    continue
-                if reading is not None:
-                    statuses.pop(host, None)
-                    readings[host] = reading
-                else:
-                    statuses[host] = status
-            state.update(hostSettings=readings, hostSettingsStatus=statuses)
-        self.store.mutate("observations.json", {}, save)
+        usage.save_remote_readings(self.store, results)
         return {host: status for host, (_, status) in results.items()}
 
     def host_views(self, state, config, sources, cursor_credentials):
@@ -750,7 +853,7 @@ class DesktopBridge:
         return views
 
     @staticmethod
-    def host_accounts(host_views, config, origin):
+    def host_accounts(host_views, config, origin, quota_only=False):
         if not host_views:
             return None
         selected = [view for view in host_views if origin in ("all", view["origin"])]
@@ -762,11 +865,16 @@ class DesktopBridge:
             reading = view["reading"] or {}
             for index, account in enumerate(reading.get("accounts", [])):
                 provider = account["provider"]
+                quota_visible = usage.host_cli_switch(config, provider, view["origin"][7:] if view["origin"] != "local" else None,
+                                                      "quotaVisible")
+                if quota_only and (not quota_visible or not account["status"].get("windows")):
+                    continue
                 bucket = (provider + ":" + account["identityKey"] if account.get("identityKey")
                           else f"{view['origin']}:{provider}:{index}")
                 polling = (reading.get("polling") or {}).get(provider, {})
                 groups.setdefault(bucket, []).append({
                     **account, "id": bucket, "origin": view["origin"], "status": desktop_quota(account["status"], config),
+                    "quotaVisible": quota_visible,
                     "quotaEnabled": polling.get("quotaSeconds", usage.DEFAULT_POLLING_SECONDS) is not None,
                 })
         accounts = []
@@ -784,10 +892,8 @@ class DesktopBridge:
         catalog = self.prices()
         query = self.query(params, config)
         _, origin, _, _, _, visible, search = query
-        project = params.get("project")
+        project = self.project_query(params)
         session = params.get("session")
-        if project is not None:
-            project = string_value(project, "project", empty=True)
         if session is not None:
             session = string_value(session, "conversation")
         offset = integer_value(params.get("offset", 0), 0, 1_000_000, "Offset")
@@ -797,13 +903,14 @@ class DesktopBridge:
                     if row.get("provider") in visible and self.includes_origin(row, origin)]
         inventory_key = tuple((usage.conversation_key(row), row.get("parentConversationID"), row.get("title"),
                                row.get("source"), row.get("project"), row.get("timestamp")) for row in metadata)
-        key = (self.record_revision, self.price_revision, *query[:5], frozenset(visible), inventory_key)
+        key = (self.record_revision, self.price_revision, *query[:5], frozenset(visible), inventory_key,
+               config.get("hostCLISwitches"))
         if session is None and key == self.session_cache_key:
             values = self.session_cache_results
         else:
             metadata = [{**row, "timestamp": usage.read_storage_date(row.get("timestamp"))} for row in metadata]
             all_rows = [row for row in records if row["provider"] in visible and self.includes_origin(row, origin)]
-            scoped = list(self.scoped_rows(query[:6] + ("",), all_rows))
+            scoped = list(self.scoped_rows(query[:6] + ("",), all_rows, config))
             if session:
                 _, family = usage.conversation_hierarchy(all_rows, metadata)
                 scoped = [row for row in scoped if family(row)[1] == session]
@@ -824,7 +931,9 @@ class DesktopBridge:
             else:
                 self.session_cache_key, self.session_cache_results = key, values
         if project is not None:
-            values = [row for row in values if (row.get("project") or "") == project]
+            path, project_origin = project
+            values = [row for row in values if (row.get("project") or "") == path
+                      and self.includes_origin(row, project_origin)]
         if search:
             values = [row for row in values if any(search in (row.get(field) or "").casefold()
                                                    for field in ("project", "name", "conversationID", "provider"))
@@ -838,7 +947,8 @@ class DesktopBridge:
         mode = enum_value(params.get("kind", "all"), ("all", "usage", "quota"), "refresh kind")
         force = bool_value(params.get("force", True), "manual refresh")
         pricing = not force and mode == "all"
-        state = self.collector.tick(selector=provider, mode=mode, force=force, refresh_pricing=pricing)
+        state = self.collector.tick(selector=provider, mode=mode, force=force, refresh_pricing=pricing,
+                                    origin=origin_value(params.get("origin", "all")))
         return {"scannedAt": usage.read_storage_date(state.get("scannedAt")), "remoteStatus": state.get("remoteStatus", {}),
                 "revision": [self.revision(filename) for filename in ("usage.json", "observations.json", "prices.json", "settings.json", "accounts.json")]}
 
@@ -1075,15 +1185,18 @@ class DesktopBridge:
         action = enum_value(params.get("action", "list"), ("list", "refresh"), "pricing action")
         result = (portable_accounts.refresh_prices(self.store, usage.REFERENCE) if action == "refresh"
                   else self.store.read("prices.json", {}))
-        return result or {"sources": portable_accounts.PRICE_SOURCES}
+        return {**result, "sources": portable_accounts.pricing_sources(result)}
 
     def transfer(self, params):
         action = enum_value(params.get("action"), ("export", "import"), "transfer action")
         path = absolute_file(params.get("path"))
         if action == "export":
-            query = self.query(params, self.store.settings())
+            config = self.store.settings()
+            query = self.query(params, config)
+            records = list(self.scoped_rows(query, self.records(), config))
+            records = self.project_rows(records, self.project_query(params), self.store.observations().get("inventory") or ())
             rows = [{key: value for key, value in row.items() if key != "_desktopDate"}
-                    for row in self.scoped_rows(query, self.records())]
+                    for row in records]
             path.write_text(json.dumps(rows, ensure_ascii=True, indent=2) + "\n", encoding="utf-8")
             return {"count": len(rows)}
         provider = params.get("provider")

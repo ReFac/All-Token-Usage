@@ -87,7 +87,7 @@ function sourceCard(ctx, source, view) {
       e('span', { class: 'mono muted' }, number(source.events, ctx.language) + ' ' + t('events', '个事件'))),
     (source.preference?.path || source.executablePath || quota?.executablePath) &&
       e('div', { class: 'source-path mono' }, source.preference?.path || source.executablePath || quota.executablePath),
-    source.note && e('p', { class: 'muted' }, source.note),
+    source.note && e('p', { class: 'muted' }, source.note.replaceAll('Cursor', 'Grok Build')),
     !remote && controls,
     !remote && !removed && (source.supportsHooks || source.provider === 'cursor') && e('details', {},
       e('summary', {}, t('Usage capture', '用量采集')),
@@ -99,8 +99,8 @@ function sourceCard(ctx, source, view) {
           ctx.notify(result.message || result.status || (result.enabled ? t('Enabled', '已启用') : t('Disabled', '未启用')))
         })))),
     !remote && source.provider === 'cursor' && !removed && e('div', { class: 'form-actions' },
-      action(ctx, t('Import Cursor usage CSV…', '导入 Cursor 用量 CSV…'), () => ctx.transfer('import', 'cursor')),
-      action(ctx, t('Refresh Cursor account usage', '刷新 Cursor 账户用量'), () => ctx.request('cursor', { action: 'refresh' }))),
+      action(ctx, t('Import Grok Build usage CSV…', '导入 Grok Build 用量 CSV…'), () => ctx.transfer('import', 'cursor')),
+      action(ctx, t('Refresh Grok Build account usage', '刷新 Grok Build 账户用量'), () => ctx.request('cursor', { action: 'refresh' }))),
     quota?.windows?.length ? quotaWindows(quota, t, ctx.language, ctx.settings.menuBarOptions?.measure)
       : remote ? e('p', { class: 'muted' }, t('Account details unavailable on', '此主机无法显示账户') + ' · ' + hostLabel(origin, t))
         : quota?.message && e('p', { class: 'muted' }, quota.message),
@@ -157,7 +157,7 @@ const plans = [
   { kind: 'kimi', provider: 'kimi', title: 'Kimi Membership', key: true, region: true, url: 'https://www.kimi.ai/membership/pricing' },
   { kind: 'opencode', provider: 'opencode', title: 'OpenCode Go / Black', key: true, cookie: true, fields: ['workspace'] },
   { kind: 'minimax', provider: 'minimax', title: 'MiniMax', key: true, cookie: true, region: true, fields: ['group', 'model'] },
-  { kind: 'cursor', provider: 'cursor', title: 'Cursor', cookie: true, url: 'https://cursor.com/dashboard' }
+  { kind: 'cursor', provider: 'cursor', title: 'Grok Build', cookie: true, url: 'https://grok.com/dashboard' }
 ]
 
 async function configurePlan(ctx, plan) {
@@ -303,6 +303,34 @@ function accountCard(ctx, provider, profiles) {
         action(ctx, t('Reset with card…', '使用重置卡…'), () => resetCodex(ctx, row.id))))))
 }
 
+function trackingSwitches(ctx, providers, needle) {
+  const t = ctx.t
+  const hosts = selectedHostViews(ctx)
+  const changes = ctx.settings.hostCLISwitches || {}
+  const rows = hosts.flatMap(view => {
+    const statuses = Object.values(view.sources || view.reading?.sources || {})
+    const detected = new Set(statuses.filter(row => row.detected || row.events > 0 || row.executablePath ||
+      row.preference?.mode === 'added').map(row => row.provider))
+    for (const row of view.reading?.accounts || []) detected.add(row.provider)
+    return (ctx.data.providers || []).flatMap(provider => {
+      const key = view.origin + '/' + provider.id
+      const label = providers.get(provider.id)
+      const host = hostLabel(view.origin, t)
+      if (!detected.has(provider.id) && !changes[key]) return []
+      if (needle && ![label, provider.id, host].some(value => value?.toLowerCase().includes(needle))) return []
+      const toggle = (field, title) => e('label', { class: 'quota-value' }, title,
+        checkbox(changes[key]?.[field] !== false, value => ctx.perform(() => ctx.patch({ hostCLISwitches: { [key]: { [field]: value } } }))))
+      return [e('div', { class: 'row' },
+        e('div', { class: 'stack' }, e('strong', {}, label), e('small', { class: 'muted' }, host)),
+        e('div', { class: 'form-actions' },
+          provider.supportsUsage && toggle('usageEnabled', t('Track tokens', '统计 Token')),
+          provider.supportsQuota && toggle('quotaVisible', t('Show quota', '显示配额'))))]
+    })
+  })
+  return rows.length ? panel(t('Usage and quota switches', '用量与配额开关'),
+    e('p', { class: 'muted' }, t('Hide a duplicate reading with the quota switch.', '配额重复时，可用开关隐藏其中一条。')), rows) : null
+}
+
 function accountsPage(ctx) {
   const t = ctx.t
   const origin = hostOrigin(ctx)
@@ -315,6 +343,7 @@ function accountsPage(ctx) {
   const hosted = ctx.data.hostedAccounts || []
   function render() {
     const needle = search.value.trim().toLowerCase()
+    const switches = trackingSwitches(ctx, providers, needle)
     if (origin !== 'local') {
       const allRows = hosted.concat(remoteViews.flatMap(view => {
         const reading = view.reading
@@ -333,17 +362,18 @@ function accountsPage(ctx) {
         const notice = hostNotice(ctx, view)
         return notice && panel(hostLabel(view.origin, t), notice)
       })
-      grid.replaceChildren(...hostHeadings.filter(Boolean), ...matches.map(row => {
+      grid.replaceChildren(...[switches, ...hostHeadings].filter(Boolean), ...matches.map(row => {
         const name = providers.get(row.provider) || row.provider
         const host = hostLabel(row.origin, t)
         return e('section', { class: 'panel stack' },
           providerTitle(row.provider, name, ctx.settings),
           e('small', { class: 'muted' }, host + (row.label && counts.get(row.provider) > 1 ? ' · ' + row.label : '')),
-          row.status.windows?.length ? quotaWindows(row.status, t, ctx.language, ctx.settings.menuBarOptions?.measure)
+          row.quotaVisible === false ? e('p', { class: 'muted' }, t('Quota hidden for this host', '已隐藏此主机的配额'))
+            : row.status.windows?.length ? quotaWindows(row.status, t, ctx.language, ctx.settings.menuBarOptions?.measure)
             : e('p', { class: 'muted' }, row.status.message || t('Account details unavailable on this host.', '此主机无法显示账户详情。')),
           hostAccountPicker(ctx, row))
       }))
-      if (!matches.length && !hostHeadings.some(Boolean)) grid.append(empty(t('No matching accounts.', '没有符合条件的账户。')))
+      if (!switches && !matches.length && !hostHeadings.some(Boolean)) grid.append(empty(t('No matching accounts.', '没有符合条件的账户。')))
       return
     }
     const sections = []
@@ -359,8 +389,8 @@ function accountsPage(ctx) {
           action(ctx, t('Refresh quota', '刷新配额'), () => ctx.request('refresh', { provider: plan.provider, kind: 'quota' })))))
       }
     }
-    grid.replaceChildren(...sections)
-    if (!sections.length) grid.append(empty(t('No matching accounts.', '没有符合条件的账户。')))
+    grid.replaceChildren(...[switches, ...sections].filter(Boolean))
+    if (!switches && !sections.length) grid.append(empty(t('No matching accounts.', '没有符合条件的账户。')))
   }
   render()
   search.addEventListener('input', () => { ctx.update({ ui: { accountsSearch: search.value } }); render() })
@@ -377,21 +407,25 @@ function pollingPanel(ctx) {
     [['all', t('All CLIs', '所有 CLI')], ...available.map(row => [row.id, row.name])])
   if (origin !== 'local') {
     choice.addEventListener('change', () => ctx.update({ ui: { pollingProvider: choice.value } }, true))
-    const names = new Map(available.map(row => [row.id, row.name]))
     const details = selectedHostViews(ctx).map(view => {
-      const reading = view.reading
-      const choices = choice.value === 'all' ? Object.entries(reading?.polling || {}).filter(([id, fields]) =>
-        reading.sources?.[id]?.detected || reading.sources?.[id]?.preference?.mode === 'added' ||
-        fields.usageSeconds !== 900 || fields.quotaSeconds !== 900) : reading ? [[choice.value, reading.polling?.[choice.value] || {}]] : []
-      const minutes = seconds => seconds === null ? t('Off', '已关闭') : number((seconds ?? 900) / 60, ctx.language) + ' ' + t('min', '分钟')
-      return panel(hostLabel(view.origin, t), hostNotice(ctx, view), choices.map(([id, fields]) =>
-        e('div', { class: 'row' }, e('strong', {}, names.get(id) || id),
-          e('div', { class: 'stack' },
-            e('span', {}, t('Token usage', 'Token 用量') + ' · ' + minutes(fields.usageSeconds)),
-            e('span', {}, t('Account quotas', '账户配额') + ' · ' + minutes(fields.quotaSeconds))))),
-        reading && !choices.length && e('p', { class: 'muted' }, t('No detected or configured providers.', '没有已检测或已配置的服务商。')))
+      const selected = view.reading?.polling?.[choice.value] || {}
+      const minutes = seconds => seconds === null ? 'off' : String((seconds ?? 900) / 60)
+      const usageField = input(t('Usage interval in minutes', '用量间隔（分钟）'))
+      const quotaField = input(t('Quota interval in minutes', '配额间隔（分钟）'))
+      usageField.value = minutes(selected.usageSeconds)
+      quotaField.value = minutes(selected.quotaSeconds)
+      return panel(hostLabel(view.origin, t), hostNotice(ctx, view),
+        formRow(t('Token usage · minutes', 'Token 用量 · 分钟'), usageField),
+        formRow(t('Account quotas · minutes', '账户配额 · 分钟'), quotaField),
+        action(ctx, t('Save intervals', '保存频率'), () => view.origin === 'local'
+          ? ctx.patch({ polling: { [choice.value]: { usageSeconds: usageField.value.trim(), quotaSeconds: quotaField.value.trim() } } })
+          : ctx.request('remotePolling', { origin: view.origin, provider: choice.value,
+            usageMinutes: usageField.value.trim(), quotaMinutes: quotaField.value.trim() }), 'primary'),
+        e('div', {class:'form-actions'}, ...[['usage', t('Refresh usage', '刷新用量')], ['quota', t('Refresh quotas', '刷新配额')]].map(([kind, label]) =>
+          action(ctx, label, () => ctx.request('refresh', {kind, origin: view.origin, provider: choice.value === 'all' ? undefined : choice.value})))))
     })
     return panel(t('Polling intervals', '检测频率'), formRow(t('Host', '主机'), hostPicker(ctx)), formRow(t('CLI', 'CLI'), choice),
+      e('p', { class: 'muted' }, t('Enter minutes or off. Changes are saved on the selected host.', '请输入分钟数或 off。更改会保存到所选主机。')),
       action(ctx, t('Refresh host readings', '刷新主机数据'), () => refreshHostView(ctx)), details)
   }
   const usageField = input(t('Usage interval in minutes', '用量间隔（分钟）'))
@@ -441,6 +475,18 @@ function appearancePanel(ctx) {
       value => ctx.perform(() => ctx.patch({ calendarMonths: Number(value) }))))
 }
 
+function liveSpeedPreferences(ctx) {
+  const t = ctx.t
+  const seconds = ctx.settings.liveSpeedSeconds || 15
+  const minutes = seconds % 3 ? Math.floor(seconds / 60) + '"' + String(seconds % 60).padStart(2, '0') : String(seconds / 60)
+  const interval = input(t('Update interval in minutes', '更新间隔（分钟）'), minutes)
+  return panel(t('Live CLI output updates', 'CLI 实时输出更新'),
+    formRow(t('Update interval · minutes', '更新间隔 · 分钟'), interval),
+    e('p', {class:'muted'}, t('Enter 0.25–1 minute. Runs while the Output token speed page is open.',
+      '可设为 0.25–1 分钟。在「输出 Token 速度」页面打开时更新。')),
+    action(ctx, t('Save interval', '保存频率'), () => ctx.patch({liveSpeedSeconds:interval.value.trim()})))
+}
+
 function layoutPanel(ctx) {
   const t = ctx.t
   const options = ctx.settings.dashboardOptions || {}
@@ -478,6 +524,7 @@ function trayPanel(ctx) {
   const visible = new Set(menu.visibleProviders || ids)
   return panel(t('System tray', '系统托盘'),
     toggleRow(t('Show plan quotas', '显示套餐配额'), menu.showPlanQuota !== false, menuPreference(ctx, 'showPlanQuota')),
+    toggleRow(t('Show live CLI output speed', '显示 CLI 实时输出速度'), menu.showLiveSpeed === true, menuPreference(ctx, 'showLiveSpeed')),
     selectRow(t('Preferred quota window', '优先显示的配额周期'), menu.quotaWindowPreference || 'fiveHour',
       [['fiveHour', t('5 hours', '5 小时')], ['other', t('Other periods', '其他周期')]], menuPreference(ctx, 'quotaWindowPreference')),
     toggleRow(t('Show multiple account names', '显示多个账户名'), menu.showMultipleAccountLabels === true, menuPreference(ctx, 'showMultipleAccountLabels')),
@@ -542,7 +589,7 @@ function settingsPage(ctx) {
   const sections = [
     ['general', t('General', '通用'), () => [appearancePanel(ctx), ...maintenance(ctx)]],
     ['layout', t('Layout', '布局'), () => [layoutPanel(ctx)]],
-    ['polling', t('Polling', '检测频率'), () => [pollingPanel(ctx)]],
+    ['polling', t('Polling', '检测频率'), () => [liveSpeedPreferences(ctx), pollingPanel(ctx)]],
     ['tray', t('Tray', '托盘'), () => [trayPanel(ctx)]]
   ]
   return [
@@ -593,7 +640,7 @@ function pricingPage(ctx) {
     const sources = result.sources || []
     const rows = Array.isArray(sources) ? sources : Object.entries(sources).map(([name, url]) => ({ name, url }))
     list.replaceChildren(...rows.map(source => e('div', { class: 'row' },
-      e('div', { class: 'stack' }, e('strong', {}, source.name || source.provider),
+      e('div', { class: 'stack' }, e('strong', {}, source.id === 'cursor' ? 'Grok Build' : source.name || source.provider),
         source.updatedAt && e('small', { class: 'muted' }, timeLabel(source.updatedAt, ctx.language))),
       source.url && button(t('Official rates', '官方价格'), () => ctx.open(source.url), 'quiet'))))
     if (!list.children.length) list.append(empty(t('No pricing sources have been loaded.', '尚未加载价格来源。')))
@@ -603,6 +650,8 @@ function pricingPage(ctx) {
     heading(t('Official pricing', '官方价格'), t('API-equivalent estimates use published model prices.', '按公开 API 售价估算模型费用。'),
       button(t('Refresh prices', '刷新价格'), () => ctx.perform(async () => render(await ctx.request('pricing', { action: 'refresh' })), false))),
     panel(t('Pricing sources', '价格来源'),
+      e('p', {class:'muted'}, t('DeepSeek estimates use the published peak tariff. MiMo uses international real-time USD rates.',
+        'DeepSeek 按官网峰时价格估算。MiMo 使用国际站实时 API 美元价格。')),
       toggleRow(t('Refresh prices automatically', '自动刷新价格'), ctx.settings.refreshPricesAutomatically !== false, preference(ctx, 'refreshPricesAutomatically')),
       list)
   ]

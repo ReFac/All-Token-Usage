@@ -61,7 +61,7 @@ struct PreferencesView: View {
                 VStack(alignment: .leading, spacing: 5) {
                     Text(l.text("Polling frequency", "检测频率")).font(.headline)
                     if origin != .local {
-                        Text(l.text("Intervals configured on each host.", "查看各主机上配置的检测频率。"))
+                        Text(l.text("Changes are saved on the selected SSH host.", "更改会保存到所选 SSH 主机。"))
                             .font(.callout).foregroundStyle(.secondary)
                     }
                 }
@@ -69,6 +69,7 @@ struct PreferencesView: View {
                 SettingsHostPicker(model: model)
             }
             if origin == .local {
+                LiveOutputSpeedPreferences(model: model)
                 BatchPollingControls(model: model)
                 VStack(alignment: .leading, spacing: 12) {
                     Text(l.text("Per-CLI checks", "按 CLI 设置检测")).font(.headline)
@@ -88,13 +89,13 @@ struct PreferencesView: View {
                     HostedPollingCard(model: model, host: .local, providers: providers)
                 }
                 ForEach(model.settingsHosts, id: \.self) { host in
-                    if case .remote(let name) = host, origin.includes(name),
-                       let details = model.snapshot.remoteHostSettings[name] {
+                    if case .remote(let name) = host, origin.includes(name) {
+                        let details = model.snapshot.remoteHostSettings[name]
                         let installed = Set(model.snapshot.hostSources(for: host).map(\.provider))
                         let providers = model.settings.orderedProviders.filter {
-                            installed.contains($0) || details.polling[$0.rawValue] != nil
+                            installed.contains($0) || details?.polling[$0.rawValue] != nil
                         }
-                        HostedPollingCard(model: model, host: host, providers: providers, checkedAt: details.checkedAt)
+                        HostedPollingCard(model: model, host: host, providers: providers, checkedAt: details?.checkedAt)
                     }
                 }
             }
@@ -121,33 +122,15 @@ private struct HostedPollingCard: View {
                 }
             }
             .font(.caption).foregroundStyle(.secondary)
+            BatchPollingControls(model: model, host: host)
+                .id(host)
             if providers.isEmpty {
                 Text(l.text("No CLI settings detected", "未检测到 CLI 设置"))
                     .font(.caption).foregroundStyle(.secondary)
             } else {
-                Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 9) {
-                    GridRow {
-                        Text(l.text("CLI", "CLI"))
-                        Text(l.text("Token usage", "Token 用量"))
-                        Text(l.text("Account quota", "账户配额"))
-                    }
-                    .font(.caption.weight(.medium)).foregroundStyle(.secondary)
+                ForEach(providers) { provider in
                     Divider()
-                    ForEach(providers) { provider in
-                        let rate = host == .local ? model.settings.polling(for: provider)
-                            : model.snapshot.polling(for: provider, on: host)
-                        GridRow {
-                            HStack(spacing: 7) {
-                                ProviderMark(provider: provider)
-                                Text(provider.name)
-                            }
-                            Text(interval(rate.usageSeconds, supported: Provider.usageProviders.contains(provider)))
-                                .monospacedDigit()
-                            Text(interval(rate.quotaSeconds, supported: SourceCatalog.quotaProviders.contains(provider)))
-                                .monospacedDigit()
-                        }
-                        .font(.callout)
-                    }
+                    PollingRow(model: model, provider: provider, host: host)
                 }
             }
         }
@@ -155,12 +138,6 @@ private struct HostedPollingCard: View {
         .dashboardPanel()
     }
 
-    private func interval(_ seconds: Int?, supported: Bool) -> String {
-        guard supported else { return "—" }
-        guard let seconds else { return l.text("Off", "关闭") }
-        let minutes = PollingInterval.format(minutesFrom: seconds)
-        return l.text("\(minutes) min", "\(minutes) 分钟")
-    }
 }
 
 private struct GeneralSettings: View {
@@ -348,6 +325,7 @@ struct ActivityCalendarSpanPicker: View {
 
 private struct BatchPollingControls: View {
     let model: UsageAppModel
+    var host: UsageOrigin = .local
     @State private var usage = PollingDraft()
     @State private var quota = PollingDraft()
 
@@ -370,20 +348,21 @@ private struct BatchPollingControls: View {
                         "将两种自动检测频率应用到所有受支持的 CLI。"))
                 .font(.callout).foregroundStyle(.secondary)
 
-            PollingControl(model: model, provider: nil, kind: .usage, draft: $usage)
-            PollingControl(model: model, provider: nil, kind: .quota, draft: $quota)
+            PollingControl(model: model, provider: nil, kind: .usage, host: host, draft: $usage)
+            PollingControl(model: model, provider: nil, kind: .quota, host: host, draft: $quota)
 
             HStack(spacing: 9) {
                 Button(l.text("Apply to all CLIs", "应用到所有 CLI"), action: apply)
                     .buttonStyle(.borderedProminent)
-                    .disabled(!usage.isValid || !quota.isValid || matchesSaved(usage: usage.seconds, quota: quota.seconds))
+                    .disabled(model.isRefreshing || !usage.isValid || !quota.isValid
+                              || matchesSaved(usage: usage.seconds, quota: quota.seconds))
                 Button(l.text("Reset both to defaults", "恢复两种默认频率"), action: reset)
-                    .disabled(usage == PollingDraft() && quota == PollingDraft()
-                              && matchesSaved(usage: PollingSettings.defaultIntervalSeconds, quota: PollingSettings.defaultIntervalSeconds))
+                    .disabled(model.isRefreshing || (usage == PollingDraft() && quota == PollingDraft()
+                              && matchesSaved(usage: PollingSettings.defaultIntervalSeconds, quota: PollingSettings.defaultIntervalSeconds)))
             }
 
             Text(PollingInterval.inputHint(l)).font(.caption).foregroundStyle(.secondary)
-            if let message = model.checkRefreshMessage {
+            if host == .local, model.settingsHost == .local, let message = model.checkRefreshMessage {
                 Text(message).font(.caption).foregroundStyle(.secondary)
                     .accessibilityAddTraits(.updatesFrequently)
             }
@@ -393,10 +372,7 @@ private struct BatchPollingControls: View {
 
     private func apply() {
         guard usage.isValid, quota.isValid else { return }
-        model.modifySettings { settings in
-            settings.setPollingInterval(usage.seconds, kind: .usage)
-            settings.setPollingInterval(quota.seconds, kind: .quota)
-        }
+        model.savePolling(on: host, provider: nil, changes: [(.usage, usage.seconds), (.quota, quota.seconds)])
     }
 
     private func reset() {
@@ -407,8 +383,9 @@ private struct BatchPollingControls: View {
 
     private func matchesSaved(usage: Int?, quota: Int?) -> Bool {
         model.settings.orderedProviders.allSatisfy { provider in
-            let saved = model.settings.polling(for: provider)
-            return saved.quotaSeconds == quota && (!Provider.usageProviders.contains(provider) || saved.usageSeconds == usage)
+            let saved = host == .local ? model.settings.polling(for: provider) : model.snapshot.polling(for: provider, on: host)
+            return (!SourceCatalog.quotaProviders.contains(provider) || saved.quotaSeconds == quota)
+                && (!Provider.usageProviders.contains(provider) || saved.usageSeconds == usage)
         }
     }
 }
@@ -416,16 +393,20 @@ private struct BatchPollingControls: View {
 private struct PollingRow: View {
     let model: UsageAppModel
     let provider: Provider
+    var host: UsageOrigin = .local
     @State private var usage = PollingDraft()
     @State private var quota = PollingDraft()
 
     private var l: AppLanguage { model.language }
-    private var original: PollingSettings { model.settings.polling(for: provider) }
+    private var original: PollingSettings {
+        host == .local ? model.settings.polling(for: provider) : model.snapshot.polling(for: provider, on: host)
+    }
     private var supportsUsage: Bool { Provider.usageProviders.contains(provider) }
+    private var supportsQuota: Bool { SourceCatalog.quotaProviders.contains(provider) }
 
     private var canSave: Bool {
-        guard quota.isValid, !supportsUsage || usage.isValid else { return false }
-        return quota.seconds != original.quotaSeconds || (supportsUsage && usage.seconds != original.usageSeconds)
+        guard !model.isRefreshing, !supportsQuota || quota.isValid, !supportsUsage || usage.isValid else { return false }
+        return (supportsQuota && quota.seconds != original.quotaSeconds) || (supportsUsage && usage.seconds != original.usageSeconds)
     }
 
     var body: some View {
@@ -439,9 +420,11 @@ private struct PollingRow: View {
                     .disabled(!canSave)
             }
             if supportsUsage {
-                PollingControl(model: model, provider: provider, kind: .usage, draft: $usage)
+                PollingControl(model: model, provider: provider, kind: .usage, host: host, draft: $usage)
             }
-            PollingControl(model: model, provider: provider, kind: .quota, draft: $quota)
+            if supportsQuota {
+                PollingControl(model: model, provider: provider, kind: .quota, host: host, draft: $quota)
+            }
         }
         .onAppear(perform: reset)
         .onChange(of: original) { reset() }
@@ -449,10 +432,10 @@ private struct PollingRow: View {
 
     private func save() {
         guard canSave else { return }
-        model.modifySettings { settings in
-            if supportsUsage { settings.setPollingInterval(usage.seconds, kind: .usage, for: provider) }
-            settings.setPollingInterval(quota.seconds, kind: .quota, for: provider)
-        }
+        var changes: [(PollingKind, Int?)] = []
+        if supportsUsage && usage.seconds != original.usageSeconds { changes.append((.usage, usage.seconds)) }
+        if supportsQuota && quota.seconds != original.quotaSeconds { changes.append((.quota, quota.seconds)) }
+        model.savePolling(on: host, provider: provider, changes: changes)
     }
 
     private func reset() {
@@ -478,6 +461,7 @@ private struct PollingControl: View {
     let model: UsageAppModel
     let provider: Provider?
     let kind: PollingKind
+    let host: UsageOrigin
     @Binding var draft: PollingDraft
 
     private var l: AppLanguage { model.language }
@@ -503,7 +487,7 @@ private struct PollingControl: View {
             Text(l.text("min", "分钟")).font(.caption).foregroundStyle(.secondary)
             Spacer(minLength: 4)
             Button(refreshTitle, systemImage: "arrow.clockwise") {
-                model.refreshChecks(for: provider, usage: isUsage, quota: !isUsage)
+                model.refreshChecks(for: provider, usage: isUsage, quota: !isUsage, origin: host)
             }
             .accessibilityLabel(l.text("\(refreshTitle) now for \(scope)", "立即为\(scope)\(refreshTitle)"))
             .disabled(model.isRefreshing)
@@ -643,6 +627,9 @@ private struct PricingSettings: View {
             Text(l.text("Costs are estimates based on published API rates. Subscription usage and quotas come from the provider.",
                         "按公开 API 价格估算成本。订阅用量和配额以服务商数据为准。"))
                 .foregroundStyle(.secondary)
+            Text(l.text("DeepSeek estimates use the published peak tariff. MiMo uses international real-time USD rates.",
+                        "DeepSeek 按官网峰时价格估算。MiMo 使用国际站实时 API 美元价格。"))
+                .font(.caption).foregroundStyle(.secondary)
             Toggle(l.text("Refresh official prices daily", "每日更新官方价格"), isOn: Binding(
                 get: { model.settings.refreshPricesAutomatically },
                 set: { value in model.modifySettings { $0.refreshPricesAutomatically = value } }
@@ -662,7 +649,7 @@ private struct PricingSettings: View {
                 HStack(spacing: 8) {
                     Image(systemName: "link").foregroundStyle(.indigo)
                     VStack(alignment: .leading, spacing: 4) {
-                        Link(source.name, destination: source.url)
+                        Link(source.displayName, destination: source.url)
                         if source.message != nil {
                             Text(l.text("The price page could not be refreshed.", "暂时无法刷新该价格页面。"))
                                 .font(.caption).foregroundStyle(.secondary)

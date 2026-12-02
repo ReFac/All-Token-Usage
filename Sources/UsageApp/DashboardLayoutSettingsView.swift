@@ -103,7 +103,7 @@ struct DashboardLayoutSettingsView: View {
             VStack(alignment: .leading, spacing: 3) {
                 Text(title).fontWeight(.medium)
                 if section == .cursorAccount {
-                    Text(l.text("Shown when viewing local Cursor data.", "查看本机 Cursor 数据时显示。"))
+                    Text(l.text("Shown when viewing local Grok Build data.", "查看本机 Grok Build 数据时显示。"))
                         .font(.caption).foregroundStyle(.secondary)
                 }
             }
@@ -183,7 +183,7 @@ extension DashboardSectionID {
         case .byModel: l.text("Usage by model", "按模型统计")
         case .byProject: l.text("Usage by project", "按项目统计")
         case .subscriptionQuota: l.text("Remaining plan allowance", "套餐剩余额度")
-        case .cursorAccount: l.text("Cursor account usage", "Cursor 账户用量")
+        case .cursorAccount: l.text("Grok Build account usage", "Grok Build 账户用量")
         case .modelCosts: l.text("Estimated cost by model", "各模型预估成本")
         case .recentConversations: l.text("Recent conversations", "最近对话")
         }

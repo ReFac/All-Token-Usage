@@ -11,6 +11,7 @@ public actor UsageEngine {
     private var remoteUsageAt: [String: [Provider: Date]] = [:]
     private var hostSettingsAt: [String: Date] = [:]
     private var profileContexts: [String: ScanContext] = [:]
+    private var liveContexts: [String: ScanContext] = [:]
     private var lastInstallationCheck: Date?
     private var history: (revision: DiskStore.FileRevision, records: [UsageRecord], canonicalKeys: Bool)?
     private var indexedHistory: (revision: DiskStore.FileRevision?, index: UsageRecordIndex)?
@@ -78,7 +79,8 @@ public actor UsageEngine {
         nextPoll = min(now.addingTimeInterval(900), tomorrow ?? .distantFuture)
         for provider in Provider.allCases where snapshot.settings.sourcePreference(for: provider).mode != .removed {
             let intervals = snapshot.settings.polling(for: provider)
-            if Provider.usageProviders.contains(provider), let interval = intervals.usageSeconds {
+            if Provider.usageProviders.contains(provider), snapshot.settings.tracksCLIUsage(provider, on: .local),
+               let interval = intervals.usageSeconds {
                 nextPoll = min(nextPoll, (usageAt[provider] ?? now).addingTimeInterval(Double(interval)))
             }
             if SourceCatalog.quotaProviders.contains(provider), let interval = intervals.quotaSeconds {
@@ -89,7 +91,8 @@ public actor UsageEngine {
             let observed = snapshot.remoteHostSettings[host]
             nextPoll = min(nextPoll, (hostSettingsAt[host] ?? now).addingTimeInterval(Self.metadataInterval(observed)))
             for provider in Provider.usageProviders where !snapshot.isSourceRemoved(provider, origin: host) {
-                if let interval = snapshot.polling(for: provider, on: .remote(host)).usageSeconds {
+                if snapshot.settings.tracksCLIUsage(provider, on: .remote(host)),
+                   let interval = snapshot.polling(for: provider, on: .remote(host)).usageSeconds {
                     nextPoll = min(nextPoll, (remoteUsageAt[host]?[provider] ?? now).addingTimeInterval(Double(interval)))
                 }
             }
@@ -235,6 +238,78 @@ public actor UsageEngine {
         try await RemoteUsage.deploy(host, sshConfig: context.environment["TOKEN_USAGE_SSH_CONFIG"])
     }
 
+    public func liveOutputRecords(provider: Provider? = nil, origin: UsageOrigin = .all) throws -> [UsageRecord] {
+        let settings = try loadSettings()
+        let start = Date.now.addingTimeInterval(-180)
+        let remotes = try store.read("observations.json", default: Observations()).hostSettings ?? [:]
+        let configuredHosts = Set(settings.remoteHosts.map(\.destination))
+        let candidates: [Provider] = [.codex, .claude, .antigravity, .grok, .cursor, .opencode, .zcode, .kimi]
+        var scans: [UsageRecord] = []
+        var used: [String: ScanContext] = [:]
+
+        func collect(_ tool: Provider, key: String, home: URL, environment: [String: String]) {
+            let old = liveContexts[key]
+            let reading = old.flatMap { $0.home == home && $0.environment == environment ? $0 : nil }
+                ?? ScanContext(home: home, environment: environment)
+            reading.recentFrom = start
+            used[key] = reading
+            scans += Self.scan(tool, using: reading).records
+            if tool == .cursor {
+                let cursorData = reading.directory("Library/Application Support/Cursor", environment: "CURSOR_USER_DATA_DIR")
+                scans += CursorHooks.scan(reading, cursorData: cursorData, localIDEIDs: []).records
+            }
+            reading.finishPass()
+        }
+        if origin.includes(nil) {
+            for tool in candidates where (provider == nil || provider == tool)
+                && settings.tracksCLIUsage(tool, on: .local) && settings.sourcePreference(for: tool).mode != .removed {
+                try Task.checkCancellation()
+                let local = sourceContext(tool, settings: settings)
+                collect(tool, key: tool.rawValue, home: local.home, environment: local.environment)
+                guard AccountProfiles.supported.contains(tool) else { continue }
+                for profile in (try? AccountProfiles.list(tool, paths: paths)) ?? [] {
+                    guard let environment = try? AccountProfiles.environment(for: profile, paths: paths, base: context.environment)
+                    else { continue }
+                    let home = environment["HOME"].map { URL(filePath: $0) } ?? paths.home
+                    collect(tool, key: profile.id, home: home, environment: environment)
+                }
+            }
+        }
+        if origin.includes(nil), provider == nil {
+            liveContexts = used
+        } else {
+            liveContexts.merge(used) { _, updated in updated }
+        }
+
+        var rows: [String: UsageRecord] = [:]
+        for row in try sortedHistory().prefix(while: { ($0.timestamp ?? .distantPast) >= start }) {
+            guard origin.includes(row), provider == nil || provider == row.provider,
+                  !row.eventID.hasPrefix("cursor-dashboard:"),
+                  settings.tracksCLIUsage(row.provider, on: row.origin.map(UsageOrigin.remote) ?? .local) else { continue }
+            if let host = row.origin {
+                guard configuredHosts.contains(host), remotes[host]?.sources[row.provider.rawValue]?.preference.mode != .removed
+                else { continue }
+            } else if settings.sourcePreference(for: row.provider).mode == .removed { continue }
+            rows[row.id] = row
+        }
+        for row in scans where row.timestamp.map({ $0 >= start }) == true {
+            guard row.isValid, (row.tokens.output ?? -1) > (rows[row.id]?.tokens.output ?? -1) else { continue }
+            rows[row.id] = row
+        }
+        var preferred: [SourceGroup: Int] = [:]
+        for row in rows.values {
+            if let (group, rank) = Self.sourcePriority(row) {
+                preferred[group] = max(preferred[group, default: rank], rank)
+            }
+        }
+        return rows.values.filter { row in
+            guard let (group, rank) = Self.sourcePriority(row) else { return true }
+            return preferred[group] == rank
+        }
+    }
+
+    public func releaseLiveOutputCache() { liveContexts.removeAll() }
+
     public func tick(
         force: Bool = false, provider: Provider? = nil, fetch: CheckKind = .all,
         allowCursorKeychainPrompt: Bool = false, checkPricing: Bool = true,
@@ -247,10 +322,11 @@ public actor UsageEngine {
         let scansLocal = origin.includes(nil)
         let all = scansLocal ? requested.filter { settings.sourcePreference(for: $0).mode != .removed } : []
         activeHooks = SourceCatalog.hookProviders.filter {
-            settings.sourcePreference(for: $0).mode != .removed && settings.polling(for: $0).usageSeconds != nil
+            settings.sourcePreference(for: $0).mode != .removed && settings.tracksCLIUsage($0, on: .local)
+                && settings.polling(for: $0).usageSeconds != nil
         }
         let usage = fetch == .quota ? [] : all.filter {
-            Provider.usageProviders.contains($0)
+            Provider.usageProviders.contains($0) && settings.tracksCLIUsage($0, on: .local)
                 && (force || (settings.polling(for: $0).usageSeconds != nil && hookIsDue($0)) || Self.due(usageAt[$0], interval: settings.polling(for: $0).usageSeconds, now: now))
         }
         let quotas = fetch == .usage ? [] : all.filter {
@@ -264,14 +340,17 @@ public actor UsageEngine {
             let observed = observedHosts[key]
             let usage = fetch == .quota ? [] : requested.filter {
                 let polling = observed?.polling[$0.rawValue] ?? PollingSettings()
-                return Provider.usageProviders.contains($0) && observed?.sources[$0.rawValue]?.preference.mode != .removed
+                return Provider.usageProviders.contains($0) && settings.tracksCLIUsage($0, on: .remote(key))
+                    && observed?.sources[$0.rawValue]?.preference.mode != .removed
                     && (force || Self.due(remoteUsageAt[key]?[$0], interval: polling.usageSeconds, now: now))
             }
             for provider in usage { remoteUsageAt[key, default: [:]][provider] = now }
             let metadataDue = fetch != .usage
                 && (force || now.timeIntervalSince(hostSettingsAt[key] ?? .distantPast) >= Self.metadataInterval(observed))
             if metadataDue { hostSettingsAt[key] = now }
-            return usage.isEmpty && !metadataDue ? nil : RemotePlan(host: host, providers: usage, readsMetadata: metadataDue)
+            return usage.isEmpty && !metadataDue ? nil : RemotePlan(
+                host: host, providers: usage, readsMetadata: metadataDue,
+                forceQuota: metadataDue && force ? provider?.rawValue ?? "all" : nil)
         }
         if !usage.isEmpty || !quotas.isEmpty || !remotePlans.isEmpty { await onStart?() }
 
@@ -432,6 +511,25 @@ public actor UsageEngine {
     }
 
     public enum CheckKind: Sendable { case all, usage, quota }
+
+    public func setRemotePolling(
+        destination: String, provider: Provider?, changes: [(PollingKind, Int?)]
+    ) async throws -> UsageSnapshot {
+        let settings = try loadSettings()
+        guard let host = settings.remoteHosts.first(where: { $0.destination == destination }) else {
+            throw UsageError.invalidData("Choose a configured SSH host.")
+        }
+        guard !changes.isEmpty, changes.allSatisfy({ $0.1.map(PollingSettings.allowedSeconds.contains) ?? true }) else {
+            throw UsageError.invalidData("Invalid polling interval.")
+        }
+        let reading = try await RemoteUsage.setPolling(host, provider: provider, changes: changes,
+                                                        sshConfig: context.environment["TOKEN_USAGE_SSH_CONFIG"])
+        _ = try store.mutate("observations.json", default: Observations()) {
+            Self.saveRemoteMetadata([RemoteHostUpdate(host: destination, scans: [], metadata: .reading(reading))], in: &$0)
+        }
+        nextPoll = .distantPast
+        return try load()
+    }
 
     /// Refresh the selected SSH host settings independently of any local account or usage collector.
     public func refreshHostSettings(origin: UsageOrigin = .all) async throws -> UsageSnapshot {
@@ -611,6 +709,7 @@ public actor UsageEngine {
         let host: RemoteHost
         let providers: [Provider]
         let readsMetadata: Bool
+        var forceQuota: String?
     }
 
     private static func metadataInterval(_ settings: RemoteHostSettings?) -> TimeInterval {
@@ -646,7 +745,8 @@ public actor UsageEngine {
         return await withTaskGroup(of: RemoteHostUpdate.self, returning: [RemoteHostUpdate].self) { group in
             for plan in plans {
                 group.addTask {
-                    await RemoteUsage.fetch(plan.host, providers: plan.providers, readMetadata: plan.readsMetadata, sshConfig: sshConfig)
+                    await RemoteUsage.fetch(plan.host, providers: plan.providers, readMetadata: plan.readsMetadata,
+                                            sshConfig: sshConfig, forceQuota: plan.forceQuota)
                 }
             }
             var results: [RemoteHostUpdate] = []

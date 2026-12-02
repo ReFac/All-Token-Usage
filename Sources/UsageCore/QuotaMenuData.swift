@@ -53,8 +53,21 @@ public enum QuotaMenuData {
     public static func groups(
         snapshot: UsageSnapshot, settings preferences: AppSettings, now: Date, origin: UsageOrigin = .local
     ) -> [QuotaMenuGroup] {
+        guard preferences.menuBar.showsPlanQuota else { return [] }
+        return orderedGroups(snapshot: snapshot, settings: preferences, now: now, origin: origin)
+    }
+
+    public static func statusGroups(
+        snapshot: UsageSnapshot, settings preferences: AppSettings, now: Date, origin: UsageOrigin = .local
+    ) -> [QuotaMenuGroup] {
+        guard preferences.menuBar.showsStatusQuota else { return [] }
+        return orderedGroups(snapshot: snapshot, settings: preferences, now: now, origin: origin)
+    }
+
+    private static func orderedGroups(
+        snapshot: UsageSnapshot, settings preferences: AppSettings, now: Date, origin: UsageOrigin
+    ) -> [QuotaMenuGroup] {
         let settings = preferences.menuBar
-        guard settings.showsPlanQuota else { return [] }
         let permitted = settings.visibleProviders.map(Set.init)
         let groups = trackedGroups(snapshot: snapshot, settings: preferences, origin: origin).filter {
             permitted?.contains($0.provider) ?? true

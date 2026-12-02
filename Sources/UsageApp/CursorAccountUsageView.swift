@@ -21,7 +21,7 @@ struct CursorAccountUsageView: View {
         VStack(alignment: .leading, spacing: 11) {
             HStack(spacing: 8) {
                 ProviderMark(provider: .cursor)
-                Text(l.text("Cursor account usage", "Cursor 账户用量")).font(.headline)
+                Text(l.text("Grok Build account usage", "Grok Build 账户用量")).font(.headline)
                 Spacer()
                 Button(l.text("Refresh account usage", "刷新账户用量"), systemImage: "arrow.clockwise") {
                     model.requestCursorQuotaAccess()
@@ -153,12 +153,12 @@ struct CursorAccountUsageView: View {
     }
 
     private func localizedMessage(_ message: String) -> String {
-        guard l.isChinese else { return message }
+        guard l.isChinese else { return l.accountNote(message) }
         switch message {
-        case "Allow Cursor sign-in access to load dashboard token usage.": return "允许访问 Cursor 登录状态后可读取账户用量。"
-        case "Sign in to Cursor to load dashboard token usage.": return "登录 Cursor 后可读取账户用量。"
-        case "Cursor dashboard token usage is temporarily unavailable.": return "Cursor 账户用量暂不可用。"
-        case "Cursor dashboard returned an incomplete usage history.": return "Cursor 返回的用量历史不完整。"
+        case "Allow Cursor sign-in access to load dashboard token usage.": return "允许访问 Grok Build 登录状态后可读取账户用量。"
+        case "Sign in to Cursor to load dashboard token usage.": return "登录 Grok Build 后可读取账户用量。"
+        case "Cursor dashboard token usage is temporarily unavailable.": return "Grok Build 账户用量暂不可用。"
+        case "Cursor dashboard returned an incomplete usage history.": return "Grok Build 返回的用量历史不完整。"
         default: return l.accountNote(message)
         }
     }

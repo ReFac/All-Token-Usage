@@ -3,6 +3,32 @@ import Testing
 import UsageCore
 @testable import UsageApp
 
+@MainActor
+@Test func dashboardStartsWithSavedLanguageAndWorkspaces() throws {
+    let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let paths = AppPaths(home: directory, dataDirectory: directory)
+    _ = try AppSettingsStore(paths: paths).update { $0.language = .simplifiedChinese }
+    var filters = DashboardFilters()
+    filters.window = .week
+    filters.origin = .remote("server")
+    let project = HistoryProjectKey(path: "/work/app", origin: "server")
+    let workspace = DashboardWorkspace(name: "Development", filters: filters, provider: .codex, project: project)
+    var desktop = DesktopSelection()
+    desktop.page = .outputSpeed
+    desktop.workspaces = [workspace]
+    desktop.activeWorkspaceID = workspace.id
+    desktop.workspaceProject = project
+    try desktop.save(at: paths)
+
+    let model = UsageAppModel(paths: paths)
+    #expect(model.language == .simplifiedChinese)
+    #expect(model.page == .outputSpeed)
+    #expect(model.interface.workspaces == [workspace])
+    #expect(model.interface.activeWorkspaceID == workspace.id)
+    #expect(model.interface.workspaceProject == project)
+}
+
 @Test func overviewAndHistoryUseTheSameHostAndConversationFamily() throws {
     var calendar = Calendar(identifier: .gregorian)
     calendar.timeZone = .gmt
@@ -30,6 +56,9 @@ import UsageCore
         .usageSummary, .activitySummary, .dailyUsage, .recentConversations, .providers, .byProject, .modelCosts, .tokenDistribution,
     ], months: 5, language: .english), snapshot: data)
     let history = HistoryReport(scope: scope, snapshot: data)
+    var selectedWorkspace = scope
+    selectedWorkspace.project = HistoryProjectKey(path: "folder", origin: "server")
+    #expect(Set(selectedWorkspace.records(in: data).map(\.conversationID)) == ["parent", "child"])
     #expect(overview.summary.total.sum == 114)
     #expect(overview.summary.cost.estimatedUSD == 1)
     #expect(overview.eventCount == 3)

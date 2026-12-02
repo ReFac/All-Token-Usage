@@ -3,6 +3,24 @@ import Testing
 @testable import UsageCore
 import WidgetData
 
+@Test func grokBuildNamesKeepExistingSourceIDs() {
+    #expect(Provider.cursor.name == "Grok Build")
+    #expect(Provider.grok.name == "Grok Build CLI")
+    #expect(SourceCatalog.match("Grok Build") == .cursor)
+    #expect(SourceCatalog.match("Grok Build CLI") == .grok)
+    #expect(SourceCatalog.match("cursor") == .cursor)
+    #expect(SourceCatalog.match("grok") == .grok)
+    #expect(SourceCatalog.match("grok-build") == .grok)
+    #expect(AppLanguage.simplifiedChinese.quotaTitle("Cursor Models") == "Grok Build 模型")
+}
+
+@Test func compactTokenCountsUseSharedUnits() {
+    let counts: [Int64] = [999, 12_000, 1_250_000, 120_000_000, 1_250_000_000]
+    let expected = ["999", "12K", "1.2M", "120M", "1.2B"]
+    #expect(counts.map { TokenCountDisplay.compact($0) } == expected)
+    #expect(counts.map { TokenCountDisplay.compact(Double($0)) } == expected)
+}
+
 @Test func sourceChoicesKeepDetectionAndManualPathsIndependent() throws {
     var settings = AppSettings()
     var snapshot = UsageSnapshot()

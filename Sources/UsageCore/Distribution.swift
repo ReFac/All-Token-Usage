@@ -34,11 +34,11 @@ public enum TerminalInstaller {
         defer { try? manager.removeItem(at: staged) }
         try contents.write(to: staged)
         try manager.setAttributes([.posixPermissions: 0o755], ofItemAtPath: staged.path)
+        try syncRemotePayload(from: bundled, paths: paths)
         guard rename(staged.path, destination.path) == 0 else {
             throw UsageError.operation("Could not install the Terminal edition.")
         }
         try Data(newDigest.utf8).write(to: marker, options: .atomic)
-        try syncRemotePayload(from: bundled, paths: paths)
         return destination
     }
 
@@ -51,7 +51,7 @@ public enum TerminalInstaller {
         let manager = FileManager.default
         guard manager.fileExists(atPath: source.path) else { return }
         let destination = paths.dataDirectory.appending(path: "RemoteAgent", directoryHint: .isDirectory)
-        let files = ["token_usage.py", "token_usage_agent.py", "portable_accounts.py", "portable_profiles.py", "extended_scan.py", "extended_logs.py", "extended_sqlite.py", "extended_hooks.py", "lmstudio_reader.py", "token-usage-scan"]
+        let files = ["token_usage.py", "token_usage_agent.py", "portable_accounts.py", "portable_profiles.py", "extended_scan.py", "extended_logs.py", "extended_sqlite.py", "extended_hooks.py", "lmstudio_reader.py", "token-usage-scan", "token-usage-native"]
             .filter { manager.fileExists(atPath: source.appending(path: $0).path) }
         if files.allSatisfy({
             manager.contentsEqual(atPath: source.appending(path: $0).path, andPath: destination.appending(path: $0).path)

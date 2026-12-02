@@ -80,6 +80,10 @@ input[type="checkbox"] { accent-color: var(--accent-solid); }
 .brand img { width: 33px; height: 33px; border-radius: 10px; filter: grayscale(1); }
 .brand strong { display: block; font-size: 13px; }
 .brand small { display: block; font-size: 11px; margin-top: 3px; color: var(--muted); }
+.workspace-control { margin: 0 4px 8px; border: 1px solid var(--border); border-radius: 8px; }
+.workspace-control summary { padding: 8px; cursor: pointer; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.workspace-actions { padding: 4px; max-height: 200px; overflow-y: auto; }
+.workspace-actions .nav-button { width: 100%; }
 .nav { overflow: auto; }
 .nav-group { color: var(--muted); font-weight: 600; font-size: 11px; margin: 7px 9px 5px; }
 .nav + .nav { margin-top: 17px; }

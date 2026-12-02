@@ -3,11 +3,13 @@
 from contextlib import closing
 import base64
 import datetime as dt
+from decimal import Decimal
 from hashlib import sha256
 import json
 import os
 from pathlib import Path
 import platform
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -186,6 +188,69 @@ def check_update_manifest(cli):
             raise AssertionError("Accepted an invalid release manifest")
 
 
+def check_openai_context_prices(prices, store):
+    page = """### Standard pricing data
+
+| Model | Short context input | Short context output | Short context cached input | Short context 30m write | Short context 12h write | Long context input | Long context output | Long context cached input | Long context 30m write | Long context 12h write |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| gpt-6.2-sol | $2 | $10 | $0.10 | $2.50 | $5 | $4 | $15 | $0.20 | $5 | $10 |
+| gpt-5.4 (<272K context length) | $2.50 | $15 | $0.25 | - | - | $5 | $22.50 | $0.50 | - | - |
+
+| Model | Input | Output | Cached input |
+| --- | --- | --- | --- |
+| gpt-5.4-mini | $0.75 | $4.50 | $0.075 |
+
+### Batch pricing data
+
+| Model | Input | Output | Cached input |
+| --- | --- | --- | --- |
+| gpt-6.2-sol | $1 | $5 | $0.05 |
+
+Short context: ≤272K input tokens. Long context: >272K input tokens.
+
+Specialized models
+
+### Grouped Pricing Table data
+
+| Category | Model | Input | Output | Cached input | 30m write | 12h write |
+| --- | --- | --- | --- | --- | --- | --- |
+| Healthcare | gpt-6.2-astra-healthcare (short context) | $8 | $40 | $0.40 | $10 | $20 |
+| Healthcare | gpt-6.2-astra-healthcare (long context) | $16 | $60 | $0.80 | $20 | $40 |
+"""
+    amounts = prices.parse_price_tables(page, "openai")
+    assert {(r["model"], r["minimumInput"], r["input"]) for r in amounts} == {
+        ("gpt-6.2-sol", 0, 2), ("gpt-6.2-sol", 272001, 4),
+        ("gpt-5.4", 0, 2.5), ("gpt-5.4", 272001, 5),
+        ("gpt-5.4-mini", 0, 0.75),
+        ("gpt-6.2-astra-healthcare", 0, 8), ("gpt-6.2-astra-healthcare", 272001, 16),
+    }
+    index = prices.PriceIndex({"sources": [{"id": "openai", "rates": amounts}]})
+    tokens = {"input": 272000, "output": 300, "cachedInput": 100000, "cacheWrite": 5000}
+    row = {"provider": "codex", "model": "gpt-6.2-sol", "cacheWriteLong": 1000, "tokens": tokens}
+    assert index.price(row) == Decimal("0.362")
+    assert index.price({**row, "tokens": {**tokens, "input": 272001}}) == Decimal("0.722504")
+
+    source = next(source for source in prices.PRICE_SOURCES if source["id"] == "openai")
+    fallback = """<table><tr><th>Model</th><th>Input</th><th>Output</th><th>Cached input</th></tr>
+<tr><td>gpt-6.2-sol</td><td>$2</td><td>$10</td><td>$0.10</td></tr></table>"""
+
+    def response(body):
+        reply = mock.MagicMock()
+        reply.__enter__.return_value = reply
+        reply.url = source["url"]
+        reply.read.return_value = body.encode()
+        return reply
+
+    with mock.patch.object(prices, "PRICE_SOURCES", [source]), mock.patch.object(
+            prices.request, "urlopen", side_effect=[response(page), OSError(), response(fallback)]) as fetch:
+        full, = prices.refresh_prices(store, prices.REFERENCE)["sources"]
+        cached, = prices.refresh_prices(store, prices.REFERENCE)["sources"]
+    assert [call.args[0].full_url for call in fetch.call_args_list] == [
+        source["url"] + ".md", source["url"] + ".md", source["url"]]
+    assert full["rates"] == amounts
+    assert cached["rates"] == amounts and cached["fetchedAt"] == full["fetchedAt"]
+
+
 def check_live_polling(root, target):
     runtime = target if os.name == "nt" else target / ".token-usage-runtime"
     sys.path.insert(0, str(runtime))
@@ -197,6 +262,7 @@ def check_live_polling(root, target):
 
     # Compare standard tier and discounted prices from two formats that also list alternate rates.
     prices = cli.accounts
+    check_openai_context_prices(prices, cli.Store(root / "pricing-context"))
     page = """## LLM
 | **MiniMax-Example** | $3 | $8 | $1 |
 > [tab] Standard
@@ -382,11 +448,22 @@ def run():
         env["USERPROFILE" if os.name == "nt" else "HOME"] = str(root)
         env["CURSOR_USER_DATA_DIR"] = str(root / "isolated-cursor")
         env.pop("CURSOR_USAGE_COOKIE", None)
+        installer = ROOT / "remote"
+        rust_binary = os.environ.get("TOKEN_USAGE_RUST_BINARY")
+        if rust_binary:
+            installer = root / "package"
+            shutil.copytree(ROOT / "remote", installer, ignore=shutil.ignore_patterns("__pycache__"))
+            os_name = {"Darwin": "macos", "Linux": "linux", "Windows": "windows"}[platform.system()]
+            arch = "x64" if architecture in ("amd64", "x86_64") else "arm64"
+            executable = "token-usage.exe" if os.name == "nt" else "token-usage"
+            binary = installer / "bin" / f"{os_name}-{arch}" / executable
+            binary.parent.mkdir(parents=True)
+            shutil.copyfile(rust_binary, binary)
         if os.name == "nt":
-            invoke(["pwsh", "-NoProfile", "-File", str(ROOT / "remote" / "install.ps1"), str(target)], env)
-            launcher = [str(target / "token-usage.cmd")]
+            invoke(["pwsh", "-NoProfile", "-File", str(installer / "install.ps1"), str(target)], env)
+            launcher = [str(target / ("token-usage.exe" if rust_binary else "token-usage.cmd"))]
         else:
-            invoke(["sh", str(ROOT / "remote" / "install.sh"), str(target)], env)
+            invoke(["sh", str(installer / "install.sh"), str(target)], env)
             launcher = [str(target / "token-usage")]
         with mock.patch.dict(os.environ, env, clear=True):
             check_live_polling(root, target)
@@ -604,7 +681,7 @@ def run():
         dashboard_csv = root / "cursor-usage.csv"
         dashboard_csv.write_text("Date,User,Model,Input (w/ Cache Write),Input (w/o Cache Write),Cache Read,Output Tokens,Total Tokens\n"
                                  '2026-11-28T00:15:00Z,"Example, Person",composer-2.5,2,3,7,5,17\n', encoding="utf-8-sig")
-        assert terminal("import", str(dashboard_csv), "--provider", "cursor").startswith("1 Cursor account")
+        assert terminal("import", str(dashboard_csv), "--provider", "Grok Build").startswith("1 Grok Build account")
         imported = json.loads(terminal("cursor-usage", "--imported", "--json"))["report"]
         assert imported["importedFromCSV"] is True and imported["buckets"][0]["tokens"]["total"] == 17
         assert json.loads(terminal("cursor-usage", "--cached", "--json"))["report"] == dashboard

@@ -17,7 +17,7 @@
   },
   "scripts": {
     "start": "electron .",
-    "pack": "electron-builder --dir --publish never",
+    "pack": "node scripts/package.mjs --dir",
     "dist": "node scripts/package.mjs"
   },
   "devDependencies": {

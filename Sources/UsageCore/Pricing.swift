@@ -50,6 +50,8 @@ public struct OfficialPriceSource: Codable, Equatable, Identifiable, Sendable {
     public var rates: [OfficialRate] = []
     public var fetchedAt: Date?
     public var message: String?
+
+    public var displayName: String { id == "cursor" ? Provider.cursor.name : name }
 }
 
 public struct PricingCatalog: Codable, Equatable, Sendable {
@@ -57,6 +59,21 @@ public struct PricingCatalog: Codable, Equatable, Sendable {
     public private(set) var lastAttemptAt: Date?
 
     public init() {}
+
+    public init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        let cached = try values.decodeIfPresent([OfficialPriceSource].self, forKey: .sources) ?? []
+        sources = PricingFeed.sources.map { configured in
+            guard let entry = cached.first(where: { $0.id == configured.id }) else { return configured }
+            var merged = configured
+            merged.rates = entry.rates
+            merged.fetchedAt = entry.fetchedAt
+            merged.message = entry.message
+            return merged
+        }
+        sources += cached.filter { entry in !PricingFeed.sources.contains { $0.id == entry.id } }
+        lastAttemptAt = try values.decodeIfPresent(Date.self, forKey: .lastAttemptAt)
+    }
 
     public var rates: [OfficialRate] { sources.flatMap(\.rates) }
 
@@ -101,6 +118,9 @@ public struct PricingCatalog: Codable, Equatable, Sendable {
             else if model.hasPrefix("kimi-") || model.hasPrefix("moonshot-") { "moonshot" }
             else if model.hasPrefix("composer-") { "cursor" }
             else if model.hasPrefix("minimax-") { "minimax" }
+            else if model.hasPrefix("deepseek-") { "deepseek" }
+            else if model.hasPrefix("mimo-") { "mimo" }
+            else if model.hasPrefix("muse-") { "muse" }
             else { owner ?? "" }
 
         var owners = [vendor]
@@ -180,10 +200,13 @@ enum PricingFeed {
         source("anthropic", "Anthropic", "https://platform.claude.com/docs/en/about-claude/pricing.md"),
         source("xai", "xAI", "https://docs.x.ai/developers/pricing"),
         source("google", "Google Gemini", "https://aistudio.google.com/docs/pricing.md"),
-        source("cursor", "Cursor", "https://cursor.com/docs/models-and-pricing"),
-        source("zai", "Z.ai", "https://docs.z.ai/guides/overview/pricing"),
+        source("cursor", Provider.cursor.name, "https://docs.grok.com/build/agents-window/models-and-pricing"),
+        source("zai", "GLM · Z.ai", "https://docs.z.ai/guides/overview/pricing"),
         source("minimax", "MiniMax", "https://platform.minimax.io/docs/pricing/overview.md"),
-        source("moonshot", "Moonshot AI", "https://platform.kimi.ai/docs/pricing/chat"),
+        source("moonshot", "Kimi · Moonshot AI", "https://platform.kimi.ai/docs/pricing/chat"),
+        source("deepseek", "DeepSeek", "https://api-docs.deepseek.com/quick_start/pricing/"),
+        source("mimo", "Xiaomi MiMo", "https://mimo.mi.com/docs/en-US/price/pay-as-you-go"),
+        source("muse", "Muse · Meta", "https://dev.meta.ai/docs/pricing-rate-limits"),
     ]
 
     private static func source(_ id: String, _ name: String, _ url: String) -> OfficialPriceSource {
@@ -202,10 +225,13 @@ enum PricingFeed {
     private static func fetch(_ configured: OfficialPriceSource) async -> OfficialPriceSource {
         var source = configured
         do {
-            var request = URLRequest(url: source.url, timeoutInterval: 18)
+            // The official Markdown publishes both Standard context tiers in one table.
+            let url = ["openai", "zai"].contains(source.id) ? source.url.appendingPathExtension("md") : source.url
+            var request = URLRequest(url: url, timeoutInterval: 18)
             request.cachePolicy = .reloadIgnoringLocalCacheData
             request.setValue("Mozilla/5.0", forHTTPHeaderField: "User-Agent")
             request.setValue("en-US,en;q=0.9", forHTTPHeaderField: "Accept-Language")
+            request.setValue(source.id == "mimo" ? "text/markdown" : "text/html,*/*;q=0.8", forHTTPHeaderField: "Accept")
             let (data, response) = try await URLSession.shared.data(for: request)
             guard let http = response as? HTTPURLResponse, http.url?.isHTTPS == true,
                   (200..<300).contains(http.statusCode), data.count <= 12_000_000 else {
@@ -231,6 +257,10 @@ enum PricingParser {
         case "google": google(page, asOf: asOf)
         case "minimax": miniMax(page)
         case "moonshot": moonshot(page)
+        case "zai": glm(page)
+        case "deepseek": deepSeek(page)
+        case "mimo": miMo(page)
+        case "muse": muse(page)
         default: generic(page, vendor: vendor)
         }
         var unique: [String: OfficialRate] = [:]
@@ -350,49 +380,52 @@ enum PricingParser {
         }
     }
 
-    private static func astro(_ value: Any) -> Any {
-        guard let tuple = value as? [Any], tuple.count == 2, let tag = tuple[0] as? Int else { return value }
-        if tag == 1, let array = tuple[1] as? [Any] { return array.map(astro) }
-        if tag == 0, let object = tuple[1] as? [String: Any] { return object.mapValues(astro) }
-        return tuple[1]
-    }
-
     private static func openAI(_ page: String) -> [OfficialRate] {
-        var result: [OfficialRate] = []
-        for attribute in pattern(#"\sprops="([^"]+)""#, on: page) {
-            guard attribute[1].contains("collapsedLatestRowCount") || attribute[1].contains("longContextPrices"),
-                  let encoded = try? JSONSerialization.jsonObject(with: Data(entities(attribute[1]).utf8))
-                    as? [String: Any] else { continue }
-            let props = encoded.mapValues(astro)
-            if props["tier"] as? String == "standard", let rows = props["rows"] as? [[Any]] {
-                result += rows.compactMap { openAIRate($0, specialized: false) }
-            } else if let groups = props["groups"] as? [[String: Any]],
-                      let headings = props["headings"] as? [String], headings.contains("30m write") {
-                for group in groups {
-                    if let rows = group["rows"] as? [[Any]] {
-                        result += rows.compactMap { openAIRate($0, specialized: true) }
-                    }
-                }
+        let sections = page.components(separatedBy: "\n### ")
+        guard let standard = sections.first(where: { $0.hasPrefix("Standard pricing data\n") }),
+              let threshold = pattern(#"(?i)Long context:\s*>\s*([0-9]+)K\s+input tokens"#, on: page).first,
+              let thousands = Int64(threshold[1]), thousands > 0, thousands <= (Int64.max - 1) / 1_000
+        else { return [] }
+        let minimumInput = thousands * 1_000 + 1
+
+        func row(_ line: Substring) -> [String] {
+            line.split(separator: "|", omittingEmptySubsequences: false).dropFirst().dropLast()
+                .map { $0.trimmingCharacters(in: .whitespaces) }
+        }
+
+        let standardRates = standard.split(separator: "\n").filter { $0.hasPrefix("|") }.flatMap { line -> [OfficialRate] in
+            let cells = row(line)
+            switch cells.count {
+            case 4:
+                return openAIRate(cells).map { [$0] } ?? []
+            case 11:
+                let short = openAIRate(Array(cells.prefix(6)))
+                let long = openAIRate([cells[0]] + cells.suffix(5), minimumInput: minimumInput)
+                return [short, long].compactMap { $0 }
+            default:
+                return []
             }
         }
-        // The visible standard table is also readable when the page omits hydration data.
-        if result.isEmpty, let first = tables(page).first {
-            result = first.compactMap { openAIRate($0, specialized: true) }
-        }
-        return result
+        guard standardRates.contains(where: { $0.minimumInput > 0 }) else { return [] }
+
+        let specializedHeading = "| Category | Model | Input | Output | Cached input | 30m write | 12h write |"
+        let specialized = sections.first { $0.hasPrefix("Grouped Pricing Table data\n") && $0.contains(specializedHeading) }
+        let specializedRates = specialized?.split(separator: "\n").filter { $0.hasPrefix("|") }.compactMap { line -> OfficialRate? in
+            let cells = row(line)
+            guard cells.count == 7 else { return nil }
+            let minimum = cells[1].hasSuffix(" (long context)") ? minimumInput : 0
+            return openAIRate(Array(cells.dropFirst()), minimumInput: minimum)
+        } ?? []
+        return standardRates + specializedRates
     }
 
-    private static func openAIRate(_ row: [Any], specialized: Bool) -> OfficialRate? {
-        guard row.count >= 4, let raw = row[0] as? String ?? (row[0] as? [String: Any])?["label"] as? String,
-              let name = raw.split(separator: " ").first,
-              let incoming = price(row[1]), let outgoing = price(row[specialized ? 2 : row.count - 1]) else { return nil }
-        let threshold = pattern(#"\(\s*(?:≥|>=)\s*([0-9]+)K"#, on: raw).first
-            .flatMap { Int64($0[1]) }.map { $0 * 1_000 } ?? 0
+    private static func openAIRate(_ row: [String], minimumInput: Int64 = 0) -> OfficialRate? {
+        guard let name = row[0].split(separator: " ").first,
+              let incoming = price(row[1]), let outgoing = price(row[2]) else { return nil }
         return OfficialRate(
             vendor: "openai", model: modelID(String(name)), input: incoming, output: outgoing,
-            cacheRead: price(row[specialized ? 3 : 2]),
-            cacheWrite: row.count >= 5 ? price(row[specialized ? 4 : 3]) : nil,
-            longCacheWrite: specialized && row.count >= 6 ? price(row[5]) : nil, minimumInput: threshold
+            cacheRead: price(row[3]), cacheWrite: row.count >= 5 ? price(row[4]) : nil,
+            longCacheWrite: row.count >= 6 ? price(row[5]) : nil, minimumInput: minimumInput
         )
     }
 
@@ -477,6 +510,86 @@ enum PricingParser {
                 vendor: "moonshot", model: match[1], input: values[0], output: values[1], cacheRead: values[2],
                 cacheWrite: values.count > 3 ? values[3] : nil, longCacheWrite: values.count > 4 ? values[4] : nil
             )
+        }
+    }
+
+    private static func glm(_ page: String) -> [OfficialRate] {
+        let rows = page.split(whereSeparator: \.isNewline).compactMap { line -> [String]? in
+            let content = line.trimmingCharacters(in: CharacterSet(charactersIn: "> "))
+            guard content.hasPrefix("|") else { return nil }
+            return content.split(separator: "|", omittingEmptySubsequences: true).map { $0.trimmingCharacters(in: .whitespaces) }
+        }
+        let html = tables(page).flatMap { $0 }
+        return (rows + html).compactMap { row in
+            guard row.count == 5, row[0].uppercased().hasPrefix("GLM-"),
+                  let input = dollars(row[1]).first, let output = dollars(row[4]).first else { return nil }
+            let cache = dollars(row[2]).first ?? (row[2] == "-" || row[2] == "\\" ? input : nil)
+            return OfficialRate(vendor: "zai", model: modelID(row[0]), input: input, output: output, cacheRead: cache)
+        }
+    }
+
+    private static func deepSeek(_ page: String) -> [OfficialRate] {
+        guard let rows = tables(page).first(where: { $0.first?.first?.uppercased() == "MODEL" }),
+              let header = rows.first, header.count > 1 else { return [] }
+        let modelIDs = header.dropFirst().map { modelID(String($0.split(separator: " ").first ?? "")) }
+        let version = rows.first { $0.first?.uppercased() == "MODEL VERSION" }
+        var tiers: [[Decimal]] = []
+        var pricing = false
+        for row in rows {
+            if row.first?.uppercased().hasPrefix("PRICING") == true { pricing = true }
+            if pricing, row.contains(where: { $0.uppercased() == "PEAK" }) {
+                let prices = row.suffix(modelIDs.count).compactMap { dollars($0).first }
+                if prices.count == modelIDs.count { tiers.append(prices) }
+            }
+        }
+        guard tiers.count == 3 else { return [] }
+        return modelIDs.enumerated().flatMap { index, name -> [OfficialRate] in
+            guard name.hasPrefix("deepseek-") else { return [] }
+            var names = [name]
+            if let version, version.count == header.count { names.append(modelID(version[index + 1])) }
+            if name == "deepseek-flash", page.contains("deepseek-v4-flash-vision-exp") {
+                names += ["deepseek-v4-flash", "deepseek-v4-flash-vision-exp"]
+            }
+            return names.map { OfficialRate(vendor: "deepseek", model: $0, input: tiers[1][index],
+                                            output: tiers[2][index], cacheRead: tiers[0][index]) }
+        }
+    }
+
+    private static func miMo(_ page: String) -> [OfficialRate] {
+        var rates: [OfficialRate] = []
+        for rows in tables(page) {
+            var isRealtime = false
+            for row in rows {
+                if row.count == 5 { isRealtime = row[0].lowercased().contains("real-time") }
+                guard isRealtime, row.count >= 4,
+                      let read = dollars(row[row.count - 3]).first,
+                      let input = dollars(row[row.count - 2]).first,
+                      let output = dollars(row[row.count - 1]).first else { continue }
+                let models = pattern(#"(?i)\bmimo-v[0-9][a-z0-9.\-]+"#, on: row[row.count - 4])
+                rates += models.map { OfficialRate(vendor: "mimo", model: modelID($0[0]), input: input,
+                                                  output: output, cacheRead: read, cacheWrite: 0) }
+            }
+        }
+        return rates
+    }
+
+    private static func muse(_ page: String) -> [OfficialRate] {
+        pattern(#"(?is)<h3\b[^>]*>.*?</h3>(.*?)(<table\b[^>]*>.*?</table>)"#, on: page).flatMap { section -> [OfficialRate] in
+            let names = pattern(#"\bmuse-(?:wonder|spark|ember)-[0-9.]+(?:-contributor)?"#, on: text(section[1]))
+                .map { $0[0].trimmingCharacters(in: CharacterSet(charactersIn: ".")) }
+            guard !names.isEmpty, let rows = tables(section[2]).first, rows.count == 4,
+                  rows.allSatisfy({ $0.count == 3 }),
+                  rows[1][0] == "Cached input", rows[2][0] == "Input", rows[3][0] == "Output" else { return [] }
+            let threshold = pattern(#"(?i)over\s+([0-9]+)K input tokens"#, on: rows[0][2]).first
+                .flatMap { Int64($0[1]) }.flatMap { $0 < 1_000_000 ? $0 * 1_000 + 1 : nil }
+            return names.flatMap { name -> [OfficialRate] in
+                let columns = threshold == nil ? [name.hasSuffix("-contributor") ? 1 : 2] : [1, 2]
+                return columns.compactMap { column in
+                    guard let input = dollars(rows[2][column]).first, let output = dollars(rows[3][column]).first else { return nil }
+                    return OfficialRate(vendor: "muse", model: name, input: input, output: output,
+                                        cacheRead: dollars(rows[1][column]).first, minimumInput: column == 2 ? threshold ?? 0 : 0)
+                }
+            }
         }
     }
 }

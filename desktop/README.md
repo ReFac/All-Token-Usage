@@ -16,7 +16,7 @@ The installer bundles the collector and its Python runtime. The application uses
 
 ## Build
 
-Build on Windows or Ubuntu using the target architecture (x64 or ARM64). Install Node.js 22.12 or later and Python 3.14 for that architecture, then run these commands from the repository root.
+Build on Windows or Ubuntu using the target architecture (x64 or ARM64). Install Node.js 22.12 or later, Python 3.14, and stable Rust for that architecture, then run these commands from the repository root.
 
 ```sh
 python -m pip install pyinstaller==6.22.3

@@ -99,7 +99,7 @@ public enum ClaudeSwitchPreference: String, CaseIterable, Codable, Sendable, Ide
 
 public struct MenuBarPreferences: Codable, Equatable, Sendable {
     private enum CodingKeys: String, CodingKey {
-        case visibleProviders, customOrder, showPlanQuota, showMultipleAccountLabels, menuTab, tokenTrend,
+        case visibleProviders, customOrder, showPlanQuota, showStatusQuota, showMultipleAccountLabels, showLiveSpeed, menuTab, tokenTrend,
              tokenDisplay, tokenHost, label, density, measure, order
         case savedQuotaWindowPreference = "quotaWindowPreference"
     }
@@ -107,7 +107,9 @@ public struct MenuBarPreferences: Codable, Equatable, Sendable {
     public var visibleProviders: [Provider]?
     public var customOrder: [Provider]?
     private var showPlanQuota: Bool?
+    private var showStatusQuota: Bool?
     private var showMultipleAccountLabels: Bool?
+    private var showLiveSpeed: Bool?
     private var menuTab: MenuBarTab?
     private var tokenTrend: MenuTokenTrendRange?
     private var tokenDisplay: MenuTokenSections?
@@ -119,11 +121,24 @@ public struct MenuBarPreferences: Codable, Equatable, Sendable {
     }
     public var showsPlanQuota: Bool {
         get { showPlanQuota ?? true }
-        set { showPlanQuota = newValue }
+        set {
+            // Older settings used this key for both surfaces. Keep the old
+            // menu bar value before changing the popover preference.
+            if newValue != showsPlanQuota && showStatusQuota == nil { showStatusQuota = showsStatusQuota }
+            showPlanQuota = newValue
+        }
+    }
+    public var showsStatusQuota: Bool {
+        get { showStatusQuota ?? showsPlanQuota }
+        set { showStatusQuota = newValue }
     }
     public var showsMultipleAccountLabels: Bool {
         get { showMultipleAccountLabels ?? false }
         set { showMultipleAccountLabels = newValue }
+    }
+    public var showsLiveSpeed: Bool {
+        get { showLiveSpeed ?? false }
+        set { showLiveSpeed = newValue ? true : nil }
     }
     public var label: MenuBarLabelStyle = .quota
     public var density: MenuBarDensity = .compact
@@ -237,11 +252,14 @@ public struct AppSettings: Codable, Equatable, Sendable {
     public var dashboardFilters: DashboardFilters?
     public var claudeSwitchPreference: ClaudeSwitchPreference?
     public var polling: [String: PollingSettings] = [:]
+    public var liveSpeedSeconds: Int?
+    public var liveSpeedInterval: Int { liveSpeedSeconds ?? LiveOutputSpeed.defaultInterval }
     public var sourceOptions: [String: SourcePreference]?
     public var codexAccountAliases: [String: String]?
     public var quotaAccountAliases: [String: [String: String]]?
     public var hostViewOrigins: [String: UsageOrigin]?
     public var quotaAccountHostPreferences: [String: UsageOrigin]?
+    public var hostCLISwitches: [String: HostCLISwitches]?
     public var modelUsageColumns: [String]?
     public var remoteHosts: [RemoteHost] = []
 
@@ -320,6 +338,9 @@ public struct AppSettings: Codable, Equatable, Sendable {
     }
 
     func validate() throws {
+        if let liveSpeedSeconds, !LiveOutputSpeed.allowedIntervals.contains(liveSpeedSeconds) {
+            throw UsageError.invalidData("Enter 0.25–1 minute for live output updates.")
+        }
         for option in (sourceOptions ?? [:]).values {
             if let path = option.path { _ = try Self.validSourcePath(path) }
         }

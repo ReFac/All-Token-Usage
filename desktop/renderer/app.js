@@ -1,7 +1,7 @@
 import { renderAnalytics } from './analytics.js'
 import { renderManagement } from './management.js'
 import { renderTray } from './tray.js'
-import { button, element as e, empty, timeLabel } from './dom.js'
+import { button, element as e, empty, picker, timeLabel } from './dom.js'
 
 const desktop = window.desktop
 const main = document.querySelector('#content')
@@ -9,14 +9,15 @@ const sidebar = document.querySelector('#sidebar')
 const modal = document.querySelector('#modal')
 const toast = document.querySelector('#toast')
 const tray = new URLSearchParams(location.search).get('surface') === 'tray'
-const analytics = new Set(['overview', 'conversations', 'models'])
+const analytics = new Set(['overview', 'conversations', 'models', 'outputSpeed'])
 const management = new Set(['sources', 'accounts', 'settings', 'remote', 'pricing'])
 const validPages = new Set([...analytics, ...management])
 const storageKey = 'all-token-usage-desktop-ui' + (tray ? '-tray' : '')
 const status = document.documentElement.dataset
 const state = {
   page: 'overview', filters: { origin: 'all', period: 'all' }, ui: {}, system: { version: '1.6.8' },
-  settings: {}, data: null, trayData: null, syncing: false, dark: false
+  settings: {}, data: null, trayData: null, syncing: false, dark: false,
+  workspaces: [], activeWorkspace: null
 }
 
 let localFiltersRestored = false
@@ -25,6 +26,10 @@ function saved() {
     const value = JSON.parse(localStorage.getItem(storageKey)) || {}
     if (validPages.has(value.page)) state.page = value.page
     if (value.ui && typeof value.ui === 'object') state.ui = value.ui
+    if (Array.isArray(value.workspaces)) {
+      state.workspaces = value.workspaces.filter(item => item?.id && typeof item.name === 'string' && item.filters)
+      if (state.workspaces.some(item => item.id === value.activeWorkspace)) state.activeWorkspace = value.activeWorkspace
+    }
     if (value.filters && typeof value.filters === 'object' &&
         ['all', 'today', 'week', 'month', 'custom'].includes(value.filters.period) &&
         (value.filters.period !== 'custom' ||
@@ -41,6 +46,7 @@ const sourceIcons = {
   conversations: 'M20 4H4v12h5l4 4v-4h7zM8 8h8m-8 4h5',
   models: 'M7 7h10v10H7zM9 2v5m6-5v5m-6 10v5m6-5v5M2 9h5m-5 6h5m10-6h5m-5 6h5',
   sources: 'M4 5h16v5H4zM4 14h16v5H4zM7 7.5h1m-1 9h1',
+  outputSpeed: 'M3 16a9 9 0 0 1 18 0M12 16l4-6M6 16h1m10 0h1M12 7v1',
   accounts: 'M12 13a4 4 0 1 0 0-8 4 4 0 0 0 0 8zM4 21c0-3 4-5 8-5s8 2 8 5',
   remote: 'M3 5h18v11H3zM8 20h8m-4-4v4M7 9l2 2-2 2m4 0h5',
   pricing: 'M18 7H9a3 3 0 0 0 0 6h6a3 3 0 0 1 0 6H6m6-16v18',
@@ -75,7 +81,8 @@ function prefsEffect() {
 }
 
 function save() {
-  localStorage.setItem(storageKey, JSON.stringify({ page: state.page, filters: state.filters, ui: state.ui }))
+  localStorage.setItem(storageKey, JSON.stringify({ page: state.page, filters: state.filters, ui: state.ui,
+    workspaces: state.workspaces, activeWorkspace: state.activeWorkspace }))
 }
 
 let toastTimer
@@ -113,7 +120,10 @@ const hostReadAt = new Map()
 let hostReadTimer
 let dialogWaiting = false
 function needsHostViews() { return tray || ['sources', 'accounts', 'settings'].includes(state.page) }
-function snapshotContent() { return !tray && analytics.has(state.page) ? 'analytics' : 'management' }
+function snapshotContent() {
+  if (tray || !analytics.has(state.page)) return 'management'
+  return state.page === 'outputSpeed' ? 'speed' : 'analytics'
+}
 function scheduleReload(delay = 220) {
   clearTimeout(reloadTimer)
   reloadTimer = setTimeout(() => {
@@ -177,16 +187,82 @@ async function transfer(action, provider) {
   return result
 }
 
+function useWorkspace(workspace) {
+  state.activeWorkspace = workspace.id
+  state.filters = { ...workspace.filters }
+  if (!analytics.has(state.page)) state.page = 'overview'
+  main.scrollTop = 0
+  update({ filters: state.filters, ui: { selectedProject: null, selectedConversation: null,
+    conversationSearch: '', conversationOffset: 0 } }, false)
+}
+
+async function editWorkspace(existing) {
+  const filters = { ...state.filters }
+  const projects = (state.data?.workspaceProjects || []).slice()
+  if (filters.project != null) {
+    const origin = (filters.projectOrigin || '').replace(/^remote:/, '')
+    const host = origin === 'local' ? '' : origin
+    if (!projects.some(item => item.path === filters.project && item.origin === host)) {
+      projects.push({ path: filters.project, origin: host })
+    }
+  }
+  const activeProject = filters.project == null
+    ? projects.findIndex(item => item.path === state.ui.selectedProject)
+    : projects.findIndex(item => item.path === filters.project &&
+      (item.origin ? 'remote:' + item.origin : 'local') === filters.projectOrigin)
+  const nameLabel = t('Workspace name', '工作区名称')
+  const projectLabel = t('Project', '项目')
+  const name = e('input', { value: existing?.name || '', required: true, maxlength: 80, 'aria-label': nameLabel })
+  const project = picker(projectLabel, String(activeProject), [[ '-1', t('All projects', '所有项目') ],
+    ...projects.map((row, index) => [String(index), row.path + ' · ' + (row.origin || t('This computer', '本机'))])])
+  name.addEventListener('input', () => name.setCustomValidity(name.value.trim() ? '' : t('Enter a workspace name.', '请输入工作区名称。')))
+  const values = await showForm(t('Save workspace', '保存工作区'),
+    [e('label', { class: 'stack' }, nameLabel, name), e('label', { class: 'stack' }, projectLabel, project)], () => {
+      const selected = projects[Number(project.value)]
+      return { id: existing?.id || crypto.randomUUID(), name: name.value.trim(),
+        filters: { ...filters, project: selected?.path ?? null,
+          projectOrigin: selected ? selected.origin ? 'remote:' + selected.origin : 'local' : null } }
+    })
+  if (!values?.name) return
+  state.workspaces = [...state.workspaces.filter(item => item.id !== values.id), values]
+  useWorkspace(values)
+}
+
+function workspaceControl() {
+  const active = state.workspaces.find(item => item.id === state.activeWorkspace)
+  return e('details', { class: 'workspace-control' },
+    e('summary', {}, active?.name || t('Workspaces', '工作区')),
+    e('div', { class: 'workspace-actions' },
+      ...state.workspaces.map(item => button(item.name, () => useWorkspace(item), 'nav-button',
+        { 'aria-current': item.id === state.activeWorkspace ? 'true' : undefined })),
+      button(t('Save current view…', '保存当前视图…'), () => editWorkspace().catch(error), 'nav-button',
+        { disabled: !analytics.has(state.page) }),
+      active && button(t('Update workspace…', '更新工作区…'), () => editWorkspace(active).catch(error), 'nav-button',
+        { disabled: !analytics.has(state.page) }),
+      active && button(t('Delete workspace…', '删除工作区…'), async () => {
+        if (!await confirm(t('Delete this workspace?', '删除此工作区？'), active.name, t('Delete', '删除'))) return
+        state.workspaces = state.workspaces.filter(item => item.id !== active.id)
+        state.activeWorkspace = null
+        save()
+        render()
+      }, 'nav-button'),
+      state.filters.project != null && button(t('Clear project filter', '清除项目筛选'), () =>
+        update({ filters: { project: null, projectOrigin: null }, ui: { selectedProject: null, selectedConversation: null } }, true),
+      'nav-button')))
+}
+
 function renderSidebar() {
   if (tray) return
   const groups = [
-    [t('Usage', '用量'), [['overview', t('Overview', '概览')], ['conversations', t('Conversations', '对话')], ['models', t('Models', '模型')]]],
+    [t('Usage', '用量'), [['overview', t('Overview', '概览')], ['conversations', t('Conversations', '对话')],
+      ['models', t('Models', '模型')], ['outputSpeed', t('Output token speed', '输出 Token 速度')]]],
     [t('Manage', '管理'), [['sources', t('Data sources', '数据源')], ['accounts', t('Accounts', '账户')], ['remote', t('Remote hosts', '远程主机')],
       ['pricing', t('Pricing', '价格')], ['settings', t('Settings', '设置')]]]
   ]
   sidebar.replaceChildren(
     e('div', { class: 'brand' }, e('img', { src: state.settings.appIcon === 'dark' ? './assets/icon.png' : './assets/icon-light.png', alt: '' }),
       e('div', {}, e('strong', {}, 'All Token Usage'), e('small', {}, t('CLI activity', 'CLI 活动')))),
+    workspaceControl(),
     ...groups.map(([label, entries]) => e('nav', { class: 'nav', 'aria-label': label },
       e('div', { class: 'nav-group' }, label), entries.map(([name, title]) => e('button', {
         type: 'button', class: 'nav-button', 'data-navigation': name, 'aria-current': state.page === name ? 'page' : undefined,

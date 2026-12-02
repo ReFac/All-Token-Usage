@@ -21,6 +21,7 @@ import re
 import shutil
 import sqlite3
 import subprocess
+import tempfile
 import threading
 import time
 from urllib import error, parse, request
@@ -76,7 +77,7 @@ def account_identity_key(login=None, account_id=None):
     return sha256(identity.encode("utf-8")).hexdigest()
 
 
-def hosted_token_claims(value):
+def hosted_token_claims(value, *, allow_expired=False):
     token = secret(value)
     if not token or not re.fullmatch(r"[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+", token):
         return {}
@@ -86,13 +87,26 @@ def hosted_token_claims(value):
     except (ValueError, UnicodeError, binascii.Error):
         return {}
     expiry = number(claims.get("exp"))
-    return {} if expiry is not None and expiry <= time.time() else claims
+    return {} if not allow_expired and expiry is not None and expiry <= time.time() else claims
 
 
 def hosted_account_identity(provider, env):
     if env.get("TOKEN_USAGE_PROFILE_AUTHENTICATION") not in (None, "", "native"):
         return None, None
     home = Path(env.get("USERPROFILE" if os.name == "nt" else "HOME") or Path.home())
+    if provider == "antigravity":
+        if env.get("AGY_ADC_AUTH", "").lower() in ("1", "true"):
+            return None, None
+        folder = Path(env.get("ANTIGRAVITY_CLI_DIR") or home / ".gemini" / "antigravity-cli").expanduser()
+        auth = optional_object(folder / "oauth_creds.json")
+        if not (secret(auth.get("access_token")) or secret(auth.get("refresh_token"))):
+            return None, None
+        claims = hosted_token_claims(auth.get("id_token"), allow_expired=True)
+        if claims.get("iss") not in ("accounts.google.com", "https://accounts.google.com"):
+            return None, None
+        email = secret(claims.get("email")) if claims.get("email_verified") is True else None
+        label = email[0] + "•••@•••" if email and email[0].isalnum() else None
+        return account_identity_key(email, claims.get("sub")), label
     if provider == "claude":
         folder = Path(env.get("CLAUDE_CONFIG_DIR") or home / ".claude").expanduser()
         identity = obj(optional_object(folder / ".claude.json").get("oauthAccount"))
@@ -318,19 +332,38 @@ def codex(executable, environment):
     return list(windows.values()), account.get("planType") or legacy.get("planType")
 
 
+def antigravity_identity(log):
+    line = next((item for item in reversed(log.splitlines()) if "] applyAuthResult:" in item), "")
+    found = re.search(r"\] applyAuthResult: email=([A-Za-z0-9._+%-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}), authMethod=consumer, quotaProject=\s*$", line)
+    return account_identity_key(found[1]) if found else None
+
+
 def antigravity(executable, environment):
     if not executable:
         return [], None
+    identity = None
+    with tempfile.TemporaryDirectory(prefix="antigravity-quota-") as root:
+        log = Path(root) / "quota.log"
+        try:
+            output = command(executable, ("-p", "/usage", "--log-file", str(log)), environment)
+        except subprocess.CalledProcessError:
+            output = command(executable, ("-p", "/usage"), environment)
+        try:
+            if log.stat().st_size <= 250_000:
+                identity = antigravity_identity(log.read_text(encoding="utf-8", errors="replace"))
+        except OSError:
+            pass
     values = []
     labels = {"Five Hour Limit Remaining": ("Five-hour limit", 300), "Weekly Limit Remaining": ("Weekly limit", 10080)}
-    for line in command(executable, ("-p", "/usage"), environment).splitlines():
+    for line in output.splitlines():
         fields = [item.strip() for item in line.split("\t")]
         if len(fields) >= 3 and fields[1] in labels and fields[2].endswith("%"):
             name, minutes = labels[fields[1]]
             remaining = number(fields[2][:-1])
             if remaining is not None and 0 <= remaining <= 100:
                 values.append(window(f"{fields[0]} · {name}", 100 - remaining, fields[3] if len(fields) > 3 else None, minutes))
-    return present(values), None
+    windows = present(values)
+    return windows, identity if windows else None
 
 
 def cursor_cookie(env):
@@ -906,12 +939,13 @@ def probe(provider, title, store, env=None, *, cursor_credentials=None):
     env = os.environ if env is None else env
     executable = find_executable(provider, env)
     lookup = {
-        "codex": lambda: codex(executable, env), "antigravity": lambda: antigravity(executable, env),
+        "codex": lambda: codex(executable, env),
         "cursor": lambda: cursor(env), "opencode": lambda: opencode(env),
         "zcode": lambda: zcode(env), "minimax": lambda: minimax(env),
         "grok": lambda: grok(executable, env), "devin": lambda: ([], None),
     }
     message = None
+    identity = None
     try:
         method = env.get("TOKEN_USAGE_PROFILE_AUTHENTICATION")
         if (method == "apiKey" and provider in ("codex", "claude", "grok", "cursor")
@@ -922,6 +956,9 @@ def probe(provider, title, store, env=None, *, cursor_credentials=None):
             windows, plan, message = kimi(env)
         elif provider == "claude":
             windows, plan, message = claude(env, store)
+        elif provider == "antigravity":
+            windows, identity = antigravity(executable, env)
+            plan = None
         elif provider == "cursor":
             cookie, _, message = cursor_credentials or cursor_usage_credentials(env)
             windows, plan = cursor(env, cookie) if cookie else ([], None)
@@ -934,6 +971,8 @@ def probe(provider, title, store, env=None, *, cursor_credentials=None):
               "checkedAt": (dt.datetime.now(dt.timezone.utc) - REFERENCE).total_seconds()}
     if isinstance(plan, str) and plan:
         result["planName"] = plan
+    if identity:
+        result["hostIdentityKey"] = identity
     if message:
         result["message"] = message
     elif not windows:
@@ -946,11 +985,19 @@ PRICE_SOURCES = [
     {"id": "anthropic", "name": "Anthropic", "url": "https://platform.claude.com/docs/en/about-claude/pricing.md"},
     {"id": "xai", "name": "xAI", "url": "https://docs.x.ai/developers/pricing"},
     {"id": "google", "name": "Google Gemini", "url": "https://aistudio.google.com/docs/pricing.md"},
-    {"id": "cursor", "name": "Cursor", "url": "https://cursor.com/docs/models-and-pricing"},
-    {"id": "zai", "name": "Z.ai", "url": "https://docs.z.ai/guides/overview/pricing"},
+    {"id": "cursor", "name": "Grok Build", "url": "https://docs.grok.com/build/agents-window/models-and-pricing"},
+    {"id": "zai", "name": "GLM · Z.ai", "url": "https://docs.z.ai/guides/overview/pricing"},
     {"id": "minimax", "name": "MiniMax", "url": "https://platform.minimax.io/docs/pricing/overview.md"},
-    {"id": "moonshot", "name": "Moonshot AI", "url": "https://platform.kimi.ai/docs/pricing/chat"},
+    {"id": "moonshot", "name": "Kimi · Moonshot AI", "url": "https://platform.kimi.ai/docs/pricing/chat"},
+    {"id": "deepseek", "name": "DeepSeek", "url": "https://api-docs.deepseek.com/quick_start/pricing/"},
+    {"id": "mimo", "name": "Xiaomi MiMo", "url": "https://mimo.mi.com/docs/en-US/price/pay-as-you-go"},
+    {"id": "muse", "name": "Muse · Meta", "url": "https://dev.meta.ai/docs/pricing-rate-limits"},
 ]
+
+
+def pricing_sources(catalog):
+    cached = {entry["id"]: entry for entry in catalog.get("sources", []) if "id" in entry}
+    return [{**cached.get(source["id"], {}), **source} for source in PRICE_SOURCES]
 
 
 class PriceTables(HTMLParser):
@@ -1071,6 +1118,37 @@ def specialized_rates(text, vendor, tables):
                     add(label[1], *(amount[-1] for amount in amounts),
                         minimum=(int(boundary[1]) * 1000 + 1) if boundary else 0)
     elif vendor == "openai":
+        # The official Markdown lists the Standard long-context rates alongside the short rates.
+        standard = re.search(r"^### Standard pricing data[ \t]*$\n(.*?)(?=^### |\Z)", text, re.M | re.S)
+        boundary = re.search(r"Long context:\s*(>=|≥|>)\s*(\d+)K\s+input tokens", text, re.I)
+        if standard and boundary:
+            minimum = int(boundary[2]) * 1000 + (boundary[1] == ">")
+            fields = ["input", "output", "cached input", "30m write", "12h write"]
+            base_headings = ["model", *fields[:3]]
+            tiered_headings = ["model", *(f"{context} context {field}"
+                                          for context in ("short", "long") for field in fields)]
+            for header, *rows in markdown_tables(standard[1]):
+                headings = [cell.lower() for cell in header]
+                if headings not in (base_headings, tiered_headings):
+                    continue
+                for row in rows:
+                    if len(row) != len(headings) or not row[0]:
+                        continue
+                    name = row[0].split()[0]
+                    add(name, *(first_price(cell) for cell in row[1:6]))
+                    if headings == tiered_headings:
+                        add(name, *(first_price(cell) for cell in row[6:]), minimum=minimum)
+            if rates:
+                specialized = re.search(r"^Specialized models[ \t]*$\n(.*)", text, re.M | re.S)
+                grouped_tables = markdown_tables(specialized[1]) if specialized else []
+                headings = ["category", "model", *fields]
+                table = next((table for table in grouped_tables if [cell.lower() for cell in table[0]] == headings), [])
+                for row in table[1:]:
+                    if len(row) == len(headings) and row[1]:
+                        threshold = minimum if row[1].endswith(" (long context)") else 0
+                        add(row[1].split()[0], *(first_price(cell) for cell in row[2:]), minimum=threshold)
+                return list(rates.values())
+
         def astro(value):
             if not isinstance(value, list) or len(value) != 2 or type(value[0]) is not int:
                 return value
@@ -1147,12 +1225,81 @@ def specialized_rates(text, vendor, tables):
     return list(rates.values())
 
 
+def extra_token_rates(page, vendor, tables):
+    def rate(name, read, inp, out, minimum=0, write=None):
+        return {"vendor": vendor, "model": model_id(name), "input": inp, "output": out, "minimumInput": minimum,
+                **({"cacheRead": read} if read is not None else {}),
+                **({"cacheWrite": write} if write is not None else {})}
+
+    def usd(value):
+        match = re.search(r"\$([0-9]+(?:\.[0-9]+)?)", value)
+        return float(match[1]) if match else 0.0 if value.casefold() == "free" else None
+
+    if vendor == "zai":
+        markdown = (line.strip("> ").strip("|").split("|") for line in page.splitlines()
+                    if line.strip("> ").startswith("|"))
+        for row in [*(row for table in tables for row in table), *markdown]:
+            if len(row) != 5:
+                continue
+            name, input_value, cached, _, output_value = (cell.strip() for cell in row)
+            inp, read, out = map(usd, (input_value, cached, output_value))
+            if name.upper().startswith("GLM-") and inp is not None and out is not None:
+                yield rate(name, inp if cached in ("-", "\\") else read, inp, out)
+    elif vendor == "deepseek":
+        rows = next((table for table in tables if table and table[0][0].upper() == "MODEL"), None)
+        if rows is None:
+            return
+        names = [cell.split()[0] for cell in rows[0][1:]]
+        versions = next((row[1:] for row in rows if row[0].upper() == "MODEL VERSION"), [])
+        tiers = [[usd(cell) for cell in row[-len(names):]] for row in rows if "PEAK" in row] if names else []
+        if len(tiers) != 3 or any(None in tier for tier in tiers):
+            return
+        for index, name in enumerate(names):
+            aliases = [name, *versions[index:index + 1]]
+            if name == "deepseek-flash" and "deepseek-v4-flash-vision-exp" in page:
+                aliases += ["deepseek-v4-flash", "deepseek-v4-flash-vision-exp"]
+            for model in aliases:
+                if model.lower().startswith("deepseek-"):
+                    yield rate(model, *(tier[index] for tier in tiers))
+    elif vendor == "mimo":
+        for table in tables:
+            realtime = False
+            for row in table:
+                if len(row) == 5:
+                    realtime = "real-time" in row[0].lower()
+                if realtime and len(row) >= 4:
+                    read, inp, out = map(usd, row[-3:])
+                    if None not in (read, inp, out):
+                        for name in re.findall(r"\bmimo-v[0-9][a-z0-9.\-]+", row[-4], re.I):
+                            yield rate(name, read, inp, out, write=0)
+    elif vendor == "muse":
+        for names_text, table in re.findall(r"<h3\b[^>]*>.*?</h3>(.*?)(<table\b[^>]*>.*?</table>)", page, re.I | re.S):
+            names = re.findall(r"\bmuse-(?:wonder|spark|ember)-[0-9.]+(?:-contributor)?", re.sub(r"<[^>]+>", " ", names_text))
+            parsed = PriceTables()
+            parsed.feed(table)
+            rows = parsed.tables[0] if parsed.tables else []
+            if len(rows) != 4 or any(len(row) != 3 for row in rows) or [row[0] for row in rows[1:]] != ["Cached input", "Input", "Output"]:
+                continue
+            threshold = re.search(r"over\s+([0-9]+)K input tokens", rows[0][2], re.I)
+            for raw in names:
+                name = raw.rstrip(".")
+                for column in (1, 2) if threshold else (1 if name.endswith("-contributor") else 2,):
+                    read, inp, out = (usd(row[column]) for row in rows[1:])
+                    if inp is not None and out is not None:
+                        yield rate(name, read, inp, out, int(threshold[1]) * 1000 + 1 if column == 2 and threshold else 0)
+
+
 def parse_price_tables(text, vendor):
     html = PriceTables()
     html.feed(text)
+    if vendor in ("deepseek", "zai", "mimo", "muse"):
+        rates = {}
+        for price in extra_token_rates(text, vendor, html.tables):
+            rates.setdefault((price["model"], price["minimumInput"]), price)
+        return list(rates.values())
     if vendor in ("openai", "anthropic", "xai", "google", "moonshot", "minimax"):
         standard = specialized_rates(text, vendor, html.tables)
-        if standard or vendor == "minimax":
+        if standard or vendor == "minimax" or (vendor == "openai" and not html.tables):
             return standard
     rates = {}
     for table in [*html.tables, *markdown_tables(text)]:
@@ -1201,20 +1348,23 @@ def refresh_prices(store, reference):
 
     def fetch(source):
         result = dict(source)
-        try:
-            req = request.Request(source["url"], headers={"User-Agent": "Mozilla/5.0"})
-            with request.urlopen(req, timeout=14) as response:
-                if not response.url.startswith("https://"):
-                    raise ValueError("Untrusted scheme")
-                text = response.read(6_000_000).decode("utf-8", errors="replace")
-            rates = parse_price_tables(text, source["id"])
-            if rates:
-                result["rates"] = rates
-                result["fetchedAt"] = now
-            else:
+        url = source["url"]
+        urls = (url + ".md", url) if source["id"] in ("openai", "zai") else (url,)
+        for url in urls:
+            try:
+                accept = "text/markdown" if source["id"] == "mimo" else "text/html,*/*;q=0.8"
+                req = request.Request(url, headers={"User-Agent": "Mozilla/5.0", "Accept": accept,
+                                                    "Accept-Language": "en-US,en;q=0.9"})
+                with request.urlopen(req, timeout=14) as response:
+                    if not response.url.startswith("https://"):
+                        raise ValueError("Untrusted scheme")
+                    text = response.read(6_000_000).decode("utf-8", errors="replace")
+                rates = parse_price_tables(text, source["id"])
+                if rates:
+                    return {**source, "rates": rates, "fetchedAt": now}
                 result["message"] = "The official page did not expose recognized model rate tables."
-        except (OSError, ValueError):
-            result["message"] = "Could not retrieve the official pricing page."
+            except (OSError, ValueError):
+                result["message"] = "Could not retrieve the official pricing page."
         return result
 
     with ThreadPoolExecutor(max_workers=len(PRICE_SOURCES)) as pool:
@@ -1224,6 +1374,11 @@ def refresh_prices(store, reference):
         merged = {source["id"]: source for source in data.get("sources", [])}
         for entry in entries:
             prior = merged.get(entry["id"], {})
+            if (entry["id"] == "openai" and "rates" in entry
+                    and not any(rate.get("minimumInput", 0) > 0 for rate in entry["rates"])
+                    and any(rate.get("minimumInput", 0) > 0 for rate in prior.get("rates", []))):
+                # Keep the last full catalog if a fallback only supplies the short-context rates.
+                entry = {**prior, "message": "Could not refresh the official long-context rates."}
             if "rates" not in entry:
                 entry["rates"] = prior.get("rates", [])
                 if "fetchedAt" in prior:
@@ -1241,7 +1396,8 @@ def price_candidates(provider, name, vendor):
     base = re.sub(r"-(?:20\d{2}-\d{2}-\d{2}|20\d{6}|latest)$", "", model)
     for prefix, vendor_id in (("claude-", "anthropic"), ("gpt-", "openai"), ("grok-", "xai"),
                               ("gemini-", "google"), ("glm-", "zai"), ("kimi-", "moonshot"), ("moonshot-", "moonshot"),
-                              ("minimax-", "minimax"), ("composer-", "cursor")):
+                              ("minimax-", "minimax"), ("composer-", "cursor"), ("deepseek-", "deepseek"),
+                              ("mimo-", "mimo"), ("muse-", "muse")):
         if model.startswith(prefix):
             vendor = vendor_id
             break

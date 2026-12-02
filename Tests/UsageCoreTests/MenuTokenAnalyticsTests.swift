@@ -214,6 +214,11 @@ import Testing
     #expect(QuotaMenuData.rows(for: .cursor, snapshot: snapshot, settings: settings).count == 1)
     settings.menuBar.showsPlanQuota = false
     #expect(QuotaMenuData.groups(snapshot: snapshot, settings: settings, now: now).isEmpty)
+    #expect(QuotaMenuData.statusGroups(snapshot: snapshot, settings: settings, now: now).map(\.id) == [.codex])
+    settings.menuBar.showsPlanQuota = true
+    settings.menuBar.showsStatusQuota = false
+    #expect(QuotaMenuData.groups(snapshot: snapshot, settings: settings, now: now).map(\.id) == [.codex])
+    #expect(QuotaMenuData.statusGroups(snapshot: snapshot, settings: settings, now: now).isEmpty)
 }
 
 @Test func quotaAccountAliasTracksProfileAndMergesIndependentChanges() async throws {
@@ -233,7 +238,7 @@ import Testing
     _ = try store.mutate("profile-api-keys.json", default: [String: String]()) { $0[named.id] = "fixture-key-a" }
     snapshot = try await engine.load()
     #expect(snapshot.accountIdentities[.cursor]?.map(\.id) == [named.id])
-    #expect(snapshot.accountTitle(for: .cursor, profileID: named.id, settings: .init(), language: .english) == "Cursor")
+    #expect(snapshot.accountTitle(for: .cursor, profileID: named.id, settings: .init(), language: .english) == "Grok Build")
 
     _ = try store.mutate("profile-api-keys.json", default: [String: String]()) { $0[other.id] = "fixture-key-b" }
     // The account reader labels a cached quota only when its owner matches the selected profile.

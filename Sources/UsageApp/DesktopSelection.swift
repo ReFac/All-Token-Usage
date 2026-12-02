@@ -18,6 +18,9 @@ struct DesktopSelection: Codable, Equatable {
     var expandedModelRows: Set<ModelTableRowKey>?
     var showAllSources: Bool?
     var importProvider: Provider?
+    var workspaces: [DashboardWorkspace]?
+    var activeWorkspaceID: UUID?
+    var workspaceProject: HistoryProjectKey?
 
     static func load(at paths: AppPaths) -> Self {
         let url = paths.dataDirectory.appending(path: "desktop-selection.json")
@@ -35,6 +38,14 @@ struct DesktopSelection: Codable, Equatable {
         try JSONEncoder().encode(self).write(to: url, options: .atomic)
         try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
     }
+}
+
+struct DashboardWorkspace: Codable, Equatable, Identifiable {
+    var id = UUID()
+    var name: String
+    var filters: DashboardFilters
+    var provider: Provider?
+    var project: HistoryProjectKey?
 }
 
 struct DailyUsagePreferences: Codable, Equatable {

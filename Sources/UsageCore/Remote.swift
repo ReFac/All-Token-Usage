@@ -20,8 +20,31 @@ struct RemoteHostUpdate: Sendable {
 }
 
 enum RemoteUsage {
+    static func setPolling(
+        _ host: RemoteHost, provider: Provider?, changes: [(PollingKind, Int?)], sshConfig: String?
+    ) async throws -> RemoteHostSettings {
+        let remote = try RemoteHost(destination: host.destination)
+        let configuration = try Self.configuration(sshConfig)
+        let runner: RemoteCommand
+        if let payload = RemotePayload.load() {
+            runner = try await prepare(host: remote, configuration: configuration, payload: payload)
+        } else {
+            runner = RemoteCommand(prefix: ["token-usage-agent"])
+        }
+        let fields = changes.flatMap { kind, seconds in
+            [kind == .usage ? "--usage-seconds" : "--quota-seconds", seconds.map(String.init) ?? "off"]
+        }
+        let response = try await connect(host: remote, configuration: configuration,
+                                         command: runner.prefix + ["metadata", "--polling-provider", provider?.rawValue ?? "all"] + fields,
+                                         timeout: 40)
+        guard response.status == 0 else {
+            throw UsageError.operation("The remote collector could not save the polling intervals.")
+        }
+        return try JSONDecoder().decode(RemoteHostSettings.self, from: response.output)
+    }
+
     static func fetch(
-        _ host: RemoteHost, providers: [Provider], readMetadata: Bool, sshConfig: String?
+        _ host: RemoteHost, providers: [Provider], readMetadata: Bool, sshConfig: String?, forceQuota: String? = nil
     ) async -> RemoteHostUpdate {
         do {
             // Revalidate a destination read from disk before passing it as a process argument.
@@ -37,7 +60,7 @@ enum RemoteUsage {
                 try await connect(host: remote, configuration: configuration, command: command, timeout: 90)
             }
             async let scans = readings(host: remote.destination, providers: providers, runner: runner, transport: transport)
-            async let metadata = readMetadata ? fetchMetadata(runner: runner, transport: transport) : nil
+            async let metadata = readMetadata ? fetchMetadata(runner: runner, transport: transport, forceQuota: forceQuota) : nil
             return await RemoteHostUpdate(host: remote.destination, scans: scans, metadata: metadata)
         } catch {
             let scans = providers.map { RemoteScanResult(host: host.destination, provider: $0, error: error.localizedDescription) }
@@ -45,9 +68,13 @@ enum RemoteUsage {
         }
     }
 
-    static func fetchMetadata(runner: RemoteCommand, transport: @escaping Transport) async -> RemoteHostUpdate.Metadata {
+    static func fetchMetadata(
+        runner: RemoteCommand, transport: @escaping Transport, forceQuota: String? = nil
+    ) async -> RemoteHostUpdate.Metadata {
         do {
-            let response = try await transport(runner.prefix + ["metadata", "--refresh"])
+            let args = runner.prefix + ["metadata", "--refresh"]
+            var response = try await transport(args + (forceQuota.map { ["--force-quota", $0] } ?? []))
+            if response.status == 2, forceQuota != nil { response = try await transport(args) }
             guard response.status == 0 else {
                 return .unavailable("The SSH collector could not provide host settings.")
             }

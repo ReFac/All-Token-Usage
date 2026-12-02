@@ -34,13 +34,36 @@ jobs:
         with:
           python-version: '3.13'
           architecture: ${{ matrix.arch }}
+      - run: rustup update stable
+      - name: Build the Rust Terminal edition
+        run: cargo +stable build --locked --release --manifest-path terminal/Cargo.toml
+        env:
+          MACOSX_DEPLOYMENT_TARGET: '26.0'
+      - run: cargo +stable test --locked --release --manifest-path terminal/Cargo.toml
       - run: python Tests/portable_smoke.py
         env:
           TOKEN_USAGE_CHECK_ARCH: ${{ matrix.arch }}
+          TOKEN_USAGE_RUST_BINARY: terminal/target/release/token-usage${{ runner.os == 'Windows' && '.exe' || '' }}
       - run: python Tests/extended_sqlite_smoke.py
       - run: python Tests/extended_logs_smoke.py
       - run: python Tests/extended_hooks_smoke.py
       - run: python Tests/portable_codex_accounts_smoke.py
+      - name: Package the Rust Terminal edition
+        if: runner.os != 'macOS'
+        shell: bash
+        run: |
+          platform=linux
+          executable=token-usage
+          if [ "$RUNNER_OS" = Windows ]; then platform=windows; executable=token-usage.exe; fi
+          variant="$platform-${{ matrix.arch }}"
+          python Scripts/package-terminal.py --binary "$variant=terminal/target/release/$executable" \
+            --output "dist/All-Token-Usage-terminal-$variant.zip"
+      - uses: actions/upload-artifact@v7
+        if: runner.os != 'macOS'
+        with:
+          name: terminal-${{ matrix.host }}
+          path: dist/All-Token-Usage-terminal-*.zip
+          if-no-files-found: error
 
   swift:
     name: Swift / macOS 26 ARM64

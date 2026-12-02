@@ -34,7 +34,12 @@ fi
 
 swift build --configuration release --arch arm64
 products="$(swift build --configuration release --arch arm64 --show-bin-path)"
-output="$PWD/dist"
+cargo="${CARGO:-$(command -v cargo || printf '%s' "$HOME/.cargo/bin/cargo")}"
+rust_target="$PWD/.build/rust-terminal"
+MACOSX_DEPLOYMENT_TARGET=26.0 "$cargo" build --release --locked --manifest-path terminal/Cargo.toml \
+    --target aarch64-apple-darwin --target-dir "$rust_target"
+terminal_executable="$rust_target/aarch64-apple-darwin/release/token-usage"
+output="${TOKEN_USAGE_DIST_DIR:-$PWD/dist}"
 staging="$(mktemp -d)"
 trap 'rm -rf "$staging"' EXIT
 mkdir -p "$output" "$staging/AppIcon.iconset"
@@ -56,7 +61,8 @@ install -m 755 "$staging/scanner/token-usage-scan" "$app/Contents/Resources/Remo
 cp Packaging/Info.plist "$app/Contents/Info.plist"
 cp -R "$products/CLIsTokenUsage_UsageApp.bundle" "$artwork_bundle"
 install -m 755 "$products/TokenUsage" "$app/Contents/MacOS/TokenUsage"
-install -m 755 "$products/token-usage" "$app/Contents/Resources/token-usage"
+install -m 755 "$terminal_executable" "$app/Contents/Resources/token-usage"
+install -m 755 "$products/token-usage-native" "$app/Contents/Resources/RemoteAgent/token-usage-native"
 swiftc Scripts/make-icon.swift Sources/UsageApp/AppIconArtwork.swift -o "$staging/make-icon"
 "$staging/make-icon" "$staging/AppIcon.iconset"
 cp Sources/CZstd/LICENSE "$app/Contents/Resources/Zstandard-LICENSE"
@@ -69,6 +75,7 @@ if [[ -n "${SIGNING_IDENTITY:-}" ]]; then
     codesign --force --timestamp --options runtime --sign "$SIGNING_IDENTITY" "$app/Contents/Resources/RemoteAgent/token-usage-scan"
     codesign --force --timestamp --sign "$SIGNING_IDENTITY" "$artwork_bundle"
     codesign --force --timestamp --options runtime --sign "$SIGNING_IDENTITY" "$app/Contents/Resources/token-usage"
+    codesign --force --timestamp --options runtime --sign "$SIGNING_IDENTITY" "$app/Contents/Resources/RemoteAgent/token-usage-native"
     team_id="$(codesign --display --verbose=2 "$app/Contents/Resources/token-usage" 2>&1 | sed -nE 's/^TeamIdentifier=([A-Z0-9]{10})$/\1/p')"
     if [[ -n "$team_id" ]]; then
         widget_group="$team_id.io.github.clis-token-usage.widgets"
@@ -92,6 +99,7 @@ else
     codesign --force --sign - "$app/Contents/Resources/RemoteAgent/token-usage-scan"
     codesign --force --sign - "$artwork_bundle"
     codesign --force --sign - "$app/Contents/Resources/token-usage"
+    codesign --force --sign - "$app/Contents/Resources/RemoteAgent/token-usage-native"
     codesign --force --entitlements Packaging/Widgets-Local.entitlements --sign - "$widget"
     codesign --force --sign - "$app"
 fi
@@ -105,19 +113,32 @@ if [[ -n "${NOTARYTOOL_PROFILE:-}" ]]; then
 fi
 ditto -c -k --keepParent "$app" "$staging/$desktop_archive"
 cp "$app/Contents/Resources/RemoteAgent/token-usage-scan" "$staging/Terminal/RemoteAgent/"
+cp "$app/Contents/Resources/RemoteAgent/token-usage-native" "$staging/Terminal/RemoteAgent/"
 cp "$app/Contents/Resources/token-usage" "$staging/Terminal/token-usage"
+cp remote/SOURCE_FORMATS.md "$staging/Terminal/"
 
 ditto -c -k "$staging/Terminal" "$staging/$terminal_archive"
-mkdir "$staging/$server_folder"
-cp "${remote_payload[@]}" remote/install.sh remote/install.ps1 "$staging/$server_folder/"
-cp remote/README.md remote/SOURCE_FORMATS.md "$staging/$server_folder/"
-cp Sources/UsageApp/ProviderLogos/TokenTracker-LICENSE.txt "$staging/$server_folder/"
-cp remote/SOURCE_FORMATS.md "$staging/Terminal/"
-ditto -c -k --keepParent "$staging/$server_folder" "$staging/$server_archive"
+server_binaries=(--binary "macos-arm64=$app/Contents/Resources/token-usage")
+archives=("$desktop_archive" "$terminal_archive" "$server_archive")
+if [[ -n "${TERMINAL_SERVER_BIN_DIR:-}" ]]; then
+    server_binaries+=(--binary-directory "$TERMINAL_SERVER_BIN_DIR")
+    for variant in linux-x64 linux-arm64 windows-x64 windows-arm64; do
+        filename="token-usage"
+        if [[ "$variant" == windows-* ]]; then filename="$filename.exe"; fi
+        executable="$TERMINAL_SERVER_BIN_DIR/$variant/$filename"
+        if [[ -f "$executable" ]]; then
+            asset="All-Token-Usage-terminal-$variant.zip"
+            python3 Scripts/package-terminal.py --output "$staging/$asset" --binary "$variant=$executable"
+            archives+=("$asset")
+        fi
+    done
+fi
+python3 Scripts/package-terminal.py --output "$staging/$server_archive" "${server_binaries[@]}"
 
 release_version="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' Packaging/Info.plist)"
 tag="v$release_version"
-test "$(CFFIXED_USER_HOME="$staging" "$products/token-usage" --version)" = "token-usage $release_version"
+test "$(CFFIXED_USER_HOME="$staging" "$app/Contents/Resources/token-usage" --version)" = "token-usage $release_version"
+test "$(CFFIXED_USER_HOME="$staging" "$products/token-usage-native" --version)" = "token-usage $release_version"
 repo="${GITHUB_REPOSITORY:-ReFac/All-Token-Usage}"
 cat > "$staging/update.json" <<MANIFEST
 {
@@ -125,7 +146,6 @@ cat > "$staging/update.json" <<MANIFEST
   "url": "https://github.com/$repo/releases/tag/$tag"
 }
 MANIFEST
-archives=("$desktop_archive" "$terminal_archive" "$server_archive")
 assets=("${archives[@]}" update.json)
 if [[ -n "${expected_signing_key:-}" ]]; then
     archive_paths=()

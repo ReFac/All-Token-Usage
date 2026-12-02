@@ -39,6 +39,23 @@ def check_price_index():
     assert prices.price({**row, "model": "unknown"}) is None
 
 
+def check_antigravity_quota_merge():
+    login = "I1202 server_oauth.go:221] applyAuthResult: email=Sample@Example.test, authMethod=consumer, quotaProject="
+    identity = desktop.portable_accounts.antigravity_identity(login)
+    assert identity == sha256(b"login:sample@example.test").hexdigest()
+    assert desktop.portable_accounts.antigravity_identity(login + "\n" + login.replace("consumer", "cloud")) is None
+    quota = {"provider": "antigravity", "windows": [{"name": "Weekly", "usedPercent": 25}]}
+    reading = {"accounts": [{"provider": "antigravity", "identityKey": identity, "isSelected": True, "status": quota}]}
+    views = [{"origin": "local", "reading": reading}, {"origin": "remote:testhost", "reading": reading}]
+    rows = desktop.DesktopBridge.host_accounts(views, {}, "all", quota_only=True)
+    assert [row["origin"] for row in rows] == ["local"]
+    assert rows[0]["availableHosts"] == ["local", "remote:testhost"]
+    config = {"hostCLISwitches": {"local/antigravity": {"quotaVisible": False}}}
+    rows = desktop.DesktopBridge.host_accounts(views, config, "all", quota_only=True)
+    assert [row["origin"] for row in rows] == ["remote:testhost"]
+    assert usage.host_cli_switch(config, "antigravity", None, "usageEnabled")
+
+
 def check_host_scopes(root):
     store = usage.Store(root / "host-settings")
     settings = {"remoteHosts": [{"destination": "build-a"}, {"destination": "build-b"}],
@@ -146,6 +163,7 @@ def check_quota_priority(root):
 
 def run():
     check_price_index()
+    check_antigravity_quota_merge()
     with tempfile.TemporaryDirectory(prefix="usage-desktop-") as folder:
         root = Path(folder)
         store = usage.Store(root / "shared")
@@ -178,6 +196,23 @@ def run():
         revision = bridge.revision("usage.json")
         assert usage.merge(store, [first]) == 0 and bridge.revision("usage.json") == revision
         assert bridge.dispatch("snapshot", {"origin": "remote:local"})["summary"]["total"]["sum"] == 120
+        bridge.dispatch("settings", {"patch": {"hostCLISwitches": {"remote:local/codex": {"usageEnabled": False}}}})
+        assert bridge.dispatch("snapshot", {"origin": "remote:local"})["summary"]["total"]["sum"] == 0
+        assert bridge.dispatch("snapshot", {"origin": "local"})["summary"]["total"]["sum"] == 360
+        bridge.dispatch("settings", {"patch": {"hostCLISwitches": {"remote:local/codex": {"usageEnabled": True}}}})
+        assert bridge.dispatch("snapshot", {"origin": "remote:local"})["summary"]["total"]["sum"] == 120
+        workspace = {"origin": "all", "project": "Project", "projectOrigin": "local", "provider": "codex",
+                     "period": "today"}
+        project_view = bridge.dispatch("snapshot", workspace)
+        assert project_view["summary"]["total"]["sum"] == 240
+        with mock.patch.object(usage, "build_report", side_effect=AssertionError("Speed should not build an overview")):
+            speed_view = bridge.dispatch("snapshot", {**workspace, "content": "speed"})
+            assert speed_view["outputSpeed"]["activeMinutes"] == 1
+            assert speed_view["outputSpeed"]["peak"]["tokens"] == 40
+            assert speed_view["outputSpeed"]["latestHour"][-1]["tokens"] == 40
+            assert {"path": "Project", "origin": "local"} in speed_view["workspaceProjects"]
+        assert bridge.dispatch("conversations", workspace)["total"] == 1
+        assert bridge.dispatch("snapshot", {**workspace, "project": "Missing", "content": "speed"})["outputSpeed"]["peak"] is None
         tray = bridge.dispatch("tray", {"origin": "local", "trend": "total"})
         assert tray["cards"]["day"]["total"]["sum"] == 240
         assert tray["cards"]["month"]["total"]["sum"] == 240

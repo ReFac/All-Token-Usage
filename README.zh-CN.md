@@ -57,12 +57,12 @@ ditto ./RemoteAgent ~/.local/bin/RemoteAgent
 
 ### 便携终端与 SSH 版
 
-在 Linux 或 Windows 下载 `All-Token-Usage-server.zip`（需要对应架构的 Python 3.9+；读取 Codex 压缩归档需 Python 3.14 或 `zstd` 命令）：
+在 Linux 或 Windows 上，从 Release 下载对应系统和架构的终端版。合集 `All-Token-Usage-server.zip` 包含同样的二进制文件。独立采集器需要 Python 3.9 及以上版本。读取 Codex 压缩归档需 Python 3.14 或 `zstd` 命令。
 
 - **Linux**：运行 `./install.sh`
 - **Windows（PowerShell）**：运行 `.\install.ps1`
 
-安装器会部署 `token-usage` 及兼容旧客户端的 `token-usage-agent` 启动器。详见 [remote/README.md](remote/README.md)。
+安装器会部署 Rust 版 `token-usage` 和兼容旧版 SSH 客户端的 `token-usage-agent`。Windows 和 Ubuntu 桌面版已内置采集器。详见[终端与 SSH 安装指南](remote/README.md)。
 
 ### 常用终端指令
 
@@ -76,7 +76,10 @@ token-usage refresh
 token-usage watch
 token-usage settings language zh-CN
 token-usage pricing refresh
+token-usage speed --cached --days 7
 ```
+
+在桌面侧栏的「工作区」中保存当前主机、时间范围、CLI 和项目筛选。点击侧栏的「输出 Token 速度」，可查看活跃分钟平均值、峰值及最近有记录的一小时。
 
 ---
 
@@ -88,9 +91,9 @@ token-usage pricing refresh
 - 📊 **多维图表与子代理归因** —— 支持按天 / 按小时柱状图（可单独开关输入、输出、缓存、推理系列）、3–12 个月活动日历、项目全历史对话，并在主对话下归集产生用量的子代理与协调器
 - 📐 **可自定义概览布局** —— 总体概览与单个 CLI 页面均支持自定义显示、隐藏、模块排序与栏数间距
 - 📈 **实时账户配额与编程套餐** —— 追踪 **12 家配额提供商** 的限额与重置时间，支持优先展示 5 小时或长周期窗口、逐 CLI 独立轮询间隔（0.25–1,440 分钟）、多套账号配置切换（`account run`）及 Codex 重置卡兑换
-- 💰 **官方 API 美元成本引擎** —— 自动从 OpenAI、Anthropic、xAI、Google Gemini、Cursor、Z.ai、MiniMax、Moonshot AI 8 家官方定价页拉取标准费率（支持输入阶梯价与缓存读写费率），并保留离线兜底缓存
+- 💰 **官方 API 美元成本引擎** —— 自动从 OpenAI、Anthropic、xAI、Google Gemini、Grok Build、Z.ai、MiniMax、Moonshot AI 8 家官方定价页拉取标准费率（支持输入阶梯价与缓存读写费率），并保留离线兜底缓存
 - 🌐 **SSH 远程主机多机聚合** —— 读取本机 OpenSSH 配置（含 `Include` 文件）自动发现主机、一键部署便携采集器，支持按单机或去重合并后的 **全部主机** 视图查看用量、配额与检测频率
-- 🔄 **标准 JSON / JSONL 导入导出与捕获** —— 支持通过 `token-usage capture cursor` 捕获 Cursor CLI 结构化输出、导入 Cursor / Grok / OTLP 报告，以及标准 JSON / JSONL 导入导出
+- 🔄 **标准 JSON / JSONL 导入导出与捕获** —— 支持通过 `token-usage capture cursor` 捕获旧版 Cursor CLI 结构化输出、导入 Grok Build / OTLP 报告，以及标准 JSON / JSONL 导入导出
 - 🔒 **本地优先与隐私保护** —— 只读解析本地日志与数据库，绝不修改工具原始日志，也不保存或上传提示词、回复正文与代码；凭据隔离存放且不随导出或 SSH 传输外泄
 - 🔏 **Ed25519 验签自动更新** —— 桌面端与终端版均支持从 GitHub Releases 检查并验签更新（`token-usage updates check|install`），并支持从旧版 **CLIs Token Usage.app** 无缝升级
 
@@ -104,13 +107,13 @@ token-usage pricing refresh
 |---|---|---|
 | **会话日志** | **Codex** (`codex`)、**AStudio** (`acode`)、**Every Code** (`every-code`) | 读取 `~/.codex`、`~/.acode`、`~/.code` 下的 rollout JSONL（含 Codex `.zst` 归档） |
 | | **Claude Code** (`claude`)、**CodeBuddy** (`codebuddy`)、**WorkBuddy** (`workbuddy`)、**WorkBuddy AI** (`workbuddy-ai`) | 读取 `projects/**/*.jsonl` 对话历史并按消息去重 |
-| | **Grok** (`grok`)、**Gemini CLI** (`gemini`) | 读取 Grok Build 账本 / `updates.jsonl` / `signals.json`；Gemini `chats/session-*.json` 或 JSONL |
+| | **Grok Build CLI** (`grok`)、**Gemini CLI** (`gemini`) | 读取 Grok Build 账本 / `updates.jsonl` / `signals.json`；Gemini `chats/session-*.json` 或 JSONL |
 | | **KIMI** (`kimi`)、**Command Code** (`command-code`)、**Muse Code** (`muse`) | 读取 Kimi `wire.jsonl`（`~/.kimi-code/sessions` / `~/.kimi/sessions`）、Command Code 与 Muse 会话事件 |
 | | **OpenClaw** (`openclaw`)、**pi** (`pi`)、**Dots** (`dots`)、**oh-my-pi** (`omp`)、**OmO** (`omo`)、**Prime Agent** (`prime-agent`)、**DeepAI Code** (`deepai`)、**MiniMax Code** (`minimax-code`) | 读取逐轮 JSONL 会话日志（`Dots` 通过供应商标记从 `pi` 目录拆分） |
 | | **Craft Agents** (`craft`)、**Droid** (`droid`)、**Reasonix** (`reasonix`)、**Cline CLI v3** (`cline`)、**DeepSeek Harness** (`dsh`)、**LM Studio** (`lmstudio`) | 读取工作区会话、`.settings.json`、遥测辅助文件、`messages.json`、`.jsonl[.zst]` 及本地服务完成日志 |
 | **数据库与编辑器** | **OpenCode** (`opencode`)、**Kilo CLI** (`kilo-cli`)、**Mimo Code** (`mimo`)、**DuMate** (`dumate`) | 读取 OpenCode V1/V2 SQLite 与旧版 JSON，以及 OpenCode 系列 SQLite 数据库 |
 | | **Antigravity** (`antigravity`)、**ZCode** (`zcode`)、**Kiro** (`kiro`) | 读取会话数据库与转录日志（`~/.gemini/antigravity*`、`~/.zcode`、`~/.kiro`） |
-| | **Cursor** (`cursor`) | 索引本地 IDE 对话、桌面端采集 Hook、`token-usage capture cursor`、CSV / OTLP 导入与授权账户统计（[设置指南](docs/cursor-usage.md)） |
+| | **Grok Build** (`cursor`) | 索引本地 IDE 对话、桌面端采集 Hook、`token-usage capture cursor`、CSV / OTLP 导入与授权账户统计（[设置指南](docs/cursor-usage.md)） |
 | | **GitHub Copilot App / CLI** (`copilot`)、**GitHub Copilot Chat / Legacy CLI** (`copilot-chat`) | 读取 `session-store.db` / `data.db`，以及本地 OpenTelemetry 导出文件（`COPILOT_OTEL_FILE_EXPORTER_PATH`） |
 | | **Kilo Code** (`kilocode`)、**Roo Code** (`roocode`) | 读取编辑器 `globalStorage/.../tasks/*/ui_messages.json` |
 | | **OpenSquilla** (`opensquilla`)、**Hermes Agent** (`hermes`)、**Goose** (`goose`)、**Devin** (`devin`)、**Claude Science** (`claude-science`) | 读取各自的本地 SQLite 会话或运行帧数据库 |
@@ -140,7 +143,7 @@ flowchart LR
 
 1. **本机与 SSH 采集**：macOS 原生采集器与便携 Python 运行时以只读方式解析会话日志、SQLite 与遥测文件，不改动源工具数据。
 2. **Token 与缓存口径**：**输入**包含普通输入、缓存命中与缓存写入；**缓存未命中** = `输入 − 缓存命中`；**缓存 Token** 合并已报告的缓存读取与写入；**缓存命中率** = 同时报告输入与命中计数的请求之 `sum(缓存命中) / sum(输入)`。短横线 `—` 表示缺少该字段，`+` 表示汇总中包含不完整遥测的记录。
-3. **USD 估算成本**：按 OpenAI、Anthropic、xAI、Google Gemini、Cursor、Z.ai、MiniMax、Moonshot AI 官方标准每百万 Token 美元定价（含输入阶梯价与缓存读写价）计算；若定价页暂时不可用则保留上次成功获取的费率。估算不含订阅月费、税费、工具费及缺少价格输入的用量。
+3. **USD 估算成本**：按 OpenAI、Anthropic、xAI、Google Gemini、Grok Build、Z.ai、MiniMax、Moonshot AI 官方标准每百万 Token 美元定价（含输入阶梯价与缓存读写价）计算；若定价页暂时不可用则保留上次成功获取的费率。估算不含订阅月费、税费、工具费及缺少价格输入的用量。
 4. **多端共享数据**：桌面端、菜单栏、小组件与终端共用同一份本地存储（macOS 位于 `~/Library/Application Support/CLI Token Usage`，Windows 位于 `%LOCALAPPDATA%\CLI Token Usage`）。
 
 ---
@@ -208,7 +211,7 @@ flowchart LR
 | `TOKEN_USAGE_SSH_CONFIG` | 指定自定义 OpenSSH 配置文件（绝对路径） | SSH 客户端 |
 | `TOKEN_USAGE_WSL_DISTRO` / `TOKEN_USAGE_WSL_USER` / `TOKEN_USAGE_WSL_HOME` | 发现并采集 Windows WSL 发行版中的工具 | Windows |
 | `CODEX_HOME` / `CLAUDE_CONFIG_DIR` / `GEMINI_HOME` / `GROK_HOME` | 覆盖 Codex、Claude Code、Gemini、Grok 默认目录 | 采集器 / Hook |
-| `CURSOR_USAGE_COOKIE` | 显式提供 `WorkosCursorSessionToken` 以读取 Cursor 配额 | Cursor 配额 |
+| `CURSOR_USAGE_COOKIE` | 显式提供 `WorkosCursorSessionToken` 以读取 Grok Build 配额 | Grok Build 配额 |
 | `KIMI_CODE_API_KEY` | 提供 Kimi Code Console 密钥以查询 Kimi 会员额度 | Kimi 配额 |
 | `ZAI_CODING_PLAN_API_KEY` / `ZAI_CODING_PLAN_REGION` | 配置 GLM Coding Plan 密钥与区域（BigModel 使用 `cn`） | GLM 配额 |
 | `TOKENTRACKER_TRAE_SQLCIPHER_KEY` / `TOKENTRACKER_TRAE_DB` / `TOKENTRACKER_TRAE_HOME` | 提供 TRAE 国际版授权 64 位十六进制 SQLCipher 密钥或路径 | TRAE 国际版 |
@@ -335,12 +338,12 @@ python3 Tests/desktop_bridge_smoke.py
 </details>
 
 <details>
-<summary><b>Cursor 用量缺失或 macOS 访问授权提示</b></summary>
+<summary><b>Grok Build 用量缺失或 macOS 访问授权提示</b></summary>
 
 <br/>
 
-- 若 macOS 限制访问 Cursor 登录状态或本地数据，可在「数据源与配额 → Cursor」点击 **使用 Cursor 登录…** 授权，或配置 `CURSOR_USAGE_COOKIE`。
-- 如需精确的 CLI 逐条用量，可启用 **Cursor 桌面端采集**（`token-usage cursor-hooks enable`）、通过 `token-usage capture cursor` 管道捕获无头 CLI 输出，或导入 Cursor CSV / 企业 OTLP 遥测。详见 [docs/cursor-usage.md](docs/cursor-usage.md)。
+- 若 macOS 限制访问 Grok Build 登录状态或本地数据，可在「数据源与配额 → Grok Build」点击 **使用 Grok Build 登录…** 授权，或配置 `CURSOR_USAGE_COOKIE`。
+- 如需精确的 CLI 逐条用量，可启用 **Grok Build 桌面端采集**（`token-usage cursor-hooks enable`）、通过 `token-usage capture cursor` 管道捕获无头 CLI 输出，或导入 Grok Build CSV / 企业 OTLP 遥测。详见 [docs/cursor-usage.md](docs/cursor-usage.md)。
 
 </details>
 

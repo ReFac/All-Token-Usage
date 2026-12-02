@@ -8,23 +8,41 @@ struct ReorderableProviderCards<Card: View>: View {
     let minimumCardWidth: CGFloat
     @ViewBuilder let card: (Provider, ProviderCardHandle) -> Card
 
+
+    var body: some View {
+        ReorderableCardGrid(items: providers, layout: AdaptiveCardColumns(minimumCardWidth: minimumCardWidth),
+                            language: model.language, save: saveOrder, card: card)
+    }
+
+    private func saveOrder(_ order: [Provider]) {
+        model.modifySettings { $0.applyVisibleProviderOrder(order) }
+    }
+}
+
+struct ReorderableCardGrid<Item: Hashable & Sendable, Grid: Layout, Card: View>: View {
+    let items: [Item]
+    let layout: Grid
+    let language: AppLanguage
+    let save: ([Item]) -> Void
+    @ViewBuilder let card: (Item, ProviderCardHandle) -> Card
+
     @Namespace private var gridSpace
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var coordinates = CardGridCoordinates()
-    @State private var frames: [Provider: CGRect] = [:]
+    @State private var frames: [Item: CGRect] = [:]
     @State private var gridSize: CGSize = .zero
-    @State private var drag: ProviderCardDrag?
+    @State private var drag: CardDrag<Item>?
     @State private var inside = true
 
     var body: some View {
-        AdaptiveCardColumns(minimumCardWidth: minimumCardWidth) {
-            ForEach(inside ? drag?.order ?? providers : providers) { provider in
-                let lifted = drag?.provider == provider
-                card(provider, handle(for: provider))
+        layout {
+            ForEach(inside ? drag?.order ?? items : items, id: \.self) { item in
+                let lifted = drag?.item == item
+                card(item, handle(for: item))
                     .opacity(lifted ? 0.16 : 1)
                     .onGeometryChange(for: CGRect.self) { proxy in
                         proxy.frame(in: .named(gridSpace))
-                    } action: { frames[provider] = $0 }
+                    } action: { frames[item] = $0 }
             }
         }
         .coordinateSpace(name: gridSpace)
@@ -32,7 +50,7 @@ struct ReorderableProviderCards<Card: View>: View {
         .onGeometryChange(for: CGSize.self, of: \.size) { gridSize = $0 }
         .overlay(alignment: .topLeading) {
             if let drag {
-                card(drag.provider, ProviderCardHandle(language: model.language))
+                card(drag.item, ProviderCardHandle(language: language))
                     .frame(width: drag.initialFrame.width, height: drag.initialFrame.height, alignment: .topLeading)
                     .scaleEffect(reduceMotion ? 1 : 1.025)
                     .shadow(color: .black.opacity(0.35), radius: 14, y: 7)
@@ -42,23 +60,23 @@ struct ReorderableProviderCards<Card: View>: View {
                     .accessibilityHidden(true)
             }
         }
-        .onChange(of: providers) { cancel() }
+        .onChange(of: items) { cancel() }
     }
 
-    private func handle(for provider: Provider) -> ProviderCardHandle {
+    private func handle(for item: Item) -> ProviderCardHandle {
         ProviderCardHandle(
-            language: model.language,
+            language: language,
             coordinates: coordinates,
-            event: providers.count < 2 ? nil : { event in
+            event: items.count < 2 ? nil : { event in
                 switch event {
                 case .started(let point):
-                    drag = ProviderCardDrag(provider: provider, order: providers, start: point, frames: frames)
+                    drag = CardDrag(item: item, order: items, start: point, frames: frames)
                 case .moved(let point, let overWindow):
                     update(at: point, overWindow: overWindow)
                 case .ended(let point, let overWindow):
                     update(at: point, overWindow: overWindow)
-                    if let drag, inside, drag.order != providers {
-                        model.modifySettings { $0.applyVisibleProviderOrder(drag.order) }
+                    if let drag, inside, drag.order != items {
+                        save(drag.order)
                     }
                     cancel()
                 case .cancelled:

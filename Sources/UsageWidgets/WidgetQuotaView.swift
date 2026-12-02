@@ -188,7 +188,7 @@ struct WidgetQuotaView: View {
             "Five-hour limit": language.text("5h", "5 小时"), "Weekly limit": language.text("Weekly", "每周"),
             "Monthly limit": language.text("Monthly", "每月"), "Daily limit": language.text("Daily", "每日"),
             "Monthly membership credits": language.text("Monthly credits", "每月积分"),
-            "Plan": language.text("Plan", "套餐"), "Cursor Models": language.text("Cursor Models", "Cursor 模型"),
+            "Plan": language.text("Plan", "套餐"), "Cursor Models": language.text("Grok Build Models", "Grok Build 模型"),
             "Other Models": language.text("Other Models", "其他模型")
         ]
         return name.components(separatedBy: " · ").map { labels[$0] ?? $0 }.joined(separator: " · ")

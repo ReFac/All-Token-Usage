@@ -6,7 +6,9 @@ import UsageCore
 struct TokenUsageCLI {
     static func main() async {
         let arguments = Array(CommandLine.arguments.dropFirst())
-        let engine = UsageEngine()
+        let dataDirectory = ProcessInfo.processInfo.environment["TOKEN_USAGE_DATA_DIR"]
+            .flatMap { $0.isEmpty ? nil : URL(filePath: ($0 as NSString).expandingTildeInPath, directoryHint: .isDirectory) }
+        let engine = UsageEngine(paths: AppPaths(dataDirectory: dataDirectory))
         var language = AppLanguage.english
         do {
             if arguments == ["cursor-hooks", "record"] {
@@ -30,8 +32,12 @@ private struct Terminal {
     let language: AppLanguage
 
     func run(_ arguments: [String]) async throws {
+        if arguments.first == "__prepare-rust-report" {
+            try await prepareRustReport(Array(arguments.dropFirst()))
+            return
+        }
         let knownCommands = [
-            "overview", "sessions", "models", "sources", "accounts", "refresh", "scan", "watch", "settings",
+            "overview", "sessions", "models", "speed", "sources", "accounts", "refresh", "scan", "watch", "settings",
             "pricing", "updates", "remote", "import", "export", "capture", "cursor-usage", "cursor-hooks",
             "account", "plan", "help", "version",
         ]
@@ -70,6 +76,14 @@ private struct Terminal {
             let query = try Query(rest, language: language, allowSorting: command == "models")
             let snapshot = try await usageSnapshot(query, includeQuota: command == "overview")
             try report(command, snapshot: snapshot, query: query)
+        case "speed":
+            if rest.contains("--live") {
+                let options = rest.filter { $0 != "--live" && $0 != "--follow" }
+                try await liveOutputSpeed(Query(options, language: language, allowedOptions: ["--provider", "--model", "--session", "--json"]),
+                                          follow: rest.contains("--follow"))
+            } else {
+                try await outputSpeed(Query(rest, language: language))
+            }
         case "sources":
             try await manageSources(rest)
         case "accounts":
@@ -205,7 +219,9 @@ private struct Terminal {
         }
 
         func records(in snapshot: UsageSnapshot) -> [UsageRecord] {
-            let rows = snapshot.filtered(provider: provider, model: model, search: search, since: since, until: until)
+            let rows = snapshot.filtered(provider: provider, model: model, search: search, since: since, until: until).filter {
+                snapshot.settings.tracksCLIUsage($0.provider, on: $0.origin.map(UsageOrigin.remote) ?? .local)
+            }
             guard let session else { return rows }
             return ConversationUsage.matching(sessionID: session, records: rows, inventory: snapshot.conversationInventory).records
         }
@@ -252,6 +268,71 @@ private struct Terminal {
     private func usageSnapshot(_ query: Query, includeQuota: Bool = false) async throws -> UsageSnapshot {
         if query.cached { return try await engine.load() }
         return try await engine.tick(provider: query.provider, fetch: includeQuota ? .all : .usage)
+    }
+
+    private func prepareRustReport(_ arguments: [String]) async throws {
+        guard let mode = arguments.first, mode == "overview" || mode == "usage" else {
+            throw UsageError.invalidData("Choose a supported Terminal report.")
+        }
+        let text = arguments.contains("--text")
+        let options = arguments.dropFirst().filter { $0 != "--text" }
+        let query = try Query(Array(options), language: language, allowedOptions: ["--provider", "--cached"])
+        let overview = mode == "overview"
+        let snapshot = try await usageSnapshot(query, includeQuota: overview)
+        let quotas = overview ? planAccounts(snapshot, provider: query.provider) : []
+        struct Preparation: Encodable {
+            let planQuota: [PlanAllowance]
+            let quotaText: String
+        }
+        try writeJSON(Preparation(planQuota: quotas.map(PlanAllowance.init),
+                                  quotaText: text ? quotaDescription(quotas) : ""), compact: true)
+    }
+
+    private func outputSpeed(_ query: Query) async throws {
+        let snapshot = try await usageSnapshot(query)
+        let exclusions = UsageSourceExclusions(snapshot: snapshot, settings: snapshot.settings)
+        let rows = query.records(in: snapshot).filter { exclusions.includes($0.provider, origin: $0.origin) }
+        let speed = OutputTokenSpeed(rows)
+        if query.json { try writeJSON(speed); return }
+        print(language.text("Recorded output token speed", "已记录的输出 Token 速度"))
+        let unit = language.text("tokens/min", "Token/分钟")
+        let format = FloatingPointFormatStyle<Double>.number.precision(.fractionLength(0...1)).locale(language.locale)
+        if let average = speed.average, let peak = speed.peak {
+            print(language.text("Average per active minute", "活跃分钟平均") + " · " + average.formatted(format) + " " + unit)
+            print(language.text("Peak minute", "峰值分钟") + " · " + peak.tokens.formatted(format) + " " + unit + " · " + peak.start.ISO8601Format())
+        } else {
+            print(language.text("No timed output usage in this view.", "当前视图没有带时间的输出用量。"))
+        }
+        if speed.missingEvents > 0 {
+            print(language.text("Incomplete records", "不完整记录") + " · " + speed.missingEvents.formatted())
+        }
+    }
+
+    private func liveOutputSpeed(_ query: Query, follow: Bool) async throws {
+        let interval = try await engine.loadSettings().liveSpeedInterval
+        var observer = LiveOutputSpeed.Observer()
+        repeat {
+            let rows = try await engine.liveOutputRecords(provider: query.provider).filter {
+                (query.model == nil || $0.model?.localizedCaseInsensitiveCompare(query.model ?? "") == .orderedSame)
+                    && (query.session == nil || $0.conversationID == query.session || $0.parentConversationID == query.session)
+            }
+            let sample = observer.sample(rows, at: .now, interval: interval)
+            if query.json {
+                try writeJSON(sample)
+            } else if sample.sessions.isEmpty {
+                print(language.text("Waiting for a CLI to report output…", "等待 CLI 报告输出…"))
+            } else {
+                let format = FloatingPointFormatStyle<Double>.number.precision(.fractionLength(0...2)).locale(language.locale)
+                let unit = language.text(" tokens/s", " Token/秒")
+                print(language.text("Live CLI output", "CLI 实时输出") + " · " + sample.tokensPerSecond.formatted(format) + unit)
+                for row in sample.sessions {
+                    let rate = (row.output / Double(sample.windowSeconds)).formatted(format)
+                    print([row.provider.name, row.model, row.title ?? row.conversationID, row.origin, rate + unit]
+                        .compactMap { $0 }.map(Self.safe).joined(separator: " · "))
+                }
+            }
+            if follow { try await Task.sleep(for: .seconds(interval)) }
+        } while follow
     }
 
     private func report(
@@ -339,11 +420,7 @@ private struct Terminal {
             }
         }
         if !quotas.isEmpty, !includeReadings {
-            print("\n" + language.text("Remaining plan allowance", "套餐剩余额度"))
-            for account in quotas {
-                print([account.provider.name, account.planName.map(Self.safe)].compactMap { $0 }.joined(separator: " · "))
-                for window in account.windows { print(quotaLine(window)) }
-            }
+            print(quotaDescription(quotas), terminator: "")
         }
         if includeReadings {
             print("\n" + language.text("Usage sources", "用量来源"))
@@ -542,6 +619,24 @@ private struct Terminal {
         }
     }
 
+    private func planAccounts(_ snapshot: UsageSnapshot, provider: Provider?) -> [AccountStatus] {
+        let settings = snapshot.settings
+        let accounts = snapshot.accounts.filter {
+            (provider == nil || $0.provider == provider) && settings.sourcePreference(for: $0.provider).mode != .removed
+        }.map { $0.prioritizingQuotaWindows(settings.menuBar.quotaWindowPreference) }
+        return settings.trackedQuotaAccounts(in: accounts)
+    }
+
+    private func quotaDescription(_ quotas: [AccountStatus]) -> String {
+        guard !quotas.isEmpty else { return "" }
+        var lines = ["", language.text("Remaining plan allowance", "套餐剩余额度")]
+        for account in quotas {
+            lines.append([account.provider.name, account.planName.map(Self.safe)].compactMap { $0 }.joined(separator: " · "))
+            lines.append(contentsOf: account.windows.map(quotaLine))
+        }
+        return lines.joined(separator: "\n") + "\n"
+    }
+
     private func quotaLine(_ window: QuotaWindow) -> String {
         let format = FloatingPointFormatStyle<Double>.number.precision(.fractionLength(0...2)).locale(language.locale)
         var parts = [Self.safe(language.quotaTitle(window.name)),
@@ -618,7 +713,8 @@ private struct Terminal {
             print(language.text("Provider logos", "提供商图标") + " · " + settings.providerLogoStyle.rawValue)
             print(language.text("App icon", "应用图标") + " · " + settings.appIconStyle.rawValue)
             print(language.text("Menu bar", "菜单栏") + " · " + status(settings.showMenuBar))
-            print(language.text("Show plan quota in menu", "菜单栏显示套餐配额") + " · " + status(settings.menuBar.showsPlanQuota))
+            print(language.text("Show plans in menu", "在弹出菜单中显示套餐") + " · " + status(settings.menuBar.showsPlanQuota))
+            print(language.text("Show quota in menu bar", "在菜单栏显示配额") + " · " + status(settings.menuBar.showsStatusQuota))
             print(language.text("Preferred quota window", "优先显示的配额周期") + " · " + settings.menuBar.quotaWindowPreference.rawValue)
             print("Dock · " + status(settings.showDock))
             print(language.text("Automatic pricing refresh", "自动刷新价格") + " · " + status(settings.refreshPricesAutomatically))
@@ -715,7 +811,10 @@ private struct Terminal {
             update = { $0.modelUsageColumns = columns == ["default"] ? nil : columns }
         case "menu-label":
             guard arguments.count == 2, let label = MenuBarLabelStyle(rawValue: arguments[1]) else { throw settingsUsage() }
-            update = { $0.menuBar.label = label }
+            update = {
+                $0.menuBar.label = label
+                if label == .quota { $0.menuBar.showsStatusQuota = true }
+            }
         case "quota-window":
             guard arguments.count == 2, let preference = QuotaWindowPreference(rawValue: arguments[1]) else { throw settingsUsage() }
             update = { $0.menuBar.quotaWindowPreference = preference }
@@ -758,13 +857,17 @@ private struct Terminal {
         case "menu-order":
             guard arguments.count == 2, let order = MenuBarOrder(rawValue: arguments[1]) else { throw settingsUsage() }
             update = { $0.menuBar.order = order }
-        case "menu-bar", "menu-quota", "dock", "price-auto", "update-auto":
+        case "menu-bar", "menu-quota", "menu-status-quota", "menu-live-speed", "dock", "price-auto", "update-auto":
             guard arguments.count == 2 else { throw settingsUsage() }
             let enabled = try toggle(arguments[1])
             update = {
                 switch setting {
                 case "menu-bar": $0.showMenuBar = enabled
                 case "menu-quota": $0.menuBar.showsPlanQuota = enabled
+                case "menu-status-quota":
+                    $0.menuBar.showsStatusQuota = enabled
+                    if enabled { $0.menuBar.label = .quota }
+                case "menu-live-speed": $0.menuBar.showsLiveSpeed = enabled
                 case "dock": $0.showDock = enabled
                 case "update-auto": $0.installUpdatesAutomatically = enabled
                 default: $0.refreshPricesAutomatically = enabled
@@ -779,7 +882,20 @@ private struct Terminal {
             }
             update = { $0.updateManifestURL = url }
         case "polling":
+            if arguments.count == 6, arguments[4] == "--host" {
+                let changes = try pollingChanges(Array(arguments.prefix(4)))
+                let snapshot = try await engine.setRemotePolling(destination: arguments[5], provider: changes.provider,
+                                                                 changes: changes.fields)
+                print(snapshot.settings.language.text("Remote polling intervals saved.", "已保存远程主机检测频率。"))
+                return
+            }
             update = try pollingUpdate(arguments)
+        case "live-speed":
+            guard arguments.count == 2, let seconds = PollingInterval.parse(minutes: arguments[1]),
+                  LiveOutputSpeed.allowedIntervals.contains(seconds) else {
+                throw UsageError.invalidData(language.text("Enter 0.25–1 minute for live output updates.", "请输入 0.25–1 分钟。"))
+            }
+            update = { $0.liveSpeedSeconds = seconds }
         default:
             throw settingsUsage()
         }
@@ -788,6 +904,13 @@ private struct Terminal {
     }
 
     private func pollingUpdate(_ arguments: [String]) throws -> @Sendable (inout AppSettings) -> Void {
+        let changes = try pollingChanges(arguments)
+        return { settings in
+            for (kind, seconds) in changes.fields { settings.setPollingInterval(seconds, kind: kind, for: changes.provider) }
+        }
+    }
+
+    private func pollingChanges(_ arguments: [String]) throws -> (provider: Provider?, fields: [(PollingKind, Int?)]) {
         guard arguments.count == 4 else {
             throw failure("Run token-usage help settings polling.", "请运行 token-usage help settings polling。")
         }
@@ -815,9 +938,7 @@ private struct Terminal {
             }
             seconds = parsed
         }
-        return { settings in
-            for kind in kinds { settings.setPollingInterval(seconds, kind: kind, for: provider) }
-        }
+        return (provider, kinds.map { ($0, seconds) })
     }
 
     private func toggle(_ value: String) throws -> Bool {
@@ -867,7 +988,8 @@ private struct Terminal {
             if let destination {
                 try await GitHubUpdates.installDesktop(release, at: destination, paths: paths)
             } else {
-                let executable = URL(filePath: CommandLine.arguments[0])
+                let frontend = ProcessInfo.processInfo.environment["TOKEN_USAGE_FRONTEND"] ?? CommandLine.arguments[0]
+                let executable = URL(filePath: frontend)
                 try await GitHubUpdates.installTerminal(release, paths: paths, current: executable)
             }
             print(language.text("Installed version", "已安装版本") + " " + release.version)
@@ -935,7 +1057,7 @@ private struct Terminal {
             try await engine.tick(force: true, provider: .cursor, fetch: .quota)
         }
         let usage = imported ? snapshot.cursorImportedUsage : snapshot.cursorAccountUsage ?? snapshot.cursorImportedUsage
-        let message = imported ? (usage == nil ? language.text("No Cursor usage CSV has been imported.", "尚未导入 Cursor 用量 CSV。") : nil)
+        let message = imported ? (usage == nil ? language.text("No Grok Build usage CSV has been imported.", "尚未导入 Grok Build 用量 CSV。") : nil)
             : snapshot.cursorAccountUsageMessage
         if arguments.contains("--json") {
             struct Report: Encodable {
@@ -945,7 +1067,7 @@ private struct Terminal {
             try writeJSON(Report(report: usage, message: message))
             return
         }
-        print(language.text("Cursor account activity", "Cursor 账户活动"))
+        print(language.text("Grok Build account activity", "Grok Build 账户活动"))
         if let usage {
             let dateLabel = usage.importedFromCSV == true ? language.text("CSV imported", "已导入 CSV") : language.text("Updated", "更新于")
             print(dateLabel + " · " + usage.fetchedAt.ISO8601Format())
@@ -970,8 +1092,8 @@ private struct Terminal {
         default: throw failure("Run token-usage help cursor-hooks.", "请运行 token-usage help cursor-hooks。")
         }
         print(try CursorHooks.isEnabled()
-            ? language.text("Cursor desktop capture is enabled.", "已启用 Cursor 桌面端采集。")
-            : language.text("Cursor desktop capture is disabled.", "已关闭 Cursor 桌面端采集。"))
+            ? language.text("Grok Build desktop capture is enabled.", "已启用 Grok Build 桌面端采集。")
+            : language.text("Grok Build desktop capture is disabled.", "已关闭 Grok Build 桌面端采集。"))
     }
 
     private func importUsage(_ arguments: [String]) async throws {
@@ -981,7 +1103,7 @@ private struct Terminal {
         let query = try Query(Array(arguments.dropFirst()), language: language)
         let count = try await engine.importFile(URL(filePath: path), provider: query.provider)
         let accountCSV = URL(filePath: path).pathExtension.lowercased() == "csv"
-        let message = accountCSV ? language.text("Cursor account events imported", "已导入 Cursor 账户事件")
+        let message = accountCSV ? language.text("Grok Build account events imported", "已导入 Grok Build 账户事件")
             : language.text("Usage records updated", "已更新用量记录")
         print(message + " · " + count.formatted())
     }
@@ -1007,8 +1129,8 @@ private struct Terminal {
     private func capture(_ arguments: [String]) async throws {
         guard arguments.count == 1, let argument = arguments.first,
               let provider = Provider(rawValue: argument), provider == .cursor || provider == .grok else {
-            throw failure("Pipe a Cursor or Grok structured stream to token-usage capture cursor|grok.",
-                          "请将 Cursor 或 Grok 的结构化输出用管道传入 token-usage capture cursor|grok。")
+            throw failure("Pipe a Grok Build structured stream to token-usage capture cursor|grok.",
+                          "请将 Grok Build 的结构化输出用管道传入 token-usage capture cursor|grok。")
         }
         guard isatty(STDIN_FILENO) == 0 else {
             throw failure("Capture expects structured data on stdin.", "capture 需要从标准输入读取结构化数据。")
@@ -1039,7 +1161,7 @@ private struct Terminal {
         }
         for source in catalog.sources.sorted(by: { $0.name < $1.name }) {
             let sourceDetails = [
-                Self.safe(source.name), source.url.absoluteString,
+                Self.safe(source.displayName), source.url.absoluteString,
                 "\(source.rates.count) \(language.text("rates", "个价格条目"))",
                 source.fetchedAt?.ISO8601Format()
             ].compactMap { $0 }
@@ -1081,8 +1203,9 @@ private struct Terminal {
         token-usage \(UpdateFeed.version)
 
         \(language.text("Usage and conversations", "用量与对话"))
-          token-usage [overview|sessions|models] [--provider ID] [--days N | --from DATE --until DATE] [--model NAME]
+          token-usage [overview|sessions|models|speed] [--provider ID] [--days N | --from DATE --until DATE] [--model NAME]
                 [--session ID] [--search TEXT] [--json] [--cached]
+          token-usage speed --live [--follow] [--provider ID] [--model NAME] [--session ID] [--json]
           token-usage models [--sort tokens|cost|cacheHitRate|name|recent|input|output|cacheHit|cacheMiss|cacheWrite|cacheTokens|reasoning|events] [--ascending|--descending]
           token-usage refresh [--provider ID] [--json]
           token-usage scan [--provider ID] [--json]
@@ -1111,10 +1234,12 @@ private struct Terminal {
           token-usage settings logo-style official|monochrome
           token-usage settings app-icon dark|light
           token-usage settings claude-switch ask|nextLaunch
-          token-usage settings polling PROVIDER|all usage|quota|both MINUTES|off|default
+          token-usage settings polling PROVIDER|all usage|quota|both MINUTES|off|default [--host SSH_HOST]
+          token-usage settings live-speed MINUTES
             \(PollingInterval.inputHint(language))
             \(language.text("Run token-usage help settings polling for bulk settings and reset examples.", "运行 token-usage help settings polling 查看批量设置及恢复默认值的示例。"))
-          token-usage settings menu-bar|menu-quota|dock|price-auto on|off
+          token-usage settings menu-bar|menu-quota|menu-status-quota|dock|price-auto on|off
+          token-usage settings menu-live-speed on|off
           token-usage settings provider-order ID,ID,…|default
           token-usage settings menu-providers ID,ID,…|all|none
           token-usage settings menu-label iconOnly|tokensToday|spendToday|spendTotal|quota
@@ -1151,7 +1276,8 @@ private struct Terminal {
     }
 
     private func helpTopic(_ command: String, subcommand: String?) -> String {
-        command == "settings" && subcommand == "polling" ? "polling" : command
+        if command == "settings", let subcommand, subcommand == "polling" { return subcommand }
+        return command
     }
 
     private func commandHelp(_ command: String) {
@@ -1169,7 +1295,7 @@ private struct Terminal {
             token-usage account reset codex ID_OR_NAME|default
 
             \(language.text("Account and API key profiles", "支持账户与 API 密钥配置")) · codex, claude, grok, opencode, kimi
-            \(language.text("Cursor device sign-in uses agent login. Cursor named profiles use a CLI API key.", "Cursor 设备登录使用 agent login，Cursor 命名配置使用 CLI API 密钥。"))
+            \(language.text("Grok Build device sign-in uses agent login. Grok Build named profiles use a CLI API key.", "Grok Build 设备登录使用 agent login，Grok Build 命名配置使用 CLI API 密钥。"))
             \(language.text("Gemini API keys and gcloud apply to Antigravity.", "Gemini API 密钥和 gcloud 适用于 Antigravity。"))
             \(language.text("Devin uses its own account sign-in.", "Devin 使用自己的账户登录方式。"))
             \(language.text("Account selection applies to new managed commands and quota checks.", "所选账户用于新启动的托管命令和配额检查。"))
@@ -1204,7 +1330,7 @@ private struct Terminal {
             """)
         case "sources":
             print("token-usage sources [--all] [--search TEXT] [--provider ID] [--cached] [--json]\ntoken-usage sources add ID [PATH] | remove ID | restore ID | path ID PATH|-\ntoken-usage sources hooks ID status|enable|disable")
-        case "overview", "sessions", "scan", "watch", "accounts":
+        case "overview", "sessions", "speed", "scan", "watch", "accounts":
             print("""
             token-usage \(command) [--provider ID] [--model NAME] [--session ID] [--days N | --from DATE --until DATE]
                 [--search TEXT] [--cached] [--json]
@@ -1213,12 +1339,17 @@ private struct Terminal {
             \(language.text("Use --cached to query saved data without a new check. Watch uses per-provider polling settings.", "使用 --cached 读取已保存的数据。持续监视使用每个提供商自己的检测间隔。"))
             \(language.text("Sessions includes conversations and agents with reported token usage.", "sessions 仅显示有 Token 用量记录的对话与子代理。"))
             """)
+            if command == "speed" {
+                print("token-usage speed --live [--follow] [--provider ID] [--model NAME] [--session ID] [--json]")
+                print(language.text("Live mode reads reported CLI counters. Set its update interval with settings live-speed MINUTES.",
+                                    "实时模式读取 CLI 报告的计数。可通过 settings live-speed MINUTES 设置更新频率。"))
+            }
         case "settings":
             help()
         case "polling":
             let defaults = PollingInterval.format(minutesFrom: PollingSettings.defaultIntervalSeconds)
             print("""
-            token-usage settings polling PROVIDER|all usage|quota|both MINUTES|off|default
+            token-usage settings polling PROVIDER|all usage|quota|both MINUTES|off|default [--host SSH_HOST]
 
             \(PollingInterval.inputHint(language))
             \(language.text("Choose all to apply the interval to every supported provider. Both updates usage and quota together.", "选择 all 可为所有受支持的提供商设置间隔。both 同时设置用量和配额。"))
@@ -1244,14 +1375,14 @@ private struct Terminal {
             token-usage cursor-usage [--cached | --imported] [--json]
             token-usage sessions --provider cursor [--cached] [--json]
 
-            \(language.text("Cursor account activity is grouped by day and model. Sessions lists the local conversations.", "Cursor 账户活动按日期和模型归组。sessions 列出本机对话。"))
-            \(language.text("Import a Cursor Dashboard usage CSV, then use --imported to read its separate account report.", "导入 Cursor 账户面板的用量 CSV 后，可用 --imported 查看单独的账户报告。"))
+            \(language.text("Grok Build account activity is grouped by day and model. Sessions lists the local conversations.", "Grok Build 账户活动按日期和模型归组。sessions 列出本机对话。"))
+            \(language.text("Import a Grok Build Dashboard usage CSV, then use --imported to read its separate account report.", "导入 Grok Build 账户面板的用量 CSV 后，可用 --imported 查看单独的账户报告。"))
             """)
         case "cursor-hooks":
             print("""
             token-usage cursor-hooks enable|disable|status
 
-            \(language.text("Enable a Cursor desktop completion hook to capture reported token counters. Existing hooks are preserved.", "启用 Cursor 桌面端的完成钩子以采集 Token 计数。保留现有钩子。"))
+            \(language.text("Enable a Grok Build desktop completion hook to capture reported token counters. Existing hooks are preserved.", "启用 Grok Build 桌面端的完成钩子以采集 Token 计数。保留现有钩子。"))
             """)
         case "pricing", "updates":
             print("""

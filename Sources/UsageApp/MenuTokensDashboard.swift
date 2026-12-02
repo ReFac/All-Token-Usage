@@ -1,5 +1,6 @@
 import SwiftUI
 import UsageCore
+import WidgetData
 
 struct MenuTokensDashboard: View {
     @Bindable var model: UsageAppModel
@@ -161,7 +162,7 @@ struct MenuTokensDashboard: View {
                     .font(.caption2).foregroundStyle(.secondary)
             }
             ForEach(models) { model in
-                let total = model.tokens.formatted(.number.notation(.compactName).locale(l.locale)) + (model.partial ? "+" : "")
+                let total = TokenCountDisplay.compact(model.tokens) + (model.partial ? "+" : "")
                 HStack(spacing: 6) {
                     Text(model.name ?? l.text("Unknown model", "未知模型"))
                         .lineLimit(1).layoutPriority(1)
@@ -192,8 +193,8 @@ struct MenuTokensDashboard: View {
 
     private func tokenLabel(_ count: MeasuredCount, compact: Bool = true) -> String {
         guard count.knownEvents > 0, !count.overflowed else { return "—" }
-        let style = IntegerFormatStyle<Int64>.number.locale(l.locale)
-        return count.sum.formatted(compact ? style.notation(.compactName) : style) + (count.missingEvents > 0 ? "+" : "")
+        let total = compact ? TokenCountDisplay.compact(count.sum) : count.sum.formatted(.number.locale(l.locale))
+        return total + (count.missingEvents > 0 ? "+" : "")
     }
 }
 

@@ -18,6 +18,7 @@
 .an-overview { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); align-items: start; gap: 13px; }
 .an-overview.an-grid-single { grid-template-columns: minmax(0,1fr); }
 .an-overview.an-compact { gap: 9px; }
+.an-module-grip { display: block; margin: 0 0 2px auto; padding: 0 5px; border: 0; background: transparent; color: var(--muted); cursor: grab; line-height: 16px; }
 .an-overview.an-compact > .an-panel { padding: 13px; gap: 9px; }
 .an-wide { grid-column: 1/-1; }
 .an-panel {
@@ -230,3 +231,7 @@ button.an-breakdown:hover { background: var(--hover); }
 .an-activity-totals > div { display: grid; gap: 4px; }
 .an-activity-totals strong { font-size: 18px; font-variant-numeric: tabular-nums; }
 .an-activity-totals span { font-size: 11px; }
+.an-speed-summary { display: flex; flex-wrap: wrap; gap: 12px 26px; margin: 10px 0; }
+.an-speed-chart { display: grid; grid-template-columns: repeat(60, minmax(0, 1fr)); gap: 2px; height: 220px; margin-top: 5px; border-bottom: 1px solid var(--border); }
+.an-speed-chart span { display: flex; align-items: end; }
+.an-speed-chart i { width: 100%; background: #2cbfa1; border-radius: 2px 2px 0 0; }

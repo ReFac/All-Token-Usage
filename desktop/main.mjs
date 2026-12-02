@@ -4,7 +4,7 @@ import { mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promise
 import { homedir, tmpdir } from 'node:os'
 import { isAbsolute, join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
-import { CollectorWorker, collectorCommand } from './worker.mjs'
+import { CollectorWorker, terminalCommand } from './worker.mjs'
 import { checkNotice, checkRelease, installRelease, launchDetached, stageRelease } from './updates.mjs'
 
 const title = 'All Token Usage'
@@ -25,7 +25,7 @@ function currentAppIcon(settings = preferences) {
 const collector = new CollectorWorker(packaged)
 const monitor = new CollectorWorker(packaged)
 const pages = new Set(['overview', 'conversations', 'models', 'sources', 'accounts', 'settings', 'remote', 'pricing'])
-const operations = new Set(['snapshot', 'refresh', 'settings', 'sources', 'conversations', 'accounts', 'quota', 'ssh', 'pricing', 'transfer', 'reset', 'cursor', 'tray', 'hostSettings'])
+const operations = new Set(['snapshot', 'refresh', 'settings', 'sources', 'conversations', 'accounts', 'quota', 'ssh', 'pricing', 'transfer', 'reset', 'cursor', 'tray', 'hostSettings', 'remotePolling', 'liveSpeed'])
 const selectedFiles = new Map()
 const hostPattern = /^(?:[A-Za-z0-9_.-]+@)?(?:[A-Za-z0-9][A-Za-z0-9_.-]*|\[[0-9a-fA-F:]+\])$/
 let dashboard
@@ -33,6 +33,10 @@ let quickView
 let trayIdleTimer
 let tray
 let trayLanguage
+let trayLabel = ''
+let traySpeed = ''
+let traySpeedConfig
+let traySpeedTimer
 let preferences
 let refreshWork
 let lastRefreshRevision
@@ -104,7 +108,7 @@ function createDashboard() {
   dashboard = makeWindow({ width: 1120, height: 760, minWidth: 735, minHeight: 540, show: false })
   dashboard.on('closed', () => {
     dashboard = undefined
-    if (!quickView) collector.closeWhenIdle()
+    if (!quickView && !traySpeedConfig) collector.closeWhenIdle()
   })
   dashboard.on('show', () => {
     dashboard.setSkipTaskbar(preferences?.showDock === false)
@@ -150,7 +154,7 @@ function showQuickView() {
     quickView.on('closed', () => {
       clearTimeout(trayIdleTimer)
       quickView = undefined
-      if (!dashboard) collector.closeWhenIdle()
+      if (!dashboard && !traySpeedConfig) collector.closeWhenIdle()
     })
     quickView.loadURL(entryPoint + '?surface=tray')
   }
@@ -206,13 +210,55 @@ function applyPreferences(settings, snapshot) {
       }
     }
   }
-  if (!tray || !snapshot) return
-  const label = settings.menuBarOptions?.label
-  const value = snapshot.summary
-  if (snapshot.trayLabel && label !== 'iconOnly') tray.setToolTip(title + ' · ' + snapshot.trayLabel)
-  else if (label === 'spendTotal' && value?.cost?.pricedEvents) {
-    tray.setToolTip(title + ' · ' + Intl.NumberFormat('en', { style: 'currency', currency: 'USD' }).format(value.cost.estimatedUSD))
-  } else tray.setToolTip(title)
+  if (snapshot) {
+    const label = settings.menuBarOptions?.label
+    const value = snapshot.summary
+    trayLabel = snapshot.trayLabel && label !== 'iconOnly' ? snapshot.trayLabel
+      : label === 'spendTotal' && value?.cost?.pricedEvents
+        ? Intl.NumberFormat('en', { style: 'currency', currency: 'USD' }).format(value.cost.estimatedUSD) : ''
+  }
+  updateTraySpeed(settings)
+  renderTrayTooltip()
+}
+
+function renderTrayTooltip() {
+  tray?.setToolTip([title, trayLabel, traySpeed].filter(Boolean).join(' · '))
+}
+
+function updateTraySpeed(settings) {
+  const options = settings.menuBarOptions
+  const enabled = tray && options?.showLiveSpeed === true
+  const origin = options?.tokenHost || 'all'
+  const interval = (settings.liveSpeedSeconds || 15) * 1000
+  const key = enabled ? JSON.stringify([origin, interval]) : null
+  if (key === (traySpeedConfig?.key ?? null)) return
+  clearTimeout(traySpeedTimer)
+  traySpeed = ''
+  traySpeedConfig = enabled ? { key } : undefined
+  if (!enabled) {
+    if (!dashboard && !quickView) collector.closeWhenIdle()
+    return
+  }
+  const config = traySpeedConfig
+  const number = new Intl.NumberFormat('en-US', { useGrouping: false, minimumFractionDigits: 1, maximumFractionDigits: 1 })
+  async function sample() {
+    if (traySpeedConfig !== config) return
+    let display = ''
+    try {
+      const { sessions, windowSeconds } = await collector.request('liveSpeed', { origin, tray: true })
+      if (sessions.length) {
+        const amount = sessions.reduce((sum, row) => sum + row.output, 0) / windowSeconds
+        display = number.format(amount) + '/s'
+      }
+    } catch {
+      // Leave the tooltip free of a stale rate when local usage cannot be read.
+    }
+    if (traySpeedConfig !== config) return
+    traySpeed = display
+    renderTrayTooltip()
+    traySpeedTimer = setTimeout(sample, interval)
+  }
+  traySpeedTimer = setTimeout(sample, 0)
 }
 
 function refresh(params) {
@@ -228,7 +274,7 @@ function refresh(params) {
       for (const window of visible) window.webContents.send('desktop:change', { kind: 'data' })
       if (!visible.length) {
         collector.request('trayStatus', {}).then(status => applyPreferences(status.settings, status))
-          .catch(() => {}).finally(() => { if (!dashboard && !quickView) collector.closeWhenIdle() })
+          .catch(() => {}).finally(() => { if (!dashboard && !quickView && !traySpeedConfig) collector.closeWhenIdle() })
       }
     }
     lastRefreshRevision = revision
@@ -309,13 +355,13 @@ async function installTerminal() {
   })
   if (previous !== null && !previous.includes(launcher)) return { path, existing: true }
   const runtime = join(process.resourcesPath, 'remote')
-  const command = collectorCommand(true, ['--cli'])
+  const command = terminalCommand(true)
   const text = windows
     ? '@echo off\r\nrem ' + launcher + '\r\nset "TOKEN_USAGE_RUNTIME_DIR=' + runtime.replaceAll('%', '%%') +
-      '"\r\n"' + command.entry.replaceAll('%', '%%') + '" --cli %*\r\n'
+      '"\r\n"' + command.entry.replaceAll('%', '%%') + '" %*\r\n'
     : '#!/bin/sh\n# ' + launcher + '\n' + (process.env.APPIMAGE
       ? 'exec ' + posixLiteral(process.env.APPIMAGE) + ' --terminal "$@"\n'
-      : 'export TOKEN_USAGE_RUNTIME_DIR=' + posixLiteral(runtime) + '\nexec ' + posixLiteral(command.entry) + ' --cli "$@"\n')
+      : 'export TOKEN_USAGE_RUNTIME_DIR=' + posixLiteral(runtime) + '\nexec ' + posixLiteral(command.entry) + ' "$@"\n')
   if (previous !== text) {
     await mkdir(target, { recursive: true })
     const staging = await mkdtemp(join(target, '.all-token-launcher-'))
@@ -373,6 +419,11 @@ function installHandlers() {
       throw new Error('Unknown collector request.')
     }
     if (method === 'refresh') return refresh(params)
+    if (method === 'remotePolling') {
+      const result = await monitor.request(method, params, 120_000)
+      emit('data')
+      return result
+    }
     if (method === 'hostSettings') {
       const result = await monitor.request(method, params, 240_000)
       if (Object.keys(result).length) emit('data')
@@ -388,7 +439,7 @@ function installHandlers() {
     if (method === 'accounts' && params.action === 'login') {
       const result = await collector.request(method, params)
       if (result.requiresTerminal) {
-        const command = collectorCommand(packaged, ['--cli', ...result.arguments])
+        const command = terminalCommand(packaged, result.arguments)
         await inTerminal(command.entry, command.args, command.env)
       } else emit('data')
       return result
@@ -522,7 +573,7 @@ async function smokeCheck() {
 
 async function start() {
   if (terminalFlag !== -1) {
-    const command = collectorCommand(packaged, ['--cli', ...process.argv.slice(terminalFlag + 1)])
+    const command = terminalCommand(packaged, process.argv.slice(terminalFlag + 1))
     const child = spawn(command.entry, command.args, { env: command.env, stdio: 'inherit', shell: false })
     child.once('error', () => app.exit(1))
     child.once('close', code => app.exit(code ?? 1))
@@ -584,6 +635,8 @@ app.on('activate', () => { if (!smoke && terminalFlag < 0) showDashboard() })
 app.on('window-all-closed', () => { if (!tray && !smoke && terminalFlag < 0) app.quit() })
 app.on('before-quit', () => {
   background.forEach(clearTimeout)
+  clearTimeout(traySpeedTimer)
+  traySpeedConfig = undefined
   collector.close()
   monitor.close()
 })

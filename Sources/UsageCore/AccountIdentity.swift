@@ -57,7 +57,7 @@ extension AccountProfiles {
             let selected = registry.active[provider.rawValue]
             let readings = quotas[provider.rawValue]
             let measured = readings.flatMap { !$0.windows.isEmpty || $0.planName != nil ? $0 : nil }
-            if ![.codex, .claude, .cursor].contains(provider) && registered.isEmpty {
+            if ![.codex, .claude, .cursor, .antigravity].contains(provider) && registered.isEmpty {
                 if measured != nil && quotaSelections[provider.rawValue] == nil {
                     identities[provider] = [.init(provider: provider, profileID: nil, isSelected: true, profileName: nil, loginName: nil)]
                 }
@@ -153,8 +153,11 @@ extension AccountProfiles {
                 || ["KIMI_MODEL_API_KEY", "KIMI_CODE_API_KEY", "KIMI_API_KEY"].contains { AccountProbe.credential(environment[$0]) != nil }
         case .antigravity:
             let directory = context.directory(".gemini/antigravity-cli", environment: "ANTIGRAVITY_CLI_DIR")
-            let credentials = directory.appending(path: "oauth_creds.json")
-            signedIn = hasSecret(accountJSON(credentials), keys: ["access_token", "refresh_token"])
+            let credentials = accountJSON(directory.appending(path: "oauth_creds.json"))
+            let signedIn = hasSecret(credentials, keys: ["access_token", "refresh_token"])
+            let usingADC = ["1", "true"].contains(environment["AGY_ADC_AUTH"]?.lowercased() ?? "")
+            let identity = signedIn && !usingADC ? googleIdentity(credentials["id_token"] as? String) : nil
+            return (signedIn, identity?.name, identity?.digest)
         case .grok, .devin:
             let directory = provider == .grok
                 ? context.directory(".grok", environment: "GROK_HOME")
@@ -164,6 +167,20 @@ extension AccountProfiles {
             return (false, nil, nil)
         }
         return (signedIn, nil, nil)
+    }
+
+    static func googleIdentity(_ token: String?) -> (name: String?, digest: String)? {
+        guard let token, token.utf8.count <= 24_000 else { return nil }
+        let parts = token.split(separator: ".", omittingEmptySubsequences: false)
+        guard parts.count == 3, !parts[0].isEmpty, !parts[2].isEmpty else { return nil }
+        var payload = parts[1].replacingOccurrences(of: "-", with: "+").replacingOccurrences(of: "_", with: "/")
+        payload += String(repeating: "=", count: (4 - payload.utf8.count % 4) % 4)
+        guard let data = Data(base64Encoded: payload), let claims = try? JSONFields.object(data),
+              let issuer = claims["iss"] as? String, ["accounts.google.com", "https://accounts.google.com"].contains(issuer),
+              let subject = claims["sub"] as? String, subject.range(of: #"^[A-Za-z0-9_.:-]{1,128}$"#, options: .regularExpression) != nil,
+              let digest = HostAccountIdentity.digest(subject, namespace: "id:") else { return nil }
+        let name = claims["email_verified"] as? Bool == true ? UsageAccountIdentity.safeName(claims["email"]) : nil
+        return (name, HostAccountIdentity.digest(name) ?? digest)
     }
 
     private static func accountJSON(_ file: URL) -> JSONObject {

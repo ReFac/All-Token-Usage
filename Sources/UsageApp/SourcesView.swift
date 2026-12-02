@@ -376,7 +376,7 @@ private struct SourceCard: View {
                 AccountNamesView(model: model, provider: provider)
             }
             if provider == .cursor, account?.message == "Allow Cursor sign-in access to load account quota." {
-                Button(l.text("Use Cursor sign-in…", "使用 Cursor 登录状态…")) {
+                Button(l.text("Use Grok Build sign-in…", "使用 Grok Build 登录状态…")) {
                     model.requestCursorQuotaAccess()
                 }
                 .font(.caption)

@@ -50,6 +50,7 @@ export function input(label, value = '', type = 'text') {
 export function empty(text) { return element('p', { class: 'empty' }, text) }
 
 const numberFormats = new Map()
+const compactTokenFormats = new Map()
 const dateFormats = new Map()
 
 export function timeLabel(value, language) {
@@ -65,6 +66,14 @@ export function number(value, language) {
   return numberFormats.get(language).format(value)
 }
 
+export function compactTokens(value, maximumFractionDigits = 1) {
+  if (!Number.isFinite(value)) return '—'
+  if (!compactTokenFormats.has(maximumFractionDigits)) {
+    compactTokenFormats.set(maximumFractionDigits, new Intl.NumberFormat('en-US', { notation: 'compact', maximumFractionDigits }))
+  }
+  return compactTokenFormats.get(maximumFractionDigits).format(value)
+}
+
 export function quotaWindows(row, t, language, measure = 'used') {
   const remaining = measure === 'remaining'
   return element('div', { class: 'stack' }, (row?.windows || []).map(window => {
@@ -73,10 +82,11 @@ export function quotaWindows(row, t, language, measure = 'used') {
     const secondary = used === null ? '—' : number(remaining ? used : 100 - used, language) + '%'
     const fill = element('div', { class: 'progress-value' })
     fill.style.width = (percentage || 0) + '%'
+    const windowName = window.name?.replace('Cursor Models', t('Grok Build Models', 'Grok Build 模型'))
     return element('div', { class: 'quota-window' },
       element('div', { class: 'quota-value' },
-        element('strong', {}, window.name), element('strong', { class: 'mono' }, percentage === null ? '—' : number(percentage, language) + '%')),
-      element('div', { class: 'progress-track', role: 'progressbar', 'aria-label': window.name, 'aria-valuenow': percentage, 'aria-valuemax': 100 }, fill),
+        element('strong', {}, windowName), element('strong', { class: 'mono' }, percentage === null ? '—' : number(percentage, language) + '%')),
+      element('div', { class: 'progress-track', role: 'progressbar', 'aria-label': windowName, 'aria-valuenow': percentage, 'aria-valuemax': 100 }, fill),
       element('div', { class: 'quota-value muted' },
         element('small', {}, (remaining ? t('Used', '已用') : t('Remaining', '剩余')) + ' ' + secondary),
         window.resetsAt && element('small', {}, timeLabel(window.resetsAt, language))))
@@ -88,8 +98,9 @@ export function reorderList(container, save) {
   let initial = []
   container.addEventListener('dragstart', event => {
     const grip = event.target.closest('[data-drag]')
-    origin = grip?.closest('[data-sort-id]')
-    if (!origin) return
+    const item = grip?.closest('[data-sort-id]')
+    if (item?.parentElement !== container) return
+    origin = item
     initial = [...container.children]
     event.dataTransfer.effectAllowed = 'move'
     event.dataTransfer.setData('text/plain', origin.dataset.sortId)
@@ -99,7 +110,8 @@ export function reorderList(container, save) {
   container.addEventListener('dragover', event => {
     if (!origin) return
     event.preventDefault()
-    const target = event.target.closest('[data-sort-id]')
+    let target = event.target.closest('[data-sort-id]')
+    while (target && target.parentElement !== container) target = target.parentElement?.closest('[data-sort-id]')
     if (!target || target === origin || target.parentElement !== container) return
     const children = [...container.children]
     if (children.indexOf(origin) < children.indexOf(target)) target.after(origin)

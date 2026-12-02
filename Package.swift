@@ -6,7 +6,7 @@ let package = Package(
     platforms: [.macOS(.v26)],
     products: [
         .executable(name: "TokenUsage", targets: ["UsageApp"]),
-        .executable(name: "token-usage", targets: ["UsageCLI"]),
+        .executable(name: "token-usage-native", targets: ["UsageCLI"]),
     ],
     targets: [
         .target(name: "CZstd", exclude: ["LICENSE", "UPSTREAM.md"]),

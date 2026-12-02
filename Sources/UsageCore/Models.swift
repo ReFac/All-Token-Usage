@@ -28,8 +28,8 @@ public enum Provider: String, Codable, CaseIterable, Identifiable, Sendable {
         switch self {
         case .codex: "Codex"
         case .claude: "Claude Code"
-        case .grok: "Grok"
-        case .cursor: "Cursor"
+        case .grok: "Grok Build CLI"
+        case .cursor: "Grok Build"
         case .antigravity: "Antigravity"
         case .opencode: "OpenCode"
         case .zcode: "ZCode"
@@ -45,7 +45,7 @@ public enum Provider: String, Codable, CaseIterable, Identifiable, Sendable {
         case .codex: "CX"
         case .claude: "CC"
         case .grok: "GK"
-        case .cursor: "CR"
+        case .cursor: "GB"
         case .antigravity: "AG"
         case .opencode: "OC"
         case .zcode: "ZC"
@@ -291,7 +291,8 @@ public struct UsageSnapshot: Sendable {
         var total = MeasuredCount()
         for (host, groups) in index.dailyTokens where origin.includes(host) {
             for (provider, count) in groups {
-                let removed = host == nil ? preferences.sourcePreference(for: provider).mode == .removed : isSourceRemoved(provider, origin: host)
+                let removed = !preferences.tracksCLIUsage(provider, on: host.map(UsageOrigin.remote) ?? .local)
+                    || (host == nil ? preferences.sourcePreference(for: provider).mode == .removed : isSourceRemoved(provider, origin: host))
                 if !removed { total.merge(count) }
             }
         }

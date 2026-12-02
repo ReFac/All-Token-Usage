@@ -51,6 +51,7 @@ struct DashboardScope: Equatable, Sendable {
     let day: Date
     let calendar: Calendar
     let excluded: UsageSourceExclusions
+    var project: HistoryProjectKey? = nil
 
     func includes(_ provider: Provider, origin host: String?) -> Bool {
         (self.provider == nil || self.provider == provider) && origin.includes(host)
@@ -58,13 +59,19 @@ struct DashboardScope: Equatable, Sendable {
     }
 
     func records(in snapshot: UsageSnapshot) -> [UsageRecord] {
-        if provider == nil, origin == .all, excluded.isEmpty, from == nil, until == nil { return snapshot.records }
-        return snapshot.records.filter { row in
-            guard includes(row.provider, origin: row.origin) else { return false }
-            if let from, row.timestamp.map({ $0 >= from }) != true { return false }
-            if let until, row.timestamp.map({ $0 < until }) != true { return false }
-            return true
+        let rows: [UsageRecord]
+        if provider == nil, origin == .all, excluded.isEmpty, from == nil, until == nil {
+            rows = snapshot.records
+        } else {
+            rows = snapshot.records.filter { row in
+                guard includes(row.provider, origin: row.origin) else { return false }
+                if let from, row.timestamp.map({ $0 >= from }) != true { return false }
+                if let until, row.timestamp.map({ $0 < until }) != true { return false }
+                return true
+            }
         }
+        guard let project else { return rows }
+        return conversations(in: snapshot, records: rows).filter { HistoryProjectKey($0) == project }.flatMap(\.records)
     }
 
     func conversations(in snapshot: UsageSnapshot, records: [UsageRecord]) -> [ConversationUsage] {

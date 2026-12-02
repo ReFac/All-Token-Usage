@@ -152,6 +152,8 @@ struct QuotaMenu: View {
                 Divider()
                 Button(l.text("Manage accounts", "管理账户")) { openSettings(.accounts) }
             }
+            Divider()
+            MenuLiveSpeedToggle(model: model)
         } label: {
             Label(title, systemImage: "slider.horizontal.3").labelStyle(.iconOnly)
         }

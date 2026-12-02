@@ -188,6 +188,8 @@ final class UsageAppModel {
     @ObservationIgnored private var pollTask: Task<Void, Never>?
     @ObservationIgnored private var automaticScan: Task<Void, Never>?
     @ObservationIgnored private var settingsWrite: Task<Void, Never>?
+    @ObservationIgnored private var menuSpeedTask: Task<Void, Never>?
+    @ObservationIgnored private var menuSpeedSelection: MenuSpeedSelection?
     @ObservationIgnored private var lastAutomaticUpdate = Date.distantPast
     @ObservationIgnored private var settingsRevision = 0
     @ObservationIgnored private var savedSettingsRevision = 0
@@ -216,14 +218,25 @@ final class UsageAppModel {
         set { interface.layoutScope = newValue }
     }
     var snapshot = UsageSnapshot()
+    private(set) var menuOutputSpeed: LiveOutputSpeed?
     private(set) var tokenMenuRevision = 0
-    var settings = AppSettings() {
+    var settings: AppSettings {
         didSet {
+            if pollTask != nil { configureMenuOutputSpeed() }
+            if oldValue.hostCLISwitches != settings.hostCLISwitches { tokenMenuRevision += 1 }
             if widgetRevision > 0, oldValue.menuBar.quotaWindowPreference != settings.menuBar.quotaWindowPreference
-                || oldValue.providerLogoStyle != settings.providerLogoStyle {
+                || oldValue.providerLogoStyle != settings.providerLogoStyle || oldValue.hostCLISwitches != settings.hostCLISwitches {
                 publishWidgets()
             }
         }
+    }
+
+    private struct MenuSpeedSelection: Equatable {
+        let origin: UsageOrigin
+        let interval: Int
+        let switches: [String: HostCLISwitches]?
+        let sources: [String: SourcePreference]?
+        let remoteHosts: [RemoteHost]
     }
     private var automaticSyncRunning = false
     var isSyncing: Bool { isRefreshing || automaticSyncRunning || isRefreshingPrices }
@@ -250,8 +263,10 @@ final class UsageAppModel {
 
     init(paths: AppPaths = AppPaths()) {
         self.paths = paths
+        let store = AppSettingsStore(paths: paths)
+        settings = (try? store.read()) ?? AppSettings()
         engine = UsageEngine(paths: paths)
-        settingsWriter = SettingsWriter(store: AppSettingsStore(paths: paths))
+        settingsWriter = SettingsWriter(store: store)
         interface = DesktopSelection.load(at: paths)
     }
 
@@ -294,10 +309,54 @@ final class UsageAppModel {
                 await wakeups.wait(until: engine.nextPoll)
             }
         }
+        configureMenuOutputSpeed()
     }
 
     func refresh(_ provider: Provider? = nil, origin: UsageOrigin = .all) {
         runManualCheck(provider: provider, fetch: .all, origin: origin)
+    }
+
+    func liveOutputRecords(provider: Provider?, origin: UsageOrigin) async throws -> [UsageRecord] {
+        try await engine.liveOutputRecords(provider: provider, origin: origin)
+    }
+
+    func releaseLiveOutputCache() async {
+        guard menuSpeedSelection == nil else { return }
+        await engine.releaseLiveOutputCache()
+    }
+
+    private func configureMenuOutputSpeed() {
+        let selection = settings.showMenuBar && settings.menuBar.showsLiveSpeed
+            ? MenuSpeedSelection(origin: settings.menuBar.tokenUsageHost, interval: settings.liveSpeedInterval,
+                                 switches: settings.hostCLISwitches, sources: settings.sourceOptions,
+                                 remoteHosts: settings.remoteHosts) : nil
+        guard selection != menuSpeedSelection else { return }
+        menuSpeedSelection = selection
+        menuSpeedTask?.cancel()
+        menuSpeedTask = nil
+        menuOutputSpeed = nil
+        guard let selection else {
+            if page != .outputSpeed { Task { await releaseLiveOutputCache() } }
+            return
+        }
+        menuSpeedTask = Task(priority: .utility) { [weak self] in
+            var observer = LiveOutputSpeed.Observer()
+            while !Task.isCancelled {
+                let rows = await self?.readMenuSpeed(origin: selection.origin)
+                guard self != nil, !Task.isCancelled else { return }
+                var reading: LiveOutputSpeed?
+                if let rows {
+                    let sample = observer.sample(rows, at: .now, interval: selection.interval)
+                    reading = sample.sessions.isEmpty ? nil : sample
+                }
+                self?.menuOutputSpeed = reading
+                try? await Task.sleep(for: .seconds(selection.interval), tolerance: .seconds(1))
+            }
+        }
+    }
+
+    private func readMenuSpeed(origin: UsageOrigin) async -> [UsageRecord]? {
+        try? await liveOutputRecords(provider: nil, origin: origin)
     }
 
     func refreshQuota(_ provider: Provider) {
@@ -308,10 +367,36 @@ final class UsageAppModel {
         try await engine.sourceHook(provider, action: action)
     }
 
-    func refreshChecks(for provider: Provider? = nil, usage: Bool = true, quota: Bool = true) {
+    func refreshChecks(for provider: Provider? = nil, usage: Bool = true, quota: Bool = true, origin: UsageOrigin = .local) {
         guard usage || quota else { return }
         let fetch: UsageEngine.CheckKind = usage && quota ? .all : usage ? .usage : .quota
-        runManualCheck(provider: provider, fetch: fetch, reportInSettings: true, origin: .local)
+        runManualCheck(provider: provider, fetch: fetch, reportInSettings: true, origin: origin)
+    }
+
+    func savePolling(on host: UsageOrigin, provider: Provider?, changes: [(PollingKind, Int?)]) {
+        guard case .remote(let destination) = host else {
+            modifySettings { settings in
+                for (kind, seconds) in changes { settings.setPollingInterval(seconds, kind: kind, for: provider) }
+            }
+            return
+        }
+        guard !isRefreshing else { return }
+        isRefreshing = true
+        checkRefreshMessage = nil
+        Task {
+            defer { isRefreshing = false }
+            await settingsWrite?.value
+            await automaticScan?.value
+            let revision = settingsRevision
+            do {
+                accept(try await engine.setRemotePolling(destination: destination, provider: provider, changes: changes),
+                       readingRevision: revision)
+                checkRefreshMessage = language.text("Polling intervals saved on \(destination).", "已保存 \(destination) 的检测频率。")
+            } catch {
+                checkRefreshMessage = language.text("Could not save polling intervals on \(destination).",
+                                                    "无法保存 \(destination) 的检测频率。")
+            }
+        }
     }
 
     func refreshHostSettings(origin: UsageOrigin) {
@@ -455,7 +540,7 @@ final class UsageAppModel {
                     force: true, provider: .cursor, fetch: .quota, allowCursorKeychainPrompt: true
                 ), readingRevision: revision)
             } catch {
-                actionMessage = language.text("Could not refresh Cursor quota.", "无法刷新 Cursor 配额。")
+                actionMessage = language.text("Could not refresh Grok Build quota.", "无法刷新 Grok Build 配额。")
             }
         }
     }
@@ -619,7 +704,7 @@ final class UsageAppModel {
                 let revision = settingsRevision
                 accept(try await engine.load(), readingRevision: revision)
                 let label = url.pathExtension.lowercased() == "csv"
-                    ? language.text("Cursor account events imported", "已导入 Cursor 账户事件")
+                    ? language.text("Grok Build account events imported", "已导入 Grok Build 账户事件")
                     : language.text("Events imported", "已导入的事件数")
                 actionMessage = label + " · " + count.formatted(.number.locale(language.locale))
             } catch {
@@ -826,15 +911,18 @@ private struct SettingsDelta: Sendable {
             current.setAppearance(next.appearanceOverride(for: surface), for: surface)
         }
         if previous.menuBar.showsMultipleAccountLabels != next.menuBar.showsMultipleAccountLabels { current.menuBar.showsMultipleAccountLabels = next.menuBar.showsMultipleAccountLabels }
+        if previous.menuBar.showsLiveSpeed != next.menuBar.showsLiveSpeed { current.menuBar.showsLiveSpeed = next.menuBar.showsLiveSpeed }
         if previous.menuBar.preferredTab != next.menuBar.preferredTab { current.menuBar.preferredTab = next.menuBar.preferredTab }
         if previous.menuBar.tokenTrendRange != next.menuBar.tokenTrendRange { current.menuBar.tokenTrendRange = next.menuBar.tokenTrendRange }
         if previous.menuBar.tokenSections != next.menuBar.tokenSections { current.menuBar.tokenSections = next.menuBar.tokenSections }
         if previous.menuBar.tokenUsageHost != next.menuBar.tokenUsageHost { current.menuBar.tokenUsageHost = next.menuBar.tokenUsageHost }
         if previous.modelUsageColumns != next.modelUsageColumns { current.modelUsageColumns = next.modelUsageColumns }
         if previous.dashboardFilters != next.dashboardFilters { current.dashboardFilters = next.dashboardFilters }
+        if previous.liveSpeedSeconds != next.liveSpeedSeconds { current.liveSpeedSeconds = next.liveSpeedSeconds }
         mergeHostChanges(previous.hostViewOrigins, next.hostViewOrigins, into: &current.hostViewOrigins)
         mergeHostChanges(previous.quotaAccountHostPreferences, next.quotaAccountHostPreferences, into: &current.quotaAccountHostPreferences)
         current.mergeSourceChanges(from: previous, to: next)
+        current.mergeCLISwitches(from: previous, to: next)
         current.mergeCodexAliasChanges(from: previous, to: next)
         current.mergeQuotaAliasChanges(from: previous, to: next)
         if previous.menuBar.customOrder != next.menuBar.customOrder { current.menuBar.customOrder = next.menuBar.customOrder }
@@ -854,6 +942,9 @@ private struct SettingsDelta: Sendable {
         }
         if previous.providerOrder != next.providerOrder { current.providerOrder = next.providerOrder }
         if previous.menuBar.showsPlanQuota != next.menuBar.showsPlanQuota { current.menuBar.showsPlanQuota = next.menuBar.showsPlanQuota }
+        if previous.menuBar.showsStatusQuota != next.menuBar.showsStatusQuota {
+            current.menuBar.showsStatusQuota = next.menuBar.showsStatusQuota
+        }
         if previous.menuBar.label != next.menuBar.label { current.menuBar.label = next.menuBar.label }
         if previous.menuBar.density != next.menuBar.density { current.menuBar.density = next.menuBar.density }
         if previous.menuBar.measure != next.menuBar.measure { current.menuBar.measure = next.menuBar.measure }
@@ -924,6 +1015,16 @@ private struct SettingsDelta: Sendable {
 @MainActor
 enum AppIconAsset {
     private static var cached: (style: AppIconStyle, image: NSImage)?
+
+    static let menuBarImage: NSImage = {
+        let image = NSImage(size: AppIconArtwork.menuBarSize, flipped: false) { rect in
+            guard let context = NSGraphicsContext.current?.cgContext else { return false }
+            AppIconArtwork.drawMenuBarMark(in: context, rect: rect)
+            return true
+        }
+        image.isTemplate = true
+        return image
+    }()
 
     static func image(for style: AppIconStyle) -> NSImage? {
         if let cached, cached.style == style { return cached.image }

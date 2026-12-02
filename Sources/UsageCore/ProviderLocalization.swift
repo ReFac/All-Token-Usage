@@ -2,20 +2,20 @@ import Foundation
 
 public extension AppLanguage {
     func quotaTitle(_ name: String) -> String {
-        guard isChinese else { return name }
+        guard isChinese else { return name.replacingOccurrences(of: "Cursor Models", with: "Grok Build Models") }
         let names = [
             "Five-hour limit": "5 小时上限", "Weekly limit": "每周上限", "Monthly limit": "每月上限",
             "Daily limit": "每日上限", "Primary limit": "主要上限", "Secondary limit": "次要上限",
             "Monthly code limit": "每月编程上限", "Token limit": "Token 上限", "Usage limit": "用量上限",
             "Monthly membership credits": "每月会员共享额度",
-            "Cursor Models": "Cursor 模型", "Other Models": "其他模型", "Plan": "套餐",
+            "Cursor Models": "Grok Build 模型", "Other Models": "其他模型", "Plan": "套餐",
             "On-demand limit": "按需用量上限",
         ]
         return name.components(separatedBy: " · ").map { names[$0] ?? $0 }.joined(separator: " · ")
     }
 
     func accountNote(_ message: String) -> String {
-        guard isChinese else { return message }
+        guard isChinese else { return message.replacingOccurrences(of: "Cursor", with: "Grok Build") }
         switch message {
         case "The selected account configuration is unavailable.":
             return "无法读取所选账户的配置。"
@@ -36,7 +36,7 @@ public extension AppLanguage {
         case "The provider did not return account quota. Check your sign-in or API key.":
             return "服务商未返回账户配额。请检查登录状态或 API 密钥。"
         case "Cursor account quota is available in the Cursor dashboard.":
-            return "可在 Cursor 账户面板查看配额。"
+            return "可在 Grok Build 账户面板查看配额。"
         case "Grok account quota is available through /usage in Grok Build.":
             return "可在 Grok Build 中使用 /usage 查看账户配额。"
         case "Claude Code quota requires a status-line snapshot or the /usage command.":
@@ -64,32 +64,32 @@ public extension AppLanguage {
         case "The provider returned no quota windows.":
             return "服务商未返回任何配额周期。"
         case "Set CURSOR_USAGE_COOKIE to read Cursor quota from the dashboard.":
-            return "设置 CURSOR_USAGE_COOKIE 后可从 Cursor 账户面板读取配额。"
+            return "设置 CURSOR_USAGE_COOKIE 后可从 Grok Build 账户面板读取配额。"
         case "Allow Cursor sign-in access to load account quota.":
-            return "允许访问 Cursor 登录状态后可读取账户配额。"
+            return "允许访问 Grok Build 登录状态后可读取账户配额。"
         case "Sign in to Cursor to load account quota.":
-            return "登录 Cursor 后可读取账户配额。"
+            return "登录 Grok Build 后可读取账户配额。"
         case "Allow Cursor sign-in access to load dashboard token usage.":
-            return "允许访问 Cursor 登录状态后可读取账户面板的 Token 用量。"
+            return "允许访问 Grok Build 登录状态后可读取账户面板的 Token 用量。"
         case "Sign in to Cursor to load dashboard token usage.":
-            return "登录 Cursor 后可读取账户面板的 Token 用量。"
+            return "登录 Grok Build 后可读取账户面板的 Token 用量。"
         case "Cursor dashboard token usage is temporarily unavailable.":
-            return "暂时无法读取 Cursor 账户面板的 Token 用量。"
+            return "暂时无法读取 Grok Build 账户面板的 Token 用量。"
         case "Cursor dashboard returned an incomplete usage history.":
-            return "Cursor 账户面板返回的用量记录不完整。"
+            return "Grok Build 账户面板返回的用量记录不完整。"
         case "The Cursor sign-in expired. Sign in again in Cursor.":
-            return "Cursor 登录已过期，请在 Cursor 中重新登录。"
+            return "Grok Build 登录已过期，请在 Grok Build 中重新登录。"
         case "Cursor reports unlimited account quota.":
-            return "Cursor 报告此账户的配额不限量。"
+            return "Grok Build 报告此账户的配额不限量。"
         case "CLI executable not found.":
             return "未找到 CLI 可执行文件。"
         default:
-            return message
+            return message.replacingOccurrences(of: "Cursor", with: "Grok Build")
         }
     }
 
     func sourceNote(_ message: String) -> String {
-        guard isChinese else { return message }
+        guard isChinese else { return message.replacingOccurrences(of: "Cursor", with: "Grok Build") }
         for suffix in [CursorHooks.usageNote,
                        "Cursor IDE conversation metadata is available. Token counts appear only when Cursor reports usage for the conversation."]
         where message.hasSuffix(" " + suffix) {
@@ -112,15 +112,15 @@ public extension AppLanguage {
         case "Reads Grok Build's saved usage and completed session turns. Some older versions did not save model usage.":
             return "读取 Grok Build 保存的用量及已完成轮次。部分旧版本未保存模型用量。"
         case "Reads Cursor CLI structured results. Interactive history does not expose token counts. Auto-routed usage can lack a resolved model.":
-            return "读取 Cursor CLI 的结构化结果。交互式历史不包含 Token 计数，自动路由记录可能缺少实际模型。"
+            return "读取 Grok Build CLI 的结构化结果。交互式历史不包含 Token 计数，自动路由记录可能缺少实际模型。"
         case "No Cursor usage files were found. Capture a headless CLI run or import a recorded file.":
-            return "未找到 Cursor 用量文件。可捕获非交互式 CLI 运行，或导入已记录的文件。"
+            return "未找到 Grok Build 用量文件。可捕获非交互式 CLI 运行，或导入已记录的文件。"
         case "Cursor files were found without recorded token counts. Capture a headless CLI run or import a recorded file.":
-            return "已找到 Cursor 文件，但其中没有记录 Token 计数。可捕获非交互式 CLI 运行，或导入已记录的文件。"
+            return "已找到 Grok Build 文件，但其中没有记录 Token 计数。可捕获非交互式 CLI 运行，或导入已记录的文件。"
         case "Cursor IDE conversation metadata is available. Token counts appear only when Cursor reports usage for the conversation.":
-            return "已读取 Cursor IDE 的会话信息。只有 Cursor 提供该会话的用量时，才显示 Token 计数。"
+            return "已读取 Grok Build IDE 的会话信息。只有 Grok Build 提供该会话的用量时，才显示 Token 计数。"
         case CursorHooks.usageNote:
-            return "读取 Cursor 桌面端钩子记录的每轮用量。子智能体用量和自动路由的实际模型可能缺失。"
+            return "读取 Grok Build 桌面端钩子记录的每轮用量。子智能体用量和自动路由的实际模型可能缺失。"
         case "Import an authorized usage export with explicit conversation, model, and token fields.":
             return "请导入含有对话、模型及 Token 计数的用量文件。"
         case "Rows without a vendor conversation ID are omitted from conversation usage.":
@@ -142,7 +142,7 @@ public extension AppLanguage {
         case "The source reader is unavailable.":
             return "用量采集器不可用。"
         default:
-            return message
+            return message.replacingOccurrences(of: "Cursor", with: "Grok Build")
         }
     }
 }

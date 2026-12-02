@@ -7,6 +7,7 @@ on:
       - ".github/workflows/desktop.yml"
       - "desktop/**"
       - "remote/**"
+      - "terminal/**"
       - "Tests/desktop_bridge_smoke.py"
       - "Sources/UsageApp/ProviderLogos/**"
   pull_request:
@@ -14,6 +15,7 @@ on:
       - ".github/workflows/desktop.yml"
       - "desktop/**"
       - "remote/**"
+      - "terminal/**"
       - "Tests/desktop_bridge_smoke.py"
       - "Sources/UsageApp/ProviderLogos/**"
   workflow_dispatch:
@@ -85,6 +87,14 @@ jobs:
       - name: Package native installers
         working-directory: desktop
         run: npm run dist
+      - name: Verify the bundled Rust Terminal command
+        shell: bash
+        run: |
+          expected="$(node --print "require('./desktop/package.json').version")"
+          terminal=desktop/build/collector/token-usage
+          if [ "$RUNNER_OS" = Windows ]; then terminal="$terminal.exe"; fi
+          actual="$("$terminal" --version | tr -d '\r')"
+          test "$actual" = "token-usage $expected"
       - name: Install and run the Windows desktop smoke
         if: runner.os == 'Windows'
         shell: pwsh
@@ -118,6 +128,7 @@ jobs:
           "$image" --appimage-extract >/dev/null
           test -x squashfs-root/AppRun
           test -x squashfs-root/resources/collector/token-usage-bridge
+          test -x squashfs-root/resources/collector/token-usage
       - name: Verify native renderer and collector
         env:
           DESKTOP_PLATFORM: ${{ runner.os == 'Windows' && 'win32' || 'linux' }}

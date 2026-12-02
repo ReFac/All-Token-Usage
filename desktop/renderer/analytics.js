@@ -1,3 +1,5 @@
+import { compactTokens, reorderList } from './dom.js';
+
 const chartSeries = {
   input: ['Input', '输入', '#4d9dff'],
   output: ['Output', '输出', '#43c4ab'],
@@ -17,7 +19,7 @@ export const dashboardSections = {
   subscriptionQuota: ['Remaining plan allowance', '套餐剩余额度'], dailyActivity: ['Daily activity', '每日活动'],
   tokenDistribution: ['Token distribution', 'Token 分布'], providers: ['CLI providers', 'CLI 提供方'],
   dailyUsage: ['Daily token usage', '每日 Token 用量'], byModel: ['By model', '按模型'],
-  byProject: ['By project', '按项目'], cursorAccount: ['Cursor account usage', 'Cursor 账户用量'],
+  byProject: ['By project', '按项目'], cursorAccount: ['Grok Build account usage', 'Grok Build 账户用量'],
   modelCosts: ['Estimated cost by model', '各模型预估成本'], recentConversations: ['Recent conversations', '最近对话'],
 };
 const layouts = {
@@ -104,7 +106,7 @@ function createContext(ctx, state) {
   const language = ctx.language || ctx.data?.settings?.language || 'english';
   const zh = /^(zh|simplifiedChinese)/i.test(language);
   const loc = zh ? 'zh-CN' : 'en-US';
-  const n = new Intl.NumberFormat(loc), compact = new Intl.NumberFormat(loc, {notation: 'compact', maximumFractionDigits: 2});
+  const n = new Intl.NumberFormat(loc);
   const usd = new Intl.NumberFormat(loc, {style: 'currency', currency: 'USD', minimumFractionDigits: 2, maximumFractionDigits: 6});
   const pct = new Intl.NumberFormat(loc, {style: 'percent', maximumFractionDigits: 2});
   const date = new Intl.DateTimeFormat(loc, {month: 'short', day: 'numeric'});
@@ -116,8 +118,10 @@ function createContext(ctx, state) {
   const value = (raw, abbreviated = false) => {
     const measured = normalizeMetric(raw);
     if (!Number.isFinite(measured)) return '—';
-    return (abbreviated ? compact : n).format(measured) + (raw?.missingEvents > 0 ? ' +' : '');
+    return (abbreviated ? compactTokens(measured, 2) : n.format(measured)) + (raw?.missingEvents > 0 ? ' +' : '');
   };
+  const compactRequests = (count) => Number.isFinite(count)
+    ? new Intl.NumberFormat(loc, {notation: 'compact', maximumFractionDigits: 2}).format(count) : '—';
   const cost = (entry) => entry?.pricedEvents ? usd.format(entry.estimatedUSD) + (entry.unpricedEvents > 0 ? ' +' : '') : '—';
   const percent = (amount) => Number.isFinite(amount) ? pct.format(amount) : '—';
   const formatDate = (raw, withTime = false) => {
@@ -128,7 +132,7 @@ function createContext(ctx, state) {
   const step = new Map((data.providers || []).map(provider => [provider.id || provider.provider, provider.name]));
   for (const source of data.sources || []) if (!step.has(source.provider)) step.set(source.provider, source.name);
   const providerName = (id) => step.get(id) || id;
-  return {...ctx, data, settings, state, l: label, value, cost, percent, loc, formatDate, month, providerName,
+  return {...ctx, data, settings, state, l: label, value, compactRequests, cost, percent, loc, formatDate, month, providerName,
     ui: ctx.ui || {}, filters: ctx.filters || {}, section: sectionLabels(language)};
 }
 
@@ -211,8 +215,9 @@ function metricCards(view, summary, expanded = false) {
   if (expanded) {
     cards.splice(2,1,[l('Input','输入'),value(summary.input,true),'↘','#58a6ff',value(summary.input)]);
     for (const key of ['output','cacheHit','cacheMiss','cacheWrite','cacheTokens','reasoning','events']) {
-      cards.push([textFor(view.loc,columns[key]),value(key === 'events' ? summary.eventCount : summary[key],true),'·','#738197',
-        value(key === 'events' ? summary.eventCount : summary[key])]);
+      const count = key === 'events' ? summary.eventCount : summary[key];
+      const amount = key === 'events' ? view.compactRequests(count) : value(count,true);
+      cards.push([textFor(view.loc,columns[key]),amount,'·','#738197',value(count)]);
     }
   }
   return e('div',{class:'an-metrics'},cards.map(([label, amount, icon, color, detail]) =>
@@ -525,12 +530,12 @@ function startDrag(event,id,grid,shown,cards,persist,state) {
 
 function quotaPanel(view) {
   const {data,ui,filters,l} = view;
-  if (filters.origin?.startsWith('remote:')) return null;
+  if (filters.origin?.startsWith('remote:') && !data.dashboardAccounts) return null;
   const order = view.settings.providerOrder || [];
   const tracked = (data.quotas || []).filter(row => row.windows?.length &&
     view.settings.polling?.[row.provider]?.quotaSeconds !== null);
   const codex = (data.codexAccounts || []).filter(row => row.status?.windows?.length &&
-    view.settings.polling?.codex?.quotaSeconds !== null);
+    view.settings.polling?.codex?.quotaSeconds !== null && view.settings.hostCLISwitches?.['local/codex']?.quotaVisible !== false);
   const activeProfiles = data.profiles?.profiles || [];
   const names = new Map();
   for (const provider of new Set(activeProfiles.map(row => row.provider))) {
@@ -538,7 +543,9 @@ function quotaPanel(view) {
     const selected = signed.find(row => row.isActive);
     if (signed.length > 1 && selected) names.set(provider, selected.label || selected.name);
   }
-  const accounts = [
+  const accounts = data.dashboardAccounts ? data.dashboardAccounts.map(row => ({...row.status, provider:row.provider,
+    accountName: data.dashboardAccounts.filter(other => other.provider === row.provider && other.identityKey).length > 1 ? row.label : null,
+    host: row.origin === 'local' ? l('This computer', '本机') : row.origin.replace(/^remote:/, '')})) : [
     ...tracked.filter(row => row.provider !== 'codex' || !codex.length).map(row => ({...row, accountName: names.get(row.provider)})),
     ...codex.map(row => ({...row.status, provider: 'codex', accountName: codex.length > 1 ? row.label : null})),
   ];
@@ -550,6 +557,7 @@ function quotaPanel(view) {
       e('article',{class:'an-quota'},e('header',{},providerMark(row.provider,{monochrome:view.settings.logoStyle==='monochrome'}),
         e('strong',{},view.providerName(row.provider)),row.planName && e('span',{class:'muted'},row.planName)),
         row.accountName && e('p',{class:'muted an-account-label'},row.accountName),
+        row.host && e('p',{class:'muted an-account-label'},row.host),
         row.windows.map(limit=>{
           const used=Math.min(100,Math.max(0,Number(limit.usedPercent)||0));
           const value=remaining?100-used:used;
@@ -710,7 +718,7 @@ function breakdownPanel(view, id, rows) {
 }
 
 function cursorPanel(view) {
-  if(view.filters.provider!=='cursor' || view.filters.origin?.startsWith('remote:'))return null;
+  if(view.filters.provider!=='cursor' || view.filters.origin?.startsWith('remote:') || view.filters.project!=null)return null;
   const info=view.data.cursorUsage || view.data.cursorImportedUsage;
   const entries=info?.buckets || info?.report?.buckets || info?.activityRows || info?.rows || info?.models || [];
   const {l}=view;
@@ -718,11 +726,11 @@ function cursorPanel(view) {
   return panel(view.section.cursorAccount,
     e('div',{class:'form-actions'},
       button(l('Refresh account usage','刷新账户用量'),()=>view.perform(()=>view.request('cursor',{action:'refresh'})),'button'),
-      button(l('Manage Cursor account','管理 Cursor 账户'),()=>{
-        view.update({ui:{accountsSearch:'Cursor'}});
+      button(l('Manage Grok Build account','管理 Grok Build 账户'),()=>{
+        view.update({ui:{accountsSearch:'Grok Build'}});
         view.choosePage('accounts');
       },'button quiet')),
-    !entries.length && e('p',{class:'muted'},view.data.cursorMessage || l('No Cursor account activity is available.','暂无 Cursor 账户用量。')),
+    !entries.length && e('p',{class:'muted'},view.data.cursorMessage?.replaceAll('Cursor', 'Grok Build') || l('No Grok Build account activity is available.','暂无 Grok Build 账户用量。')),
     entries.slice(0,expanded?entries.length:12).map(row=>e('div',{class:'an-breakdown'},
     e('span',{},e('strong',{},row.model||row.name||l('Unknown model','未知模型')),
       e('small',{class:'muted'},[view.formatDate(row.day || row.date), row.source?.toUpperCase()].filter(Boolean).join(' · '))),
@@ -735,6 +743,8 @@ function queryPage(view, extra={}) {
   const {filters,state} = view;
   const params = {origin:filters.origin||'all',period:filters.period||'all',...extra};
   if(filters.provider)params.provider=filters.provider;
+  if(params.project == null && filters.project != null)params.project=filters.project;
+  if(params.project === filters.project && filters.projectOrigin)params.projectOrigin=filters.projectOrigin;
   if(params.period==='custom'){params.from=filters.from;params.until=filters.until;}
   const key=JSON.stringify([params,view.data.revision||view.data.scannedAt||null,view.data.summary?.eventCount]);
   if(!state.conversations.has(key)){
@@ -752,6 +762,94 @@ function queryPage(view, extra={}) {
     }
   }
   return state.conversations.get(key);
+}
+
+function liveOutputPanel(view) {
+  const {l, filters, state} = view;
+  const interval = (view.settings.liveSpeedSeconds || 15) * 1000;
+  const query = {origin: filters.origin || 'all', provider: filters.provider || undefined,
+    project: filters.project, projectOrigin: filters.projectOrigin};
+  const key = JSON.stringify([query, interval]);
+  if (state.liveOutput?.key !== key) state.liveOutput = {key, due: 0};
+  const reading = state.liveOutput;
+  const target = e('div',{class:'stack'});
+  const value = new Intl.NumberFormat(view.loc, {maximumFractionDigits:2});
+  const rate = count => value.format(count) + l(' tokens/s',' Token/秒');
+  const draw = () => {
+    if (!reading.result?.sessions.length) {
+      target.replaceChildren(e('p', {class:'muted'}, reading.error
+        ? l('Could not read recent CLI usage.','无法读取近期 CLI 用量。')
+        : l('Waiting for a CLI to report output…','等待 CLI 报告输出…')));
+      return;
+    }
+    const {windowSeconds: seconds, sessions} = reading.result;
+    const total = sessions.reduce((sum, row) => sum + row.output, 0);
+    target.replaceChildren(
+      e('div',{class:'row'},e('strong',{class:'mono'},rate(total / seconds)),
+        e('small',{class:'muted'},l(`Average over the last ${seconds} s`,`近 ${seconds} 秒平均`))),
+      ...sessions.slice(0,12).map(row => e('div',{class:'row'},
+        providerMark(row.provider, {monochrome: view.settings.logoStyle === 'monochrome'}),
+        e('div',{class:'stack'},
+          e('strong',{},[view.providerName(row.provider),row.model].filter(Boolean).join(' · ')),
+          e('small',{class:'muted'},[row.title || row.conversationID,row.origin].filter(Boolean).join(' · '))),
+        e('span',{class:'mono'},rate(row.output / seconds)))));
+  };
+  let timer, running = true;
+  async function sample() {
+    if (!running) return;
+    if (!document.hidden) {
+      if (!reading.pending && Date.now() >= reading.due) {
+        reading.pending = view.request('liveSpeed', query).then(result => {
+          reading.result = result;
+          reading.error = false;
+        }).catch(() => {
+          reading.result = null;
+          reading.error = true;
+        }).finally(() => {
+          reading.pending = null;
+          reading.due = Date.now() + interval;
+        });
+      }
+      await reading.pending;
+      if (running) draw();
+    }
+    if (running) timer = setTimeout(sample, Math.max(1000, reading.due - Date.now(), document.hidden ? interval : 0));
+  }
+  draw();
+  timer = setTimeout(sample, Math.max(0, reading.due - Date.now()));
+  state.disposers.push(() => { running = false; clearTimeout(timer); });
+  return panel(l('Live CLI output','CLI 实时输出'), e('p',{class:'muted'},
+    l('Some CLIs report tokens at the end of a turn. SSH sessions update with their usage sync.',
+      '部分 CLI 会在一轮结束时报告 Token。SSH 会话随远程用量同步更新。')), target);
+}
+
+function outputSpeedPage(view) {
+  const { data, l } = view;
+  const speed = data.outputSpeed;
+  const heading = toolbar(view, l('Output token speed', '输出 Token 速度'),
+    l('Recorded output tokens per minute, measured when usage is logged.', '按用量记录时间统计每分钟的输出 Token。'));
+  const live = liveOutputPanel(view);
+  if (!speed?.peak) {
+    const message = speed ? l('No timed output usage in this view.', '当前视图没有带时间的输出用量。') : l('Loading…', '加载中…');
+    return [heading, live, panel(null, empty(view, message))];
+  }
+  const unit = l('tokens/min', 'Token/分钟');
+  const metric = (label, value) => e('div', {},
+    e('strong', { class: 'mono' }, view.value(value, true) + ' ' + unit),
+    e('div', { class: 'muted' }, label));
+  const largest = Math.max(1, ...speed.latestHour.map(minute => minute.tokens));
+  const caption = l('Latest recorded hour', '最近有记录的一小时');
+  return [heading, live, panel(null,
+    e('div', { class: 'an-speed-summary' },
+      metric(l('Average per active minute', '活跃分钟平均'), speed.average),
+      metric(l('Peak minute', '峰值分钟'), speed.peak.tokens)),
+    e('small', { class: 'muted' }, caption),
+    e('div', { class: 'an-speed-chart', role: 'img', 'aria-label': caption },
+      speed.latestHour.map(minute => e('span',
+        { title: view.formatDate(minute.start, true) + ' · ' + view.value(minute.tokens) + ' ' + unit },
+        e('i', { style: { height: (minute.tokens / largest * 100) + '%' } })))),
+    speed.missingEvents > 0 && e('p', { class: 'muted' },
+      l('Some records have no timestamp or output count.', '部分记录缺少时间或输出数量。')))];
 }
 
 function recentConversations(view) {
@@ -786,8 +884,10 @@ function overview(view) {
   const {data,l,settings,filters} = view;
   const scope=filters.provider?'provider':'overall';
   const defaults=layouts[scope];
-  const layout=settings.dashboardOptions?.enabled ? settings.dashboardOptions[scope] || {} : {};
-  const sections=unique([...(layout.sectionOrder||[]),...defaults]).filter(key=>defaults.includes(key)&&!(layout.hiddenSections||[]).includes(key));
+  const stored = settings.dashboardOptions?.[scope] || {};
+  const layout = settings.dashboardOptions?.enabled ? stored : {};
+  const sectionOrder = unique([...(stored.sectionOrder || []),...defaults]).filter(key => defaults.includes(key));
+  const sections = sectionOrder.filter(key => !(layout.hiddenSections || []).includes(key));
   const summary=data.summary;
   const title=filters.provider ? l(view.providerName(filters.provider)+' overview',view.providerName(filters.provider)+' 概览') : l('Usage overview','用量概览');
   const elements={
@@ -802,12 +902,22 @@ function overview(view) {
     cursorAccount:()=>cursorPanel(view), recentConversations:()=>recentConversations(view),
   };
   const grid=e('div',{class:'an-overview an-grid-'+(layout.columns||'automatic')+(layout.density==='compact'?' an-compact':'')});
+  const displayed = new Set();
   for (const key of sections) {
     const module=elements[key]();
     if(!module)continue;
     if(fullWidth.has(key))module.classList.add('an-wide');
+    module.setAttribute('data-sort-id', key);
+    module.prepend(e('button', {type:'button', class:'an-module-grip', draggable:'true', 'data-drag':'true',
+      title:l('Drag to reorder', '拖动以排序'), 'aria-label':l('Drag to reorder', '拖动以排序')}, '≡'));
     grid.append(module);
+    displayed.add(key);
   }
+  reorderList(grid, order => {
+    let index = 0;
+    const next = sectionOrder.map(key => displayed.has(key) ? order[index++] : key);
+    view.perform(() => view.patch({ dashboardOptions: { [scope]: { sectionOrder: next } } }));
+  });
   return [toolbar(view,title),grid];
 }
 
@@ -927,7 +1037,15 @@ export function renderAnalytics(root, ctx) {
     state.disposers.splice(0).forEach(dispose=>dispose());
     const view=createContext(ctx,state);
     const page=ctx.page;
-    const content=page==='models'?modelPage(view):['conversations','history','conversation'].includes(page)?conversationPage(view):overview(view);
+    let content;
+    switch (page) {
+      case 'models': content = modelPage(view); break;
+      case 'conversations':
+      case 'history':
+      case 'conversation': content = conversationPage(view); break;
+      case 'outputSpeed': content = outputSpeedPage(view); break;
+      default: content = overview(view);
+    }
     root.replaceChildren(e('div',{class:'an-page'},state.inlineError && e('p',{class:'an-inline-error',role:'alert'},state.inlineError),content));
     if(restore){
       const focused=document.getElementById(restore.id);

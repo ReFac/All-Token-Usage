@@ -1,10 +1,14 @@
 import SwiftUI
 import UsageCore
+import WidgetData
 
 struct MenuBarSettingsView: View {
     let model: UsageAppModel
 
     private var l: AppLanguage { model.language }
+    private var prefs: MenuBarPreferences { model.settings.menuBar }
+    private var statusUsesQuota: Bool { prefs.label == .quota && prefs.showsStatusQuota }
+    private var usesQuota: Bool { prefs.showsPlanQuota || statusUsesQuota }
     private var namedProviders: [Provider] {
         model.settings.orderedMenuBarProviders.filter { model.snapshot.showsAccountNames(for: $0) }
     }
@@ -25,7 +29,29 @@ struct MenuBarSettingsView: View {
                     get: { model.settings.showMenuBar },
                     set: { enabled in model.modifySettings { $0.showMenuBar = enabled } }
                 ))
-                Toggle(l.text("Show plan quotas", "显示套餐配额"), isOn: preference(\.showsPlanQuota))
+                Toggle(l.text("Show quota percentage in the menu bar", "在菜单栏图标旁显示配额百分比"), isOn: statusQuota)
+                    .help(l.text("Shows a label such as Codex 3% beside the icon.", "在菜单栏图标旁显示配额文字，例如 Codex 3%。"))
+                Picker(l.text("Status item label", "状态栏标签"), selection: statusLabel) {
+                    ForEach(MenuBarLabelStyle.allCases, id: \.self) { label in Text(label.title(l)).tag(label) }
+                }
+                MenuLiveSpeedToggle(model: model)
+                Toggle(l.text("Show multiple accounts in the status item", "在状态栏显示多个账户"),
+                       isOn: preference(\.showsMultipleAccountLabels))
+                    .disabled(!statusUsesQuota)
+
+                Divider()
+
+                Toggle(l.text("Show plan quotas in the popover", "在弹出菜单中显示套餐配额"), isOn: preference(\.showsPlanQuota))
+                Picker(l.text("Popover tab", "弹出菜单标签页"), selection: preference(\.preferredTab)) {
+                    ForEach(MenuBarTab.allCases) { tab in Text(tab.title(l)).tag(tab) }
+                }
+                .disabled(!prefs.showsPlanQuota)
+                Picker(l.text("Quota layout", "配额布局"), selection: preference(\.density)) {
+                    ForEach(MenuBarDensity.allCases, id: \.self) { density in Text(density.title(l)).tag(density) }
+                }
+                .disabled(!prefs.showsPlanQuota)
+
+                Divider()
                 HStack {
                     let title = l.text("Preferred quota window", "优先显示的配额周期")
                     Text(title)
@@ -40,30 +66,17 @@ struct MenuBarSettingsView: View {
                 }
                 .help(l.text("Applies to the menu bar, dashboard and quota widget. If the preferred period is unavailable, another reported limit is shown.",
                              "适用于菜单栏、仪表盘和配额小组件。没有所选周期时，会显示其他可用的配额。"))
-                Picker(l.text("Menu tab", "菜单标签页"), selection: preference(\.preferredTab)) {
-                    ForEach(MenuBarTab.allCases) { tab in Text(tab.title(l)).tag(tab) }
-                }
-                .disabled(!model.settings.menuBar.showsPlanQuota)
-                Picker(l.text("Status item label", "状态栏标签"), selection: preference(\.label)) {
-                    ForEach(MenuBarLabelStyle.allCases, id: \.self) { label in Text(label.title(l)).tag(label) }
-                }
-                Toggle(l.text("Show multiple accounts in the status item", "在状态栏显示多个账户"),
-                       isOn: preference(\.showsMultipleAccountLabels))
-                    .disabled(!model.settings.menuBar.showsPlanQuota || model.settings.menuBar.label != .quota)
                 Group {
-                    Picker(l.text("Plans host", "套餐主机"), selection: Binding(
+                    Picker(l.text("Quota host", "配额主机"), selection: Binding(
                         get: { model.menuPlanHost }, set: { model.menuPlanHost = $0 }
                     )) {
                         ForEach(model.menuPlanHosts, id: \.self) { origin in Text(origin.title(l)).tag(origin) }
-                    }
-                    Picker(l.text("Quota layout", "配额布局"), selection: preference(\.density)) {
-                        ForEach(MenuBarDensity.allCases, id: \.self) { density in Text(density.title(l)).tag(density) }
                     }
                     Picker(l.text("Quota sort", "配额排序"), selection: preference(\.order)) {
                         ForEach(MenuBarOrder.allCases, id: \.self) { order in Text(order.title(l)).tag(order) }
                     }
                 }
-                .disabled(!model.settings.menuBar.showsPlanQuota)
+                .disabled(!usesQuota)
             }
             .dashboardPanel()
 
@@ -94,8 +107,8 @@ struct MenuBarSettingsView: View {
                     }
                     .disabled(model.settings.menuBar.customOrder == nil && model.settings.menuBar.visibleProviders == nil)
                 }
-                Text(l.text("The menu shows providers with quota polling enabled and a reported limit. Use the handles in the menu to arrange providers in Custom order.",
-                            "菜单显示已启用配额检测且已报告额度的服务商。在自定义顺序下，拖动菜单中的手柄可调整顺序。"))
+                Text(l.text("Applies to the popover and menu bar quota labels. Only providers with quota polling enabled and a reported limit appear.",
+                            "适用于弹出菜单和菜单栏配额文字。仅显示已启用配额检测且已报告额度的服务商。"))
                     .font(.caption).foregroundStyle(.secondary)
                 ForEach(Array(model.settings.orderedMenuBarProviders.enumerated()), id: \.element) { position, provider in
                     Divider()
@@ -134,8 +147,8 @@ struct MenuBarSettingsView: View {
             Spacer()
             Toggle(l.text("Show \(provider.name) quotas", "显示 \(provider.name) 配额"), isOn: visibility(provider))
                 .labelsHidden().toggleStyle(.switch).controlSize(.small)
-                .disabled(!model.settings.menuBar.showsPlanQuota)
-                .help(l.text("Show \(provider.name) quotas in the menu bar", "在菜单栏显示 \(provider.name) 配额"))
+                .disabled(!usesQuota)
+                .help(l.text("Show \(provider.name) quotas in the popover and menu bar", "在弹出菜单和菜单栏显示 \(provider.name) 配额"))
             moveButton(provider, position: position, change: -1)
             moveButton(provider, position: position, change: 1)
         }
@@ -157,6 +170,24 @@ struct MenuBarSettingsView: View {
         .buttonStyle(.borderless)
         .help(title)
         .disabled(!model.settings.orderedMenuBarProviders.indices.contains(target))
+    }
+
+    private var statusQuota: Binding<Bool> {
+        Binding(get: { statusUsesQuota }, set: { enabled in
+            model.modifySettings {
+                $0.menuBar.showsStatusQuota = enabled
+                if enabled { $0.menuBar.label = .quota }
+            }
+        })
+    }
+
+    private var statusLabel: Binding<MenuBarLabelStyle> {
+        Binding(get: { prefs.label == .quota && !prefs.showsStatusQuota ? .iconOnly : prefs.label }, set: { label in
+            model.modifySettings {
+                $0.menuBar.label = label
+                if label == .quota { $0.menuBar.showsStatusQuota = true }
+            }
+        })
     }
 
     private func preference<Value>(_ path: WritableKeyPath<MenuBarPreferences, Value>) -> Binding<Value> {
@@ -215,29 +246,47 @@ struct MenuBarStatusLabel: View {
     private var title: String { l.text("Token Usage", "Token 用量") }
 
     var body: some View {
+        HStack(spacing: 5) {
+            Image(nsImage: AppIconAsset.menuBarImage)
+                .renderingMode(.template)
+                .accessibilityLabel(title)
+            statusText
+            if model.settings.menuBar.showsLiveSpeed, let speed = model.menuOutputSpeed {
+                let total = speed.tokensPerSecond.formatted(rateFormat)
+                Text(total + "/s")
+                    .monospacedDigit()
+                    .accessibilityLabel(l.text("Live CLI output \(total) tokens per second", "CLI 实时输出每秒 \(total) 个 Token"))
+            }
+        }
+        .accessibilityElement(children: .combine)
+    }
+
+    private var rateFormat: FloatingPointFormatStyle<Double> {
+        .number.grouping(.never).precision(.fractionLength(1)).locale(l.locale)
+    }
+
+    @ViewBuilder private var statusText: some View {
         switch model.settings.menuBar.label {
         case .iconOnly:
-            Label(title, systemImage: "chart.bar.xaxis").labelStyle(.iconOnly)
+            EmptyView()
         case .tokensToday:
             let host = model.settings.menuBar.tokenUsageHost
-            Label(Self.todayTokens(model, compact: true, origin: host), systemImage: "chart.bar.xaxis")
+            Text(Self.todayTokens(model, compact: true, origin: host))
                 .accessibilityLabel(l.text("Today's tokens", "今日 Token") + " " + Self.todayTokens(model, compact: false, origin: host))
         case .spendToday, .spendTotal:
             MenuSpendLabel(model: model, allTime: model.settings.menuBar.label == .spendTotal)
         case .quota:
             if let quotaLabels {
-                Label(quotaLabels.visible, systemImage: "gauge.with.dots.needle.50percent")
+                Text(quotaLabels.visible)
                     .accessibilityLabel(l.text("Account quota", "账户配额") + ", " + quotaLabels.accessible)
                     .help(quotaLabels.accessible)
-            } else {
-                Label(title, systemImage: "chart.bar.xaxis").labelStyle(.iconOnly)
             }
         }
     }
 
     private var quotaLabels: (visible: String, accessible: String)? {
         let now = Date()
-        let groups = QuotaMenuData.groups(snapshot: model.snapshot, settings: model.settings, now: now, origin: model.menuPlanHost)
+        let groups = QuotaMenuData.statusGroups(snapshot: model.snapshot, settings: model.settings, now: now, origin: model.menuPlanHost)
         let accounts = QuotaMenuData.statusAccounts(groups, showingMultiple: model.settings.menuBar.showsMultipleAccountLabels)
         let maxName = accounts.count > 1 ? 13 : 16
         let labels = accounts.compactMap { account -> (String, String)? in
@@ -256,8 +305,21 @@ struct MenuBarStatusLabel: View {
     static func todayTokens(_ model: UsageAppModel, compact: Bool, origin: UsageOrigin = .all) -> String {
         let total = model.snapshot.todayTokens(origin: origin, settings: model.settings)
         guard total.knownEvents > 0, !total.overflowed else { return "—" }
-        let style = IntegerFormatStyle<Int64>.number.locale(model.language.locale)
-        return total.sum.formatted(compact ? style.notation(.compactName) : style) + (total.missingEvents > 0 ? " +" : "")
+        let count = compact ? TokenCountDisplay.compact(total.sum) : total.sum.formatted(.number.locale(model.language.locale))
+        return count + (total.missingEvents > 0 ? " +" : "")
+    }
+}
+
+struct MenuLiveSpeedToggle: View {
+    let model: UsageAppModel
+
+    var body: some View {
+        let l = model.language
+        Toggle(l.text("Show live CLI output speed in menu bar", "在菜单栏显示 CLI 实时输出速度"),
+               isOn: Binding(get: { model.settings.menuBar.showsLiveSpeed },
+                             set: { value in model.modifySettings { $0.menuBar.showsLiveSpeed = value } }))
+            .help(l.text("Uses the Tokens tab’s host and the live output update interval.",
+                         "使用「用量」标签页所选主机及实时输出更新间隔。"))
     }
 }
 
@@ -280,15 +342,13 @@ private struct MenuSpendLabel: View {
         let key = Key(revision: snapshot.usageRevision ?? model.tokenMenuRevision, allTime: allTime,
                       day: Calendar.current.dateInterval(of: .day, for: Date())!, origin: model.settings.menuBar.tokenUsageHost,
                       exclusions: UsageSourceExclusions(snapshot: snapshot, settings: model.settings))
-        Group {
+        VStack(spacing: 0) {
             if let (lastKey, cost) = result, lastKey == key, cost.pricedEvents > 0 {
                 let amount = cost.estimatedUSD.formatted(.currency(code: "USD").precision(.fractionLength(2...6)).locale(language.locale))
                 let spend = "≈" + amount + (cost.unpricedEvents > 0 ? "+" : "")
-                Label(spend, systemImage: "dollarsign.circle")
+                Text(spend)
                     .accessibilityLabel((allTime ? language.text("Total estimated token spend", "累计估算 Token 成本")
                                          : language.text("Today's estimated token spend", "今日估算 Token 成本")) + " " + spend)
-            } else {
-                Label(language.text("Token Usage", "Token 用量"), systemImage: "chart.bar.xaxis").labelStyle(.iconOnly)
             }
         }
         .task(id: key) {

@@ -38,7 +38,7 @@ For a Windows or Ubuntu ARM64 desktop build, see the [native build instructions]
 2. Move **All Token Usage.app** to **Applications** and open it.
 3. On first launch, the app installs `token-usage` into `~/.local/bin` (invoke as `~/.local/bin/token-usage` or add `~/.local/bin` to your `PATH`).
 
-The desktop app shares its usage history, settings, official prices, and SSH hosts with the native Terminal CLI. It continues polling when the main window closes. The Dock icon appears whenever the window is open. In **Settings → General**, choose whether to keep it in the Dock after closing the window. Reopen **All Token Usage.app** from Applications to bring back the main window.
+The desktop app shares its usage history, settings, official prices, and SSH hosts with the Rust Terminal CLI. It continues polling when the main window closes. The Dock icon appears whenever the window is open. In **Settings → General**, choose whether to keep it in the Dock after closing the window. Reopen **All Token Usage.app** from Applications to bring back the main window.
 
 > [!NOTE]
 > The current macOS release uses ad-hoc signing. After verifying the archive against `SHA256SUMS.txt`, approve first launch via **System Settings → Privacy & Security → Open Anyway**.
@@ -56,12 +56,12 @@ ditto ./RemoteAgent ~/.local/bin/RemoteAgent
 
 ### Portable Terminal & SSH
 
-Download `All-Token-Usage-server.zip` on Linux or Windows (Python 3.9+ required; Codex Zstandard archives use Python 3.14 or the `zstd` command):
+On Linux or Windows, download the Terminal ZIP for your platform and architecture from Releases. The combined `All-Token-Usage-server.zip` includes the same binaries. Standalone collectors use Python 3.9 or later. Reading Codex Zstandard archives requires Python 3.14 or the `zstd` command.
 
 - **Linux**: run `./install.sh`
 - **Windows (PowerShell)**: run `.\install.ps1`
 
-Both installers set up `token-usage` and a compatibility `token-usage-agent` launcher. See [remote/README.md](remote/README.md) for details.
+Both installers set up the Rust `token-usage` binary and the `token-usage-agent` SSH compatibility command. The Windows and Ubuntu desktop packages bundle their collector. See the [Terminal and SSH guide](remote/README.md).
 
 ### Essential CLI Commands
 
@@ -75,7 +75,10 @@ token-usage refresh
 token-usage watch
 token-usage settings language zh-CN
 token-usage pricing refresh
+token-usage speed --cached --days 7
 ```
+
+Save the current host, date range, CLI and project under **Workspaces** in the desktop sidebar. Open **Output token speed** in the same sidebar to view the active-minute average, peak minute and latest recorded hour.
 
 ---
 
@@ -87,9 +90,9 @@ token-usage pricing refresh
 - 📊 **Interactive charts & conversation tree** — daily/hourly token charts (toggle Input, Output, Cache, Reasoning), 3–12 month activity calendar, project history, and root conversations with nested subagent/coordinator attribution
 - 📐 **Customizable overview layout** — show, hide, reorder sections, and adjust column layout & spacing separately for the All-CLI overview and individual CLI views
 - 📈 **Real-time account quotas & coding plans** — tracks quota windows and reset times across **12 quota providers**, with 5-hour vs. other window prioritization, per-CLI polling intervals (0.25–1,440 min), named account profiles (`account run`), and Codex banked reset redemption
-- 💰 **Official USD cost engine** — pulls standard per-million-token rates from 8 official vendor pricing pages (OpenAI, Anthropic, xAI, Google Gemini, Cursor, Z.ai, MiniMax, Moonshot AI) with cached fallback, tiered input pricing, and cache read/write rates
+- 💰 **Official USD cost engine** — pulls standard per-million-token rates from 8 official vendor pricing pages (OpenAI, Anthropic, xAI, Google Gemini, Grok Build, Z.ai, MiniMax, Moonshot AI) with cached fallback, tiered input pricing, and cache read/write rates
 - 🌐 **Remote SSH multi-host tracking** — discover aliases from OpenSSH config (including `Include` files), deploy the portable collector over SSH, and view per-host or unified **All hosts** reports with deduplicated account identities
-- 🔄 **Canonical JSON / JSONL & capture** — pipe Cursor CLI `stream-json` via `token-usage capture cursor`, import Cursor/Grok/OTLP telemetry, and import/export canonical usage records
+- 🔄 **Canonical JSON / JSONL & capture** — pipe legacy Cursor CLI `stream-json` via `token-usage capture cursor`, import Grok Build and OTLP telemetry, and import/export canonical usage records
 - 🔒 **Local-first & privacy-focused** — reads local CLI files without modifying them; never collects or uploads prompts, completions, or code; keeps credentials out of usage exports and SSH transfers
 - 🔏 **Ed25519-signed self-updates** — automatic or manual GitHub Release updates for desktop and Terminal (`token-usage updates check|install`), including seamless migration from `CLIs Token Usage.app`
 
@@ -103,13 +106,13 @@ Enable the full catalog in **Sources** or run `token-usage sources --all` to ins
 |---|---|---|
 | **Session Logs** | **Codex** (`codex`), **AStudio** (`acode`), **Every Code** (`every-code`) | Rollout JSONL under `~/.codex`, `~/.acode`, `~/.code` (including Codex `.zst` archives) |
 | | **Claude Code** (`claude`), **CodeBuddy** (`codebuddy`), **WorkBuddy** (`workbuddy`), **WorkBuddy AI** (`workbuddy-ai`) | `projects/**/*.jsonl` transcripts with assistant message deduplication |
-| | **Grok** (`grok`), **Gemini CLI** (`gemini`) | Grok Build ledgers / `updates.jsonl` / `signals.json`; Gemini `chats/session-*.json` or JSONL |
+| | **Grok Build CLI** (`grok`), **Gemini CLI** (`gemini`) | Grok Build ledgers / `updates.jsonl` / `signals.json`; Gemini `chats/session-*.json` or JSONL |
 | | **KIMI** (`kimi`), **Command Code** (`command-code`), **Muse Code** (`muse`) | Kimi `wire.jsonl` (`~/.kimi-code/sessions` / `~/.kimi/sessions`); Command Code & Muse session logs |
 | | **OpenClaw** (`openclaw`), **pi** (`pi`), **Dots** (`dots`), **oh-my-pi** (`omp`), **OmO** (`omo`), **Prime Agent** (`prime-agent`), **DeepAI Code** (`deepai`), **MiniMax Code** (`minimax-code`) | Per-turn JSONL session histories (`Dots` split from `pi` via provider marker) |
 | | **Craft Agents** (`craft`), **Droid** (`droid`), **Reasonix** (`reasonix`), **Cline CLI v3** (`cline`), **DeepSeek Harness** (`dsh`), **LM Studio** (`lmstudio`) | Workspace sessions, `.settings.json`, telemetry sidecars, `messages.json`, `.jsonl[.zst]`, finalized server logs |
 | **Databases & Editors** | **OpenCode** (`opencode`), **Kilo CLI** (`kilo-cli`), **Mimo Code** (`mimo`), **DuMate** (`dumate`) | OpenCode V1/V2 SQLite & legacy JSON; OpenCode-family SQLite stores |
 | | **Antigravity** (`antigravity`), **ZCode** (`zcode`), **Kiro** (`kiro`) | Conversation DBs & transcripts (`~/.gemini/antigravity*`, `~/.zcode`, `~/.kiro`) |
-| | **Cursor** (`cursor`) | Local IDE chat index, desktop capture hooks, `token-usage capture cursor`, CSV/OTLP import, & authorized account breakdown ([guide](docs/cursor-usage.md)) |
+| | **Grok Build** (`cursor`) | Local IDE chat index, desktop capture hooks, `token-usage capture cursor`, CSV/OTLP import, & authorized account breakdown ([guide](docs/cursor-usage.md)) |
 | | **GitHub Copilot App / CLI** (`copilot`), **GitHub Copilot Chat / Legacy CLI** (`copilot-chat`) | `session-store.db` / `data.db`; local OpenTelemetry file exports (`COPILOT_OTEL_FILE_EXPORTER_PATH`) |
 | | **Kilo Code** (`kilocode`), **Roo Code** (`roocode`) | Editor `globalStorage/.../tasks/*/ui_messages.json` |
 | | **OpenSquilla** (`opensquilla`), **Hermes Agent** (`hermes`), **Goose** (`goose`), **Devin** (`devin`), **Claude Science** (`claude-science`) | Local SQLite session/frame stores |
@@ -139,7 +142,7 @@ flowchart LR
 
 1. **Local & SSH collection** — The native macOS collector and portable Python runtime read session files, SQLite databases, and telemetry read-only without modifying source logs.
 2. **Token & cache accounting** — **Input** includes ordinary input, cache hits, and cache writes; **Cache miss** = `input − cache hits`; **Cache tokens** combines reported cache reads and writes; **Cache hit rate** = `sum(cache hits) / sum(inputs)` across requests reporting both counts. A dash (`—`) means unavailable, and `+` marks an aggregate with incomplete telemetry.
-3. **USD cost estimation** — Estimates apply official standard USD per-million-token rates (with input tiers and cache read/write rates) for OpenAI, Anthropic, xAI, Google Gemini, Cursor, Z.ai, MiniMax, and Moonshot AI, retaining prior successful rates if a pricing page is temporarily unreachable. Subscription fees, taxes, tool fees, and unpriced tokens are excluded.
+3. **USD cost estimation** — Estimates apply official standard USD per-million-token rates (with input tiers and cache read/write rates) for OpenAI, Anthropic, xAI, Google Gemini, Grok Build, Z.ai, MiniMax, and Moonshot AI, retaining prior successful rates if a pricing page is temporarily unreachable. Subscription fees, taxes, tool fees, and unpriced tokens are excluded.
 4. **Unified surfaces** — Desktop apps, menu bar, widgets, and Terminal CLI all read and write the same shared store (`~/Library/Application Support/CLI Token Usage` on macOS; `%LOCALAPPDATA%\CLI Token Usage` on Windows).
 
 ---
@@ -207,7 +210,7 @@ flowchart LR
 | `TOKEN_USAGE_SSH_CONFIG` | Use a custom OpenSSH config file (absolute path) | SSH client |
 | `TOKEN_USAGE_WSL_DISTRO` / `TOKEN_USAGE_WSL_USER` / `TOKEN_USAGE_WSL_HOME` | Discover and scan AI tools inside a Windows WSL distribution | Windows |
 | `CODEX_HOME` / `CLAUDE_CONFIG_DIR` / `GEMINI_HOME` / `GROK_HOME` | Override default home directories for Codex, Claude Code, Gemini, Grok | Collector / Hooks |
-| `CURSOR_USAGE_COOKIE` | Explicit `WorkosCursorSessionToken` override for Cursor quota | Cursor quota |
+| `CURSOR_USAGE_COOKIE` | Explicit `WorkosCursorSessionToken` override for Grok Build quota | Grok Build quota |
 | `KIMI_CODE_API_KEY` | Kimi Code Console key for Kimi Membership quota | Kimi quota |
 | `ZAI_CODING_PLAN_API_KEY` / `ZAI_CODING_PLAN_REGION` | GLM Coding Plan key and region (`cn` for BigModel) | GLM quota |
 | `TOKENTRACKER_TRAE_SQLCIPHER_KEY` / `TOKENTRACKER_TRAE_DB` / `TOKENTRACKER_TRAE_HOME` | Authorized 64-hex SQLCipher key or path override for TRAE International | TRAE |
@@ -334,12 +337,12 @@ During testing under ad-hoc signing, macOS registered the WidgetKit extension, t
 </details>
 
 <details>
-<summary><b>Cursor conversation counts or macOS App Management prompt</b></summary>
+<summary><b>Grok Build conversation counts or macOS App Management prompt</b></summary>
 
 <br/>
 
-- If macOS restricts access to Cursor's saved session data, open **Sources & Quota → Cursor** and select **Use Cursor sign-in…**, or set `CURSOR_USAGE_COOKIE`.
-- For exact CLI token counts, enable **Cursor desktop capture** (`token-usage cursor-hooks enable`), pipe headless CLI output through `token-usage capture cursor`, or import Cursor CSV / Enterprise OTLP telemetry. See [docs/cursor-usage.md](docs/cursor-usage.md).
+- If macOS restricts access to Grok Build's saved session data, open **Sources & Quota → Grok Build** and select **Use Grok Build sign-in…**, or set `CURSOR_USAGE_COOKIE`.
+- For exact CLI token counts, enable **Grok Build desktop capture** (`token-usage cursor-hooks enable`), pipe headless CLI output through `token-usage capture cursor`, or import Grok Build CSV / Enterprise OTLP telemetry. See [docs/cursor-usage.md](docs/cursor-usage.md).
 
 </details>
 

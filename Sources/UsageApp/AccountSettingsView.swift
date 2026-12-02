@@ -49,6 +49,8 @@ struct AccountSettingsView: View {
             .padding(9)
             .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 8))
 
+            AccountTrackingSwitches(model: model, origin: origin, query: query)
+
             if origin == .local {
                 localAccounts(query)
             } else {
@@ -136,6 +138,70 @@ struct AccountSettingsView: View {
     }
 }
 
+private struct AccountTrackingSwitches: View {
+    let model: UsageAppModel
+    let origin: UsageOrigin
+    let query: String
+
+    private struct Item: Hashable {
+        let provider: Provider
+        let host: UsageOrigin
+    }
+
+    var body: some View {
+        let l = model.language
+        let snapshot = model.snapshot
+        let hosts = model.settingsHosts.filter { $0 != .all && (origin == .all || origin == $0) }
+        let rows = hosts.flatMap { host in
+            let observed = Set(snapshot.hostSources(for: host).map(\.provider))
+                .union(snapshot.hostAccounts(for: host, settings: model.settings).map(\.provider))
+            return model.settings.orderedProviders.compactMap { provider -> Item? in
+                let enabled = model.settings.tracksCLIUsage(provider, on: host)
+                    && model.settings.showsCLIQuota(provider, on: host)
+                guard observed.contains(provider) || !enabled else { return nil }
+                guard query.isEmpty || SourceCatalog.matches(provider, query: query)
+                    || host.title(l).localizedStandardContains(query) else { return nil }
+                return Item(provider: provider, host: host)
+            }
+        }
+        if !rows.isEmpty {
+            VStack(alignment: .leading, spacing: 10) {
+                Text(l.text("Usage and quota switches", "用量与配额开关")).font(.headline)
+                Text(l.text("Turn off token tracking on a host or hide its account quota. Use the quota switch to hide a duplicate reading.",
+                            "可关闭指定主机的 Token 统计，或隐藏它的账户配额。配额重复时，可单独隐藏其中一条。"))
+                    .font(.caption).foregroundStyle(.secondary)
+                ForEach(rows, id: \.self) { row in
+                    Divider()
+                    HStack(spacing: 10) {
+                        ProviderMark(provider: row.provider)
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(row.provider.name).font(.body.weight(.medium))
+                            if origin == .all { Text(row.host.title(l)).font(.caption).foregroundStyle(.secondary) }
+                        }
+                        Spacer(minLength: 6)
+                        if Provider.usageProviders.contains(row.provider) {
+                            Toggle(l.text("Track tokens", "统计 Token"), isOn: Binding(
+                                get: { model.settings.tracksCLIUsage(row.provider, on: row.host) },
+                                set: { value in model.modifySettings { $0.setCLISwitch(row.provider, on: row.host, usage: value) } }
+                            ))
+                        }
+                        if SourceCatalog.quotaProviders.contains(row.provider) {
+                            Toggle(l.text("Show quota", "显示配额"), isOn: Binding(
+                                get: { model.settings.showsCLIQuota(row.provider, on: row.host) },
+                                set: { value in model.modifySettings { $0.setCLISwitch(row.provider, on: row.host, quota: value) } }
+                            ))
+                        }
+                    }
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
+                    .accessibilityElement(children: .contain)
+                }
+            }
+            .dashboardPanel()
+        }
+    }
+}
+
 private struct NativeAccountCard: View {
     let model: UsageAppModel
     let provider: Provider
@@ -184,8 +250,8 @@ private struct NativeAccountCard: View {
                     copy("~/.local/bin/token-usage account run \(provider.rawValue) --")
                 }
                 if provider == .cursor, activeID == nil {
-                    Link(l.text("Cursor usage dashboard", "Cursor 用量面板"), destination: URL(string: "https://cursor.com/dashboard/usage")!)
-                    Button(l.text("Use Cursor sign-in…", "使用 Cursor 登录…"), action: model.requestCursorQuotaAccess)
+                    Link(l.text("Grok Build usage dashboard", "Grok Build 用量面板"), destination: URL(string: "https://grok.com/dashboard")!)
+                    Button(l.text("Use Grok Build sign-in…", "使用 Grok Build 登录…"), action: model.requestCursorQuotaAccess)
                         .disabled(model.isRefreshing)
                 }
                 if provider == .claude {

@@ -1,15 +1,19 @@
 import Charts
 import SwiftUI
 import UsageCore
+import WidgetData
 
 enum DashboardPage: String, CaseIterable, Codable, Hashable {
-    case overview, conversations, models, sources, settings
+    case overview, conversations, models, outputSpeed, sources, settings
+
+    static let usagePages: [Self] = [.overview, .conversations, .models, .outputSpeed]
 
     var icon: String {
         switch self {
         case .overview: "chart.xyaxis.line"
         case .conversations: "bubble.left.and.bubble.right"
         case .models: "cpu"
+        case .outputSpeed: "speedometer"
         case .sources: "externaldrive.connected.to.line.below"
         case .settings: "gearshape"
         }
@@ -20,6 +24,7 @@ enum DashboardPage: String, CaseIterable, Codable, Hashable {
         case .overview: language.text("Overview", "概览")
         case .conversations: language.text("Conversations", "对话")
         case .models: language.text("Models", "模型")
+        case .outputSpeed: language.text("Output token speed", "输出 Token 速度")
         case .sources: language.text("Sources", "数据源")
         case .settings: language.text("Settings", "设置")
         }
@@ -82,7 +87,8 @@ struct DashboardView: View {
         let excluded = UsageSourceExclusions(snapshot: model.snapshot, settings: model.settings)
         let calendar = Calendar.current
         return DashboardScope(provider: provider, origin: origin, window: window, from: from, until: until,
-                              day: calendar.startOfDay(for: chartEnd), calendar: calendar, excluded: excluded)
+                              day: calendar.startOfDay(for: chartEnd), calendar: calendar, excluded: excluded,
+                              project: widgetProviderOverride == nil ? model.interface.workspaceProject : nil)
     }
 
     private var remoteOrigins: [String] {
@@ -96,6 +102,36 @@ struct DashboardView: View {
         var selection = filters
         update(&selection)
         model.modifySettings { $0.dashboardFilters = selection }
+    }
+
+    private func applyWorkspace(_ workspace: DashboardWorkspace, save: Bool) {
+        var selection = model.interface
+        if save {
+            var workspaces = selection.workspaces ?? []
+            if let index = workspaces.firstIndex(where: { $0.id == workspace.id }) { workspaces[index] = workspace }
+            else { workspaces.append(workspace) }
+            selection.workspaces = workspaces
+        }
+        selection.activeWorkspaceID = workspace.id
+        selection.workspaceProject = workspace.project
+        selection.dashboardProvider = workspace.provider
+        selection.conversation = nil
+        selection.historyProject = nil
+        if selection.page == .sources || selection.page == .settings { selection.page = .overview }
+        model.interface = selection
+        widgetHostOverride = nil
+        widgetProviderOverride = nil
+        widgetPeriodOverride = false
+        search = ""
+        saveFilters { $0 = workspace.filters }
+    }
+
+    private func clearWorkspaceProject() {
+        var selection = model.interface
+        selection.workspaceProject = nil
+        selection.historyProject = nil
+        selection.conversation = nil
+        model.interface = selection
     }
 
     private var usageProviders: [Provider] {
@@ -118,7 +154,16 @@ struct DashboardView: View {
 
     private var layoutScope: DashboardLayoutScope { provider == nil ? .overall : .provider }
 
-    private var showsCursorAccount: Bool { provider == .cursor && origin.includes(nil) }
+    private var effectiveLayout: DashboardLayoutPreferences {
+        let display = model.settings.dashboardDisplay
+        let stored = display.layout(for: layoutScope)
+        if display.enabled { return stored }
+        var layout = DashboardLayoutPreferences()
+        layout.sectionOrder = stored.sectionOrder
+        return layout
+    }
+
+    private var showsCursorAccount: Bool { provider == .cursor && origin.includes(nil) && reportScope.project == nil }
 
     var body: some View {
         NavigationSplitView {
@@ -133,6 +178,8 @@ struct DashboardView: View {
                     conversationReport
                 case .models:
                     modelPage
+                case .outputSpeed:
+                    outputSpeedPage
                 case .sources:
                     SourcesView(model: model)
                 case .settings:
@@ -144,7 +191,7 @@ struct DashboardView: View {
             .navigationTitle(model.page.title(l))
             .toolbar {
                 ToolbarItemGroup(placement: .automatic) {
-                    if model.page == .overview || model.page == .conversations || model.page == .models {
+                    if DashboardPage.usagePages.contains(model.page) {
                         Picker(l.text("Period", "时段"), selection: Binding(get: { window }, set: { item in
                             if item == .custom { editingRange = true }
                             else {
@@ -257,9 +304,16 @@ struct DashboardView: View {
             .padding(.top, 14)
             .padding(.bottom, 20)
 
+            DashboardWorkspaceMenu(model: model,
+                                   current: DashboardWorkspace(name: "", filters: filters, provider: provider,
+                                                               project: model.interface.workspaceProject ?? historyProject),
+                                   apply: applyWorkspace, clearProject: clearWorkspaceProject)
+                .padding(.horizontal, 14)
+                .padding(.bottom, 8)
+
             List(selection: $model.page) {
                 Section(l.text("Usage", "用量")) {
-                    ForEach([DashboardPage.overview, .conversations, .models]) { page in
+                    ForEach(DashboardPage.usagePages) { page in
                         Label(page.title(l), systemImage: page.icon).tag(page)
                     }
                 }
@@ -291,8 +345,7 @@ struct DashboardView: View {
     }
 
     private var overviewReport: some View {
-        let display = model.settings.dashboardDisplay
-        let layout = display.enabled ? display.layout(for: layoutScope) : DashboardLayoutPreferences()
+        let layout = effectiveLayout
         let scope = DashboardOverviewScope(selection: reportScope, sections: Set(layout.visibleSections(in: layoutScope)),
                                            months: calendarMonths, language: l)
         let snapshot = model.snapshot
@@ -302,9 +355,8 @@ struct DashboardView: View {
     }
 
     private func dashboard(_ report: DashboardOverviewReport) -> some View {
-        let display = model.settings.dashboardDisplay
-        let layout = display.layout(for: layoutScope)
-        let compact = display.enabled && layout.density == .compact
+        let layout = effectiveLayout
+        let compact = layout.density == .compact
         let heading = provider.map { l.text("\($0.name) overview", "\($0.name) 概览") }
             ?? l.text("Usage overview", "用量概览")
         return ScrollViewReader { proxy in
@@ -315,14 +367,10 @@ struct DashboardView: View {
                         AccountNamesView(model: model, provider: provider)
                     }
                     if window == .custom, let customRange { dateRangeSummary(customRange) }
-                    if display.enabled {
-                        if widgetQuotaOpen != nil, !layout.visibleSections(in: layoutScope).contains(.subscriptionQuota) {
-                            subscriptionQuota
-                        }
-                        customDashboard(layout, report: report, compact: compact)
-                    } else {
-                        defaultDashboard(report)
+                    if widgetQuotaOpen != nil, !layout.visibleSections(in: layoutScope).contains(.subscriptionQuota) {
+                        subscriptionQuota
                     }
+                    customDashboard(layout, report: report, compact: compact)
                 }
                 .padding(compact ? 18 : 28)
                 .frame(maxWidth: 1280)
@@ -359,18 +407,6 @@ struct DashboardView: View {
     }
 
     @ViewBuilder
-    private func defaultDashboard(_ report: DashboardOverviewReport) -> some View {
-        if let provider {
-            providerOverview(provider, report: report)
-            if showsCursorAccount { cursorAccountUsage }
-        } else {
-            overallOverview(report)
-        }
-        ModelCostPanel(model: model, spending: report.costs, expanded: modelCostExpansion)
-        recentPanel(report.recent)
-    }
-
-    @ViewBuilder
     private func customDashboard(
         _ layout: DashboardLayoutPreferences, report: DashboardOverviewReport, compact: Bool
     ) -> some View {
@@ -389,13 +425,38 @@ struct DashboardView: View {
             case .single: nil
             case .double: 570
             }
-            DashboardSectionLayout(twoColumnMinimumWidth: minimumWidth, spacing: compact ? 10 : 16) {
-                ForEach(sections, id: \.self) { section in
+            ReorderableCardGrid(items: sections,
+                                layout: DashboardSectionLayout(twoColumnMinimumWidth: minimumWidth, spacing: compact ? 10 : 16),
+                                language: l, save: reorderDashboardSections) { section, handle in
+                VStack(spacing: 0) {
+                    if sections.count > 1 {
+                        HStack {
+                            Spacer()
+                            handle
+                        }
+                        .frame(height: 18)
+                        .padding(.trailing, 6)
+                    }
                     dashboardSection(section, report: report)
-                        .layoutValue(key: DashboardFullWidthSection.self, value: section.requiresDashboardWidth)
                 }
+                .layoutValue(key: DashboardFullWidthSection.self, value: section.requiresDashboardWidth)
             }
             .environment(\.compactDashboardSections, compact)
+        }
+    }
+
+    private func reorderDashboardSections(_ order: [DashboardSectionID]) {
+        let scope = layoutScope
+        let visible = Set(order)
+        model.modifySettings {
+            var display = $0.dashboardDisplay
+            var layout = display.layout(for: scope)
+            var next = order.makeIterator()
+            layout.sectionOrder = layout.orderedSections(in: scope).map { section in
+                visible.contains(section) ? next.next() ?? section : section
+            }
+            display.setLayout(layout, for: scope)
+            $0.dashboardDisplay = display
         }
     }
 
@@ -452,28 +513,6 @@ struct DashboardView: View {
         })
     }
 
-    private func overallOverview(_ report: DashboardOverviewReport) -> some View {
-        LazyVStack(alignment: .leading, spacing: 16) {
-            activitySummary(report)
-
-            VStack(alignment: .leading, spacing: 14) {
-                analyticsHeader(l.text("Usage summary", "用量概要"))
-                overallMetrics(report)
-
-                HStack(alignment: .top, spacing: 12) {
-                    activityHeatmap(report)
-                    TokenDistribution(totals: report.distribution, language: l)
-                }
-            }
-            .dashboardPanel()
-
-            subscriptionQuota
-            dailyUsage(report)
-            providerCards(report.providers)
-            UsageBreakdownPanel(title: l.text("By project", "按项目"), rows: report.projects, language: l, openProject: openProject)
-        }
-    }
-
     private var calendarMonths: Int { window == .custom ? AppSettings.activityCalendarMonthRange.upperBound : model.settings.activityCalendarMonths }
 
     private func activityHeatmap(_ report: DashboardOverviewReport) -> some View {
@@ -503,23 +542,6 @@ struct DashboardView: View {
             metric(l.text("Est. API cost", "预估 API 成本"), model.costText(summary.cost), "dollarsign", .teal)
             metric(l.text("Active days", "活跃天数"), number(report.activeDays), "calendar", .blue)
             metric(l.text("Cache hit rate", "缓存命中率"), cacheRate(summary), "archivebox", .purple).help(cacheRateHelp)
-        }
-    }
-
-    private func providerOverview(_ cli: Provider, report: DashboardOverviewReport) -> some View {
-        VStack(alignment: .leading, spacing: 14) {
-            VStack(alignment: .leading, spacing: 14) {
-                analyticsHeader(l.text("Usage summary", "用量概要"), provider: cli)
-                providerMetrics(report)
-                dailyUsage(report)
-            }
-            .dashboardPanel()
-
-            subscriptionQuota
-            HStack(alignment: .top, spacing: 12) {
-                UsageBreakdownPanel(title: l.text("By model", "按模型"), rows: report.models, language: l)
-                UsageBreakdownPanel(title: l.text("By project", "按项目"), rows: report.projects, language: l, openProject: openProject)
-            }
         }
     }
 
@@ -1037,6 +1059,26 @@ struct DashboardView: View {
         }
     }
 
+    private var outputSpeedPage: some View {
+        let scope = reportScope
+        let snapshot = model.snapshot
+        return ScrollView {
+            VStack(alignment: .leading, spacing: 20) {
+                pageHeading(DashboardPage.outputSpeed.title(l),
+                            subtitle: l.text("Recorded output tokens per minute, measured when usage is logged.",
+                                             "按用量记录时间统计每分钟的输出 Token。"))
+                LiveOutputSpeedPanel(model: model, provider: provider, origin: origin, project: scope.project)
+                if window == .custom, let customRange { dateRangeSummary(customRange) }
+                PreparedUsageView(scope: scope, revision: snapshot.usageRevision, prepare: {
+                    OutputTokenSpeed(scope.records(in: snapshot))
+                }) { speed in OutputTokenSpeedView(speed: speed, language: l) }
+            }
+            .padding(28)
+            .frame(maxWidth: 1280)
+            .frame(maxWidth: .infinity)
+        }
+    }
+
     private func countBreakdown(_ summary: UsageSummary) -> some View {
         ModelUsageMetrics(summary: summary, cost: model.costText(summary.cost), language: l)
     }
@@ -1326,7 +1368,15 @@ private struct ProviderDailyChart: View {
                     }
                 }
                 .chartLegend(.hidden)
-                .chartYAxis { AxisMarks(position: .leading) }
+                .chartYAxis {
+                    AxisMarks(position: .leading) { value in
+                        AxisGridLine()
+                        AxisTick()
+                        if let tokens = value.as(Double.self) {
+                            AxisValueLabel { Text(TokenCountDisplay.compact(tokens)) }
+                        }
+                    }
+                }
                 .frame(height: compact ? 180 : 210)
             }
             HStack(spacing: 7) {
@@ -1745,7 +1795,7 @@ private struct TokenDistribution: View {
     }
 
     private func distributionLabel(_ series: TokenSeries, tokens: Double?) -> some View {
-        let display = tokens?.formatted(.number.notation(.compactName).locale(language.locale)) ?? "—"
+        let display = tokens.map(TokenCountDisplay.compact) ?? "—"
         let exact = tokens.map { " · " + $0.formatted(.number.locale(language.locale)) } ?? ""
         return HStack(alignment: .firstTextBaseline, spacing: 4) {
             Circle().fill(series.color).frame(width: 6, height: 6).accessibilityHidden(true)
@@ -1852,8 +1902,8 @@ private struct UsageBreakdownPanel: View {
 
     private func tokenText(_ row: UsageBreakdown, compact: Bool) -> String {
         guard let tokens = row.tokens else { return "—" }
-        let style = IntegerFormatStyle<Int64>.number.locale(language.locale)
-        return tokens.formatted(compact ? style.notation(.compactName) : style) + (row.partialTokens ? " +" : "")
+        let count = compact ? TokenCountDisplay.compact(tokens) : tokens.formatted(.number.locale(language.locale))
+        return count + (row.partialTokens ? " +" : "")
     }
 
     private func eventDescription(_ row: UsageBreakdown) -> String {

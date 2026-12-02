@@ -14,7 +14,7 @@
 
 ARM64 设备可下载[便携终端与 SSH 版](https://github.com/ReFac/All-Token-Usage/releases/latest/download/All-Token-Usage-server.zip)，也可按[本地构建说明](#本地构建)编译桌面版。
 
-采集运行环境随安装包提供。SSH 使用系统的 OpenSSH 客户端。已检测到但无权读取的 Cursor 账户用量，可在「账户 → Cursor」配置本人授权的会话凭据。
+采集运行环境随安装包提供。SSH 使用系统的 OpenSSH 客户端。已检测到但无权读取的 Grok Build 账户用量，可在「账户 → Grok Build」配置本人授权的会话凭据。
 
 ## 设置与更新
 
@@ -22,7 +22,7 @@ ARM64 设备可下载[便携终端与 SSH 版](https://github.com/ReFac/All-Toke
 
 ## 本地构建
 
-在目标 Windows 或 Ubuntu 机器上安装与架构（x64 或 ARM64）一致的 Node.js 22.12 及以上版本及 Python 3.14，然后在仓库根目录执行以下命令。
+在目标 Windows 或 Ubuntu 机器上安装与架构（x64 或 ARM64）一致的 Node.js 22.12 及以上版本、Python 3.14 和 Rust 稳定版，然后在仓库根目录执行以下命令。
 
 ```sh
 python -m pip install pyinstaller==6.22.3

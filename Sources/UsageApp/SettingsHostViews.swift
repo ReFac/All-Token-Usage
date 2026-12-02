@@ -116,7 +116,10 @@ struct HostedSettingsAccountRow: View {
             if let plan = account.status.planName {
                 Text(plan).font(.caption).foregroundStyle(.secondary)
             }
-            if account.status.windows.isEmpty {
+            if !model.settings.showsCLIQuota(account.provider, on: account.host) {
+                Text(l.text("Quota hidden for this host", "已隐藏此主机的配额"))
+                    .font(.caption).foregroundStyle(.secondary)
+            } else if account.status.windows.isEmpty {
                 Text(account.status.message.map(l.accountNote)
                      ?? l.text("Account quota unavailable", "暂无账户配额数据"))
                     .font(.caption).foregroundStyle(.secondary)

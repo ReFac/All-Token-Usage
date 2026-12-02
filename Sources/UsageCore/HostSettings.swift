@@ -1,6 +1,16 @@
 import CryptoKit
 import Foundation
 
+public struct HostCLISwitches: Codable, Equatable, Sendable {
+    public var usageEnabled: Bool?
+    public var quotaVisible: Bool?
+
+    public init(usageEnabled: Bool? = nil, quotaVisible: Bool? = nil) {
+        self.usageEnabled = usageEnabled
+        self.quotaVisible = quotaVisible
+    }
+}
+
 /// Read-only observations from a configured SSH host. Credentials stay on that host.
 public struct RemoteHostSettings: Codable, Equatable, Sendable {
     public let sources: [String: HostedSourceReading]
@@ -199,7 +209,7 @@ public extension UsageSnapshot {
             }
         }
         if filtersQuota {
-            candidates.removeAll(where: { $0.status.windows.isEmpty })
+            candidates.removeAll { $0.status.windows.isEmpty || !preferences.showsCLIQuota($0.provider, on: $0.host) }
         }
         if requiresPolling {
             candidates.removeAll { row in
@@ -257,7 +267,7 @@ public extension UsageSnapshot {
                 host: .local, status: status, profileID: profileID,
                 label: identity?.name(settings: settings, language: settings.language) ?? codex?.label,
                 identityKey: HostAccountIdentity.key(HostAccountIdentity.codexQuotaDigest(codex?.accountFingerprint)
-                    ?? codex?.hostIdentityKey ?? identity?.hostIdentity,
+                    ?? codex?.hostIdentityKey ?? status.hostIdentityKey ?? identity?.hostIdentity,
                                                      provider: status.provider),
                 availableHosts: [.local], isSelected: codex?.isSelected ?? identity?.isSelected ?? true,
                 codex: codex, canRename: identity != nil
@@ -296,6 +306,41 @@ public extension UsageSnapshot {
 }
 
 public extension AppSettings {
+    func tracksCLIUsage(_ provider: Provider, on host: UsageOrigin) -> Bool {
+        hostCLISwitches?[host.storageValue + "/" + provider.rawValue]?.usageEnabled != false
+    }
+
+    func showsCLIQuota(_ provider: Provider, on host: UsageOrigin) -> Bool {
+        hostCLISwitches?[host.storageValue + "/" + provider.rawValue]?.quotaVisible != false
+    }
+
+    mutating func setCLISwitch(_ provider: Provider, on host: UsageOrigin, usage: Bool? = nil, quota: Bool? = nil) {
+        guard host != .all else { return }
+        let key = host.storageValue + "/" + provider.rawValue
+        var values = hostCLISwitches ?? [:]
+        var row = values[key] ?? HostCLISwitches()
+        if let usage { row.usageEnabled = usage ? nil : false }
+        if let quota { row.quotaVisible = quota ? nil : false }
+        values[key] = row == HostCLISwitches() ? nil : row
+        hostCLISwitches = values.isEmpty ? nil : values
+    }
+
+    mutating func mergeCLISwitches(from previous: AppSettings, to next: AppSettings) {
+        let before = previous.hostCLISwitches ?? [:]
+        let after = next.hostCLISwitches ?? [:]
+        guard before != after else { return }
+        var values = hostCLISwitches ?? [:]
+        for key in Set(before.keys).union(after.keys) where before[key] != after[key] {
+            let old = before[key] ?? HostCLISwitches()
+            let new = after[key] ?? HostCLISwitches()
+            var value = values[key] ?? HostCLISwitches()
+            if old.usageEnabled != new.usageEnabled { value.usageEnabled = new.usageEnabled }
+            if old.quotaVisible != new.quotaVisible { value.quotaVisible = new.quotaVisible }
+            values[key] = value == HostCLISwitches() ? nil : value
+        }
+        hostCLISwitches = values.isEmpty ? nil : values
+    }
+
     func hostViewOrigin(for key: String, default origin: UsageOrigin = .local) -> UsageOrigin {
         hostViewOrigins?[key] ?? origin
     }

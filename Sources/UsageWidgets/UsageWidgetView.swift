@@ -229,7 +229,7 @@ struct UsageWidgetView: View {
 
     private func tokenLabel(_ total: Int64?, partial: Bool) -> String {
         guard let total else { return "—" }
-        return total.formatted(.number.notation(.compactName).locale(l.locale)) + (partial ? "+" : "")
+        return TokenCountDisplay.compact(total) + (partial ? "+" : "")
     }
 
     private func costLabel(_ cost: Double?, partial: Bool) -> String {
