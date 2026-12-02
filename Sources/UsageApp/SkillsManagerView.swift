@@ -456,8 +456,7 @@ struct SkillsManagerView: View {
                         }
                         DisclosureGroup(language.text("\(op.changes.count) changes", "\(op.changes.count) 项更改")) {
                             ForEach(Array(op.changes.enumerated()), id: \.offset) { _, change in
-                                Text((change.installed ? language.text("Installed", "安装") : language.text("Uninstalled", "卸载")) +
-                                     " · " + change.slug + " · " + (targets.first { $0.id == change.target }?.name ?? change.target))
+                                Text(operationChangeLabel(change))
                                     .frame(maxWidth: .infinity, alignment: .leading)
                             }
                         }.font(.caption)
@@ -469,6 +468,12 @@ struct SkillsManagerView: View {
                 Divider()
             }
         }
+    }
+
+    private func operationChangeLabel(_ change: SkillManagerClient.Operation.Change) -> String {
+        let action = change.installed ? language.text("Installed", "安装") : language.text("Uninstalled", "卸载")
+        let target = targets.first { $0.id == change.target }?.name ?? change.target
+        return "\(action) · \(change.slug) · \(target)"
     }
 
     private static func operationTitle(_ kind: String, _ language: AppLanguage) -> String {

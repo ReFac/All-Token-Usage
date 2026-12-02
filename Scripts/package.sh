@@ -17,7 +17,7 @@ if [[ "$release_key" == '~/'* ]]; then
 fi
 export RELEASE_SIGNING_KEY_PATH="$release_key"
 if [[ -e "$release_key" || -L "$release_key" ]]; then
-    expected_signing_key="$(sed -nE 's/.*(^|[[:space:]])signingPublicKey([[:space:]]*:[[:space:]]*String)?[[:space:]]*=[[:space:]]*"([A-Za-z0-9+\/=]+)".*/\3/p' Sources/UsageCore/GitHubUpdates.swift)"
+    expected_signing_key="$(sed -nE 's/^const PUBLIC_KEY: &str = "([^"]+)";$/\1/p' terminal/src/updates.rs)"
     if [[ -z "$expected_signing_key" ]]; then
         echo 'The app source does not declare a release signing public key.' >&2
         exit 1

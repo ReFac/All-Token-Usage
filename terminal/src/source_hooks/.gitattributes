@@ -1,0 +1,6 @@
+# These files are embedded and compared byte-for-byte with installed hooks.
+runner.js.in text eol=lf
+*-notify.js text eol=lf
+omp-notify.ts text eol=lf
+openclaw.plugin.json text eol=lf
+package.json text eol=lf
