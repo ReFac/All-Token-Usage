@@ -31,7 +31,7 @@ import portable_profiles
 import extended_scan
 import extended_hooks
 
-VERSION = "1.6.8"
+VERSION = "1.7.0"
 NAMES = {
     "codex": "Codex", "claude": "Claude Code", "antigravity": "Antigravity", "grok": "Grok Build CLI", "cursor": "Grok Build",
     "opencode": "OpenCode", "zcode": "ZCode", "kimi": "KIMI", "devin": "Devin", "minimax": "MiniMax",
@@ -106,6 +106,27 @@ def status_quota_enabled(menu):
     if status_quota is None:
         status_quota = menu.get("showPlanQuota")
     return status_quota is not False
+
+
+def status_quota_name(provider):
+    return {"codex": "Codex", "antigravity": "agy", "cursor": "cursor-agent", "minimax": "mmx",
+            "qoder": "qodercli", "qoder-cn": "qodercn"}.get(provider, provider)
+
+
+def activity_calendar_months(config, menu=False):
+    keys = ("menuCalendarMonths", "calendarMonths") if menu else ("calendarMonths",)
+    for key in keys:
+        value = config.get(key)
+        if type(value) is int and 3 <= value <= 12:
+            return value
+    return 5
+
+
+def set_overview_calendar_months(config, value):
+    previous_menu = activity_calendar_months(config, menu=True)
+    config["calendarMonths"] = value
+    if activity_calendar_months(config, menu=True) != previous_menu:
+        config["menuCalendarMonths"] = previous_menu
 
 
 def set_menu_plan_quota(menu, enabled):
@@ -243,11 +264,16 @@ class LiveOutputObserver:
         self.known = {}
         self.deltas = []
         self.cache = {}
+        self.remote_pool = None
+        self.remote_reads = {}
+        self.inventory = []
 
-    def read(self, store, config, origin="all", provider=None, cached=None):
+    def read(self, store, config, origin="all", provider=None, cached=None, refresh_remote=False):
         start = dt.datetime.now(dt.timezone.utc) - dt.timedelta(minutes=3)
         options = config.get("sourceOptions") or {}
-        remotes = store.observations().get("hostSettings") or {}
+        observations = store.observations()
+        remotes = observations.get("hostSettings") or {}
+        self.inventory = observations.get("inventory") or []
         hosts = {row["destination"] for row in config["remoteHosts"]}
         rows = {}
 
@@ -272,10 +298,21 @@ class LiveOutputObserver:
                 output = row["tokens"].get("output")
                 if output is not None:
                     key = record_id(row)
-                    if key not in rows or output > rows[key]["tokens"]["output"]:
+                    prior = rows.get(key)
+                    if prior is None:
                         rows[key] = {**row, "_desktopDate": stamp}
+                    else:
+                        if output >= prior["tokens"]["output"]:
+                            rows[key] = {**row, "_desktopDate": stamp}
+                        for field in ("title", "parentConversationID", "parentTitle"):
+                            if value := row.get(field) or prior.get(field):
+                                rows[key][field] = value
 
         add(records(store) if cached is None else cached)
+        if refresh_remote and origin != "local":
+            for host in sorted(hosts):
+                if origin in ("all", f"remote:{host}"):
+                    add(self.remote_output(host))
         if origin in ("all", "local"):
             secrets = Store(store.root / "Credentials")
             profiles = portable_profiles.registry(store)["profiles"]
@@ -303,6 +340,24 @@ class LiveOutputObserver:
                 ranks[group] = max(ranks.get(group, rank), rank)
         return [row for row, priority in preferred if not priority or ranks[priority[0]] == priority[1]]
 
+    def remote_output(self, host):
+        if self.remote_pool is None:
+            self.remote_pool = ThreadPoolExecutor(max_workers=4)
+        entries, runner, future, next_read = self.remote_reads.get(host, ([], None, None, 0))
+        now = time.monotonic()
+        if future is not None and future.done():
+            try:
+                runner, entries = future.result()
+                next_read = now
+            except (OSError, ValueError, subprocess.SubprocessError):
+                entries, runner, next_read = [], None, now + 30
+            future = None
+        if future is None and now >= next_read:
+            future = self.remote_pool.submit(fetch_live_remote, host, runner)
+            next_read = now + 1
+        self.remote_reads[host] = entries, runner, future, next_read
+        return entries
+
     def sample(self, rows, now, interval):
         window = max(30, interval * 2)
         start = now - dt.timedelta(seconds=window)
@@ -321,10 +376,15 @@ class LiveOutputObserver:
             if added > 0 and reported > start:
                 self.deltas.append((reported, row, added))
         groups = {}
+        if not self.deltas:
+            return {"sampledAt": wire_date(now), "windowSeconds": window, "sessions": []}
+        metadata = [row for _, row, _ in self.deltas] + rows
+        root, _ = conversation_hierarchy(metadata, self.inventory)
+        names = conversation_titles(metadata, self.inventory)
         for _, row, amount in self.deltas:
             identity = tuple(row.get(field) for field in ("provider", "conversationID", "origin", "model"))
             session = groups.setdefault(identity, dict(zip(("provider", "conversationID", "origin", "model"), identity),
-                                                        output=0, title=row.get("title")))
+                                                        output=0, title=names.get(root(conversation_key(row)))))
             session["output"] += amount
         sessions = sorted(groups.values(), key=lambda row: (-row["output"], row["provider"], row["conversationID"]))
         return {"sampledAt": wire_date(now), "windowSeconds": window, "sessions": sessions}
@@ -416,6 +476,17 @@ def records(store):
 def merge(store, incoming):
     if not incoming:
         return 0
+    if executable := agent.rust_executable():
+        try:
+            payload = json.dumps([normalize(row) for row in incoming], ensure_ascii=True, separators=(",", ":"))
+            environment = {**os.environ, "TOKEN_USAGE_DATA_DIR": str(store.root)}
+            result = subprocess.run([executable, "__merge-usage"], input=payload.encode(),
+                                    env=environment, capture_output=True, timeout=60, check=True)
+            updated = json.loads(result.stdout)
+            if type(updated) is int and updated >= 0:
+                return updated
+        except (OSError, ValueError, subprocess.SubprocessError):
+            pass
     updates = 0
 
     def edit(existing):
@@ -702,6 +773,23 @@ sys.argv[0]=str(runner)
 runpy.run_path(str(runner),run_name='__main__')
 """)
     raise OSError("SSH connected, but Python 3.9 or later was not found on the remote host")
+
+
+def fetch_live_remote(host, runner):
+    runner = runner or ssh_runner(host)
+    result = ssh(host, [*runner, "live"])
+    if result.returncode != 0 or len(result.stdout) > 16 * 1024 * 1024:
+        raise OSError("Could not read recent output from this SSH host.")
+    received = json.loads(result.stdout)
+    if not isinstance(received, list):
+        raise ValueError("Invalid recent usage response.")
+    rows = []
+    for row in received:
+        try:
+            rows.append({**normalize(row), "origin": host})
+        except ValueError:
+            continue
+    return runner, rows
 
 
 def fetch_remote(host, providers):
@@ -1146,6 +1234,24 @@ def conversation_hierarchy(rows, inventory):
     return root, family
 
 
+def conversation_titles(rows, inventory):
+    titles = {}
+
+    def remember(key, title):
+        if isinstance(title, str) and (value := title.strip()) and value != key[1] and not re.fullmatch(
+                r"[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}", value, re.I | re.ASCII):
+            titles.setdefault(key, value)
+
+    for row in inventory:
+        remember(conversation_key(row), row.get("title"))
+    for row in reversed(rows):
+        key = conversation_key(row)
+        remember(key, row.get("title"))
+        if parent := row.get("parentConversationID"):
+            remember((key[0], parent, key[2]), row.get("parentTitle"))
+    return titles
+
+
 def build_report(command, rows, catalog, order, inventory=(), sort_by="tokens", ascending=None,
                  include_session_models=True, include_summary=True):
     if not isinstance(catalog, accounts.PriceIndex):
@@ -1402,10 +1508,11 @@ def argument_parser():
     option = prefs.add_parser("theme", help="Set the main window color scheme")
     option.add_argument("value", choices=("dark", "light", "glass", "system"), metavar="dark|light|system")
     option = prefs.add_parser("surface-theme", help="Set the color scheme of the window, menu or widgets")
-    option.add_argument("surface", choices=("app", "menu", "widgets"))
+    option.add_argument("surface", choices=("app", "menu", "sidebar", "widgets"))
     option.add_argument("value", choices=("dark", "light", "system"))
-    option = prefs.add_parser("activity-calendar", help="Set the activity calendar to 3–12 months (default: 5)")
-    option.add_argument("value", type=int, choices=range(3, 13), metavar="MONTHS")
+    for key, surface in (("activity-calendar", "overview"), ("menu-activity-calendar", "menu bar")):
+        option = prefs.add_parser(key, help=f"Set the {surface} calendar to 3–12 months (default: 5)")
+        option.add_argument("value", type=int, choices=range(3, 13), metavar="MONTHS")
     option = prefs.add_parser("quota-window", help="Choose which plan limit appears first",
                               description="Prefer the five-hour limit (default) or other periods when available.")
     option.add_argument("value", choices=("fiveHour", "other"))
@@ -1420,9 +1527,9 @@ def argument_parser():
     option.add_argument("minutes", type=duration, metavar="MINUTES")
     option = prefs.add_parser("update-feed", help="Configure an HTTPS update feed")
     option.add_argument("value")
-    option = prefs.add_parser("surface", help="Set materials independently for the Mac app, menu or widgets")
-    option.add_argument("surface", choices=("app", "menu", "widgets"))
-    option.add_argument("value", choices=("theme", "standard", "glass"))
+    option = prefs.add_parser("surface", help="Set materials independently for the app, menu, sidebar or widgets")
+    option.add_argument("surface", choices=("app", "menu", "sidebar", "widgets"))
+    option.add_argument("value", choices=("theme", "standard", "glass", "clearGlass"))
     option = prefs.add_parser("menu-token-sections", help="Choose which token sections the menu displays")
     option.add_argument("value", help="cards,heatmap,trend,models or all")
     option = prefs.add_parser("menu-token-host", help="Choose the host for the menu's token usage")
@@ -1431,6 +1538,7 @@ def argument_parser():
     option.add_argument("value", help="Comma-separated model metric names or default")
     for key, description in (("provider-order", "Set comma-separated display order, or use default"),
                              ("menu-providers", "Set comma-separated menu providers, all or none"),
+                             ("menu-status-providers", "Set quota labels beside the icon, or use default or none"),
                              ("menu-custom-order", "Set independent menu provider order or default")):
         option = prefs.add_parser(key, help=description)
         option.add_argument("values", nargs="+")
@@ -1483,13 +1591,14 @@ def set_preferences(store, args, zh):
         theme = config.get("theme") or "system"
         materials = config.get("surfaceAppearance") or {}
         for surface, value in (("app", theme), ("menu", config.get("menuTheme") or theme),
+                               ("sidebar", config.get("sidebarTheme") or theme),
                                ("widgets", config.get("widgetTheme") or theme)):
             material = materials.get(surface, "glass" if theme == "glass" else "standard")
             print(f"{surface} · {'system' if value == 'glass' else value} / {material}")
-        months = config.get("calendarMonths")
-        if type(months) is not int or months not in range(3, 13):
-            months = 5
-        print(f"活动日历 · {months} 个月" if zh else f"Activity calendar · {months} months")
+        for menu, sections in ((False, ("Overview activity calendar", "概览活动日历")),
+                               (True, ("Menu bar activity calendar", "菜单栏活动日历"))):
+            months = activity_calendar_months(config, menu)
+            print(f"{sections[zh]} · {months} " + ("个月" if zh else "months"))
         for label, key, default in (
             (("Menu bar", "菜单栏"), "showMenuBar", True), (("Dock", "程序坞"), "showDock", True),
             (("Automatic pricing refresh", "自动刷新价格"), "refreshPricesAutomatically", True),
@@ -1503,6 +1612,9 @@ def set_preferences(store, args, zh):
             (("Show quota in menu bar", "在菜单栏显示配额"), status_quota_enabled(menu)),
         ):
             print(label[zh] + " · " + (("开启" if zh else "On") if visible else ("关闭" if zh else "Off")))
+        selected = menu.get("statusQuotaProviders")
+        values = (", ".join(selected) or ("无" if zh else "None")) if selected is not None else ("默认" if zh else "Default")
+        print(("图标旁显示配额的 CLI" if zh else "Quota labels beside the icon") + " · " + values)
         print(("菜单栏布局" if zh else "Menu layout") + " · " + " / ".join(menu.get(key, "plans") for key in ("label", "density", "menuTab", "order")))
         print(("菜单栏 Token 主机" if zh else "Menu token host") + " · " + safe(menu.get("tokenHost") or "all"))
         print(("优先显示的配额周期" if zh else "Preferred quota window") + " · " +
@@ -1565,20 +1677,24 @@ def set_preferences(store, args, zh):
                 config["modelUsageColumns"] = fields
             else:
                 raise ValueError("Choose distinct model column names")
-        elif args.setting in ("provider-order", "menu-providers", "menu-custom-order"):
+        elif args.setting in ("provider-order", "menu-providers", "menu-custom-order", "menu-status-providers"):
             if args.values == (["default"] if args.setting != "menu-providers" else ["all"]):
                 identifiers = None
-            elif args.setting == "menu-providers" and args.values == ["none"]:
+            elif args.setting in ("menu-providers", "menu-status-providers") and args.values == ["none"]:
                 identifiers = []
             else:
                 identifiers = [provider(x.strip()) for item in args.values for x in item.split(",")]
                 if len(set(identifiers)) != len(identifiers):
                     raise ValueError("Enter each CLI only once")
+                if args.setting == "menu-status-providers" and not set(identifiers) <= set(QUOTA_PROVIDERS):
+                    raise ValueError("Choose a CLI that supports plan quotas")
             if args.setting == "provider-order":
                 config["providerOrder"] = identifiers
             else:
+                field = {"menu-custom-order": "customOrder", "menu-providers": "visibleProviders",
+                         "menu-status-providers": "statusQuotaProviders"}[args.setting]
                 config["menuBarOptions"] = {**MENU_DEFAULTS, **(config.get("menuBarOptions") or {}),
-                                             ("customOrder" if args.setting == "menu-custom-order" else "visibleProviders"): identifiers}
+                                             field: identifiers}
         elif args.setting == "menu-account-labels":
             config["menuBarOptions"] = {**MENU_DEFAULTS, **(config.get("menuBarOptions") or {}), "showMultipleAccountLabels": args.value == "on"}
         elif args.setting in ("menu-quota", "menu-status-quota", "menu-live-speed"):
@@ -1613,18 +1729,20 @@ def set_preferences(store, args, zh):
             surface = "app" if args.setting == "theme" else args.surface
             if surface == "app" and args.value != "glass":
                 previous = config.get("theme") or "system"
-                for key in ("menuTheme", "widgetTheme"):
+                for key in ("menuTheme", "sidebarTheme", "widgetTheme"):
                     selected = config.get(key) or previous
                     config[key] = "system" if selected == "glass" else selected
                 if previous == "glass":
                     materials = config.get("surfaceAppearance") or {}
-                    for area in ("app", "menu", "widgets"):
+                    for area in ("app", "menu", "sidebar", "widgets"):
                         materials.setdefault(area, "glass")
                     config["surfaceAppearance"] = materials
-            key = {"app": "theme", "menu": "menuTheme", "widgets": "widgetTheme"}[surface]
+            key = {"app": "theme", "menu": "menuTheme", "sidebar": "sidebarTheme", "widgets": "widgetTheme"}[surface]
             config[key] = args.value
         elif args.setting == "activity-calendar":
-            config["calendarMonths"] = args.value
+            set_overview_calendar_months(config, args.value)
+        elif args.setting == "menu-activity-calendar":
+            config["menuCalendarMonths"] = args.value
         else:
             key = {"menu-bar": "showMenuBar", "dock": "showDock", "price-auto": "refreshPricesAutomatically",
                    "update-auto": "installUpdatesAutomatically"}[args.setting]
@@ -2295,7 +2413,7 @@ def run(root, store, args):
         observer = LiveOutputObserver()
         interval = live_speed_interval(config)
         while True:
-            rows = [row for row in observer.read(store, config, provider=args.provider)
+            rows = [row for row in observer.read(store, config, provider=args.provider, refresh_remote=args.follow)
                     if (not args.model or (row.get("model") or "").casefold() == args.model.casefold())
                     and (not args.session or args.session in (row["conversationID"], row.get("parentConversationID")))]
             sample = observer.sample(rows, dt.datetime.now(dt.timezone.utc), interval)

@@ -153,6 +153,10 @@ struct QuotaMenu: View {
                 Button(l.text("Manage accounts", "管理账户")) { openSettings(.accounts) }
             }
             Divider()
+            Toggle(l.text("Show floating sidebar", "显示悬浮侧栏"), isOn: Binding(
+                get: { model.settings.sidebar.isVisible },
+                set: { visible in model.modifySettings { $0.sidebar.isVisible = visible } }
+            ))
             MenuLiveSpeedToggle(model: model)
         } label: {
             Label(title, systemImage: "slider.horizontal.3").labelStyle(.iconOnly)

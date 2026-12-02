@@ -2,7 +2,7 @@ import SwiftUI
 import UsageCore
 
 enum SettingsPage: String, CaseIterable, Codable, Identifiable {
-    case general, layout, accounts, menuBar, checks, remote, pricing
+    case general, layout, accounts, menuBar, sidebar, checks, remote, pricing
     var id: Self { self }
 
     func title(_ l: AppLanguage) -> String {
@@ -11,6 +11,7 @@ enum SettingsPage: String, CaseIterable, Codable, Identifiable {
         case .layout: l.text("Layout", "布局")
         case .accounts: l.text("Accounts", "账户")
         case .menuBar: l.text("Menu bar", "菜单栏")
+        case .sidebar: l.text("Sidebar", "侧栏")
         case .checks: l.text("Polling", "检测频率")
         case .remote: l.text("Remote hosts", "远程主机")
         case .pricing: l.text("Pricing", "价格")
@@ -20,38 +21,106 @@ enum SettingsPage: String, CaseIterable, Codable, Identifiable {
 
 struct PreferencesView: View {
     @Bindable var model: UsageAppModel
+    @State private var search = ""
+    @State private var destination: SettingsLocation?
 
     private var l: AppLanguage { model.language }
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 18) {
-                pageHeading(l.text("Settings", "设置"), subtitle: l.text("Manage how All Token Usage runs and collects data.", "管理 All Token Usage 的运行与数据采集方式。"))
-                Picker(l.text("Settings section", "设置分类"), selection: $model.settingsPage) {
-                    ForEach(SettingsPage.allCases) { item in Text(item.title(l)).tag(item) }
+        ScrollViewReader { scroll in
+            ScrollView {
+                VStack(alignment: .leading, spacing: 18) {
+                    pageHeading(l.text("Settings", "设置"), subtitle: l.text("Manage how All Token Usage runs and collects data.", "管理 All Token Usage 的运行与数据采集方式。"))
+                    searchField
+                    if search.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        categories
+                        section
+                    } else {
+                        searchResults
+                    }
+                    if let message = model.actionMessage {
+                        Label(message, systemImage: "info.circle").font(.caption).foregroundStyle(.secondary)
+                    }
                 }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-                .frame(maxWidth: 640)
-
-                switch model.settingsPage {
-                case .general: GeneralSettings(model: model)
-                case .layout: DashboardLayoutSettingsView(model: model)
-                case .accounts: AccountSettingsView(model: model)
-                case .menuBar: MenuBarSettingsView(model: model)
-                case .checks: polling
-                case .remote: RemoteSettings(model: model)
-                case .pricing: PricingSettings(model: model)
-                }
-
-                if let message = model.actionMessage {
-                    Label(message, systemImage: "info.circle").font(.caption).foregroundStyle(.secondary)
-                }
+                .padding(28)
+                .frame(maxWidth: 930)
+                .frame(maxWidth: .infinity)
             }
-            .padding(28)
-            .frame(maxWidth: 930)
-            .frame(maxWidth: .infinity)
+            .onChange(of: destination) { _, location in
+                if let location { scroll.scrollTo(location, anchor: .top) }
+            }
         }
+    }
+
+    private var categories: some View {
+        Picker(l.text("Settings section", "设置分类"), selection: $model.settingsPage) {
+            ForEach(SettingsPage.allCases) { item in Text(item.title(l)).tag(item) }
+        }
+        .pickerStyle(.segmented)
+        .labelsHidden()
+        .frame(maxWidth: 640)
+    }
+
+    @ViewBuilder private var section: some View {
+        switch model.settingsPage {
+        case .general: GeneralSettings(model: model)
+        case .layout: DashboardLayoutSettingsView(model: model)
+        case .accounts: AccountSettingsView(model: model).id(SettingsLocation.accounts)
+        case .menuBar: MenuBarSettingsView(model: model)
+        case .sidebar: SidebarSettingsView(model: model).id(SettingsLocation.sidebar)
+        case .checks: polling
+        case .remote: RemoteSettings(model: model).id(SettingsLocation.remote)
+        case .pricing: PricingSettings(model: model).id(SettingsLocation.pricing)
+        }
+    }
+
+    private var searchField: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "magnifyingglass").foregroundStyle(.secondary).accessibilityHidden(true)
+            TextField(l.text("Search settings", "搜索设置"), text: $search)
+                .textFieldStyle(.plain)
+                .onSubmit {
+                    if let first = SettingsLocation.allCases.first(where: { $0.matches(search) }) {
+                        open(first)
+                    }
+                }
+            if !search.isEmpty {
+                Button(l.text("Clear search", "清除搜索"), systemImage: "xmark.circle.fill") { search = "" }
+                    .labelStyle(.iconOnly).buttonStyle(.borderless)
+            }
+        }
+        .padding(9)
+        .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 7))
+        .frame(maxWidth: 360)
+        .onChange(of: search) { if !search.isEmpty { destination = nil } }
+    }
+
+    private var searchResults: some View {
+        let hits = SettingsLocation.allCases.filter { $0.matches(search) }
+        return VStack(alignment: .leading, spacing: 8) {
+            if hits.isEmpty {
+                Text(l.text("No settings found", "未找到设置")).foregroundStyle(.secondary)
+            }
+            ForEach(hits) { location in
+                Button { open(location) } label: {
+                    HStack {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(location.title(l)).fontWeight(.medium)
+                            Text(location.page.title(l)).font(.caption).foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Image(systemName: "chevron.right").foregroundStyle(.secondary)
+                    }.padding(6).contentShape(Rectangle())
+                }.buttonStyle(.plain)
+            }
+        }.dashboardPanel()
+    }
+
+    private func open(_ location: SettingsLocation) {
+        if location == .liveSpeed { model.settingsHost = .local }
+        model.settingsPage = location.page
+        search = ""
+        destination = location
     }
 
     private var polling: some View {
@@ -67,9 +136,9 @@ struct PreferencesView: View {
                 }
                 Spacer(minLength: 5)
                 SettingsHostPicker(model: model)
-            }
+            }.id(SettingsLocation.polling)
             if origin == .local {
-                LiveOutputSpeedPreferences(model: model)
+                LiveOutputSpeedPreferences(model: model).id(SettingsLocation.liveSpeed)
                 BatchPollingControls(model: model)
                 VStack(alignment: .leading, spacing: 12) {
                     Text(l.text("Per-CLI checks", "按 CLI 设置检测")).font(.headline)
@@ -197,9 +266,10 @@ private struct GeneralSettings: View {
                     }
                 }
                 Toggle(l.text("Show menu bar icon", "显示菜单栏图标"), isOn: setting(\.showMenuBar))
+                    .id(SettingsLocation.launch)
                 Toggle(l.text("Keep Dock icon after closing the window", "关闭窗口后保留程序坞图标"), isOn: setting(\.showDock))
             }
-            .dashboardPanel()
+            .dashboardPanel().id(SettingsLocation.appearance)
 
             VStack(alignment: .leading, spacing: 9) {
                 Text(l.text("Terminal edition", "终端版")).font(.headline)
@@ -210,7 +280,7 @@ private struct GeneralSettings: View {
                     Text(message).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
                 }
             }
-            .dashboardPanel()
+            .dashboardPanel().id(SettingsLocation.terminal)
 
             VStack(alignment: .leading, spacing: 9) {
                 HStack {
@@ -247,7 +317,7 @@ private struct GeneralSettings: View {
                     }
                 }
             }
-            .dashboardPanel()
+            .dashboardPanel().id(SettingsLocation.updates)
         }
         .onAppear { feed = model.settings.updateManifestURL?.absoluteString ?? "" }
     }
@@ -272,6 +342,7 @@ private struct GeneralSettings: View {
         )) {
             Text(l.text("Standard", "标准")).tag(SurfaceAppearance.standard)
             Text(l.text("Liquid Glass", "液态玻璃")).tag(SurfaceAppearance.glass)
+            Text(l.text("Clear Glass", "更透明的玻璃")).tag(SurfaceAppearance.clearGlass)
         }
         .labelsHidden()
         .frame(width: 135)
@@ -281,6 +352,7 @@ private struct GeneralSettings: View {
         switch surface {
         case .app: l.text("Main window", "主窗口")
         case .menu: l.text("Menu bar", "菜单栏")
+        case .sidebar: l.text("Sidebar", "侧栏")
         case .widgets: l.text("Widgets", "小组件")
         }
     }
@@ -307,19 +379,25 @@ private struct GeneralSettings: View {
 
 struct ActivityCalendarSpanPicker: View {
     let model: UsageAppModel
+    var menuBar = false
 
     var body: some View {
         let l = model.language
         Picker(l.text("Activity calendar span", "活动日历范围"), selection: Binding(
-            get: { model.settings.activityCalendarMonths },
-            set: { months in model.modifySettings { $0.activityCalendarMonths = months } }
+            get: { menuBar ? model.settings.menuActivityCalendarMonths : model.settings.activityCalendarMonths },
+            set: { months in
+                model.modifySettings {
+                    if menuBar { $0.menuActivityCalendarMonths = months }
+                    else { $0.activityCalendarMonths = months }
+                }
+            }
         )) {
             ForEach(AppSettings.activityCalendarMonthRange, id: \.self) { months in
                 Text(l.text("\(months) months", "\(months) 个月")).tag(months)
             }
         }
-        .help(l.text("Applies to the menu bar and the All Time view in Overview.",
-                     "适用于菜单栏及概览的“全部时间”视图。"))
+        .help(menuBar ? l.text("Applies to the menu bar's Tokens tab.", "适用于菜单栏的「用量」标签页。")
+                      : l.text("Applies to the All Time view in Overview.", "适用于概览的「全部时间」视图。"))
     }
 }
 

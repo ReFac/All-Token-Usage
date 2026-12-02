@@ -21,6 +21,9 @@ struct DesktopSelection: Codable, Equatable {
     var workspaces: [DashboardWorkspace]?
     var activeWorkspaceID: UUID?
     var workspaceProject: HistoryProjectKey?
+    var outputSpeedOrigin: UsageOrigin?
+    var adaptiveActivityCalendar: Bool?
+    var historyOrganization: HistoryOrganization?
 
     static func load(at paths: AppPaths) -> Self {
         let url = paths.dataDirectory.appending(path: "desktop-selection.json")

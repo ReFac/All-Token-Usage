@@ -26,7 +26,9 @@ enum OpenCodeAdapter {
             }.sorted { $0.lastPathComponent < $1.lastPathComponent }
         }
 
-        var result = context.collect(databases, sqlite: true, parse: readDatabase)
+        var result = context.collectScans(databases, sqlite: true, transcriptFormat: "opencode-native") {
+            SourceScan(records: try readDatabase($0))
+        }
         if context.environment["OPENCODE_DB"] == ":memory:" {
             result.note = "OpenCode is using an in-memory database. Its usage is unavailable from local storage."
         }
@@ -266,8 +268,12 @@ enum KimiAdapter {
             current = wires(in: currentHome.appendingPathComponent("sessions"), context: context).filter(isCodeWire)
             legacy = wires(in: legacyHome.appendingPathComponent("sessions"), context: context).filter { !isCodeWire($0) }
         }
-        var result = context.collect(current, parse: readCodeWire)
-        let older = context.collect(legacy, parse: readLegacyWire)
+        var result = context.collectScans(current, transcriptFormat: "kimi-native") {
+            SourceScan(records: try readCodeWire($0))
+        }
+        let older = context.collectScans(legacy, transcriptFormat: "kimi-native") {
+            SourceScan(records: try readLegacyWire($0))
+        }
         result.merge(older)
         if older.records.contains(where: { $0.model == nil }) {
             result.note = "Some legacy Kimi logs omit the model name. Their token usage is attributed to Unknown model."

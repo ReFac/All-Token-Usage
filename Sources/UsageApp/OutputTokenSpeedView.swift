@@ -18,12 +18,15 @@ struct LiveOutputSpeedPanel: View {
         let interval: Int
         let switches: [String: HostCLISwitches]?
         let sourceOptions: [String: SourcePreference]?
+        let remoteHosts: [RemoteHost]
     }
 
     private var l: AppLanguage { model.language }
+    private var selectedOrigin: UsageOrigin { model.interface.outputSpeedOrigin ?? origin }
     private var selection: Selection {
-        Selection(provider: provider, origin: origin, project: project, interval: model.settings.liveSpeedInterval,
-                  switches: model.settings.hostCLISwitches, sourceOptions: model.settings.sourceOptions)
+        Selection(provider: provider, origin: selectedOrigin, project: project, interval: model.settings.liveSpeedInterval,
+                  switches: model.settings.hostCLISwitches, sourceOptions: model.settings.sourceOptions,
+                  remoteHosts: selectedOrigin == .local ? [] : model.settings.remoteHosts)
     }
 
     var body: some View {
@@ -31,14 +34,25 @@ struct LiveOutputSpeedPanel: View {
             HStack {
                 Text(l.text("Live CLI output", "CLI 实时输出")).font(.headline)
                 Spacer()
+                Picker(l.text("Devices", "设备范围"), selection: Binding(
+                    get: { selectedOrigin }, set: { model.interface.outputSpeedOrigin = $0 }
+                )) {
+                    ForEach(model.hostOptions(including: selectedOrigin), id: \.self) { host in
+                        switch host {
+                        case .all: Text(l.text("All devices", "所有设备")).tag(host)
+                        case .local: Text(l.text("This Mac", "当前 Mac")).tag(host)
+                        case .remote(let name): Text(name).tag(host)
+                        }
+                    }
+                }.labelsHidden().fixedSize()
                 Button(l.text("Update frequency", "更新频率"), systemImage: "gearshape") {
                     model.settingsHost = .local
                     model.settingsPage = .checks
                     model.page = .settings
                 }
             }
-            Text(l.text("Shows output reported by current sessions. Some CLIs report tokens at the end of a turn. SSH sessions update with their usage sync.",
-                        "按当前会话实际报告的 Token 计算。部分 CLI 会在一轮结束时报告，SSH 会话随远程用量同步更新。"))
+            Text(l.text("Shows reported output from running CLIs. All devices includes configured SSH hosts. Some CLIs report at the end of a turn.",
+                        "按 CLI 已报告的输出计算。所有设备包含已配置的 SSH 主机。部分 CLI 会在一轮结束时报告。"))
                 .font(.caption).foregroundStyle(.secondary)
             if failed {
                 Text(l.text("Could not read recent CLI usage.", "无法读取近期 CLI 用量。")).foregroundStyle(.secondary)
@@ -58,7 +72,8 @@ struct LiveOutputSpeedPanel: View {
                             VStack(alignment: .leading, spacing: 3) {
                                 Text([session.provider.name, session.model].compactMap { $0 }.joined(separator: " · "))
                                     .font(.subheadline.weight(.medium))
-                                Text([session.title ?? session.conversationID, session.origin].compactMap { $0 }.joined(separator: " · "))
+                                Text([session.title ?? l.text("Untitled conversation", "未命名对话"), session.origin]
+                                    .compactMap { $0 }.joined(separator: " · "))
                                     .font(.caption).foregroundStyle(.secondary).lineLimit(1)
                             }
                             Spacer()
@@ -91,7 +106,8 @@ struct LiveOutputSpeedPanel: View {
                 if let project = selection.project {
                     rows = rows.filter { $0.project == project.path && $0.origin == project.origin }
                 }
-                reading = observer.sample(rows, at: .now, interval: selection.interval)
+                reading = observer.sample(rows, at: .now, interval: selection.interval,
+                                          inventory: model.snapshot.conversationInventory)
                 failed = false
             } catch is CancellationError {
                 return
@@ -140,7 +156,8 @@ struct OutputTokenSpeedView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            if let average = speed.average, let peak = speed.peak {
+            if let average = speed.average, let peak = speed.peak,
+               let first = speed.latestHour.first, let last = speed.latestHour.last {
                 HStack(spacing: 22) {
                     metric(language.text("Average per active minute", "活跃分钟平均"), average)
                     metric(language.text("Peak minute", "峰值分钟"), peak.tokens)
@@ -148,9 +165,37 @@ struct OutputTokenSpeedView: View {
                 Text(language.text("Latest recorded hour", "最近有记录的一小时"))
                     .font(.caption.weight(.medium)).foregroundStyle(.secondary)
                 Chart(speed.latestHour, id: \.start) { minute in
-                    BarMark(x: .value(language.text("Minute", "分钟"), minute.start, unit: .minute),
-                            y: .value(language.text("Output tokens", "输出 Token"), minute.tokens))
-                        .foregroundStyle(Color.teal)
+                    RectangleMark(
+                        xStart: .value(language.text("Minute", "分钟"), minute.start),
+                        xEnd: .value(language.text("Minute end", "分钟结束"), minute.start.addingTimeInterval(60)),
+                        yStart: .value(language.text("Output tokens", "输出 Token"), 0.0),
+                        yEnd: .value(language.text("Output tokens", "输出 Token"), minute.tokens)
+                    )
+                        .foregroundStyle(Color.clear)
+                        .accessibilityLabel(minute.start.formatted(.dateTime.hour().minute().locale(language.locale)))
+                        .accessibilityValue(minute.tokens.formatted(.number.locale(language.locale)))
+                }
+                .chartXScale(domain: first.start...last.start.addingTimeInterval(60))
+                .chartOverlay { proxy in
+                    GeometryReader { geometry in
+                        if let anchor = proxy.plotFrame {
+                            let plot = geometry[anchor]
+                            Canvas { context, _ in
+                                guard let bottom = proxy.position(forY: 0.0) else { return }
+                                for minute in speed.latestHour where minute.tokens > 0 {
+                                    guard let left = proxy.position(forX: minute.start),
+                                          let right = proxy.position(forX: minute.start.addingTimeInterval(60)),
+                                          let top = proxy.position(forY: minute.tokens) else { continue }
+                                    let bar = Histogram.bar(left: left, right: right, top: top, bottom: bottom)
+                                    context.fill(Histogram.outline(bar), with: .color(.teal))
+                                }
+                            }
+                            .frame(width: plot.width, height: plot.height)
+                            .position(x: plot.midX, y: plot.midY)
+                            .allowsHitTesting(false)
+                            .accessibilityHidden(true)
+                        }
+                    }
                 }
                 .chartXAxis {
                     AxisMarks(values: .automatic(desiredCount: 4)) {

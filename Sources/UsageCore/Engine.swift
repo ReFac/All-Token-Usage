@@ -12,6 +12,7 @@ public actor UsageEngine {
     private var hostSettingsAt: [String: Date] = [:]
     private var profileContexts: [String: ScanContext] = [:]
     private var liveContexts: [String: ScanContext] = [:]
+    private let remoteLiveOutput = RemoteLiveOutput()
     private var lastInstallationCheck: Date?
     private var history: (revision: DiskStore.FileRevision, records: [UsageRecord], canonicalKeys: Bool)?
     private var indexedHistory: (revision: DiskStore.FileRevision?, index: UsageRecordIndex)?
@@ -238,13 +239,20 @@ public actor UsageEngine {
         try await RemoteUsage.deploy(host, sshConfig: context.environment["TOKEN_USAGE_SSH_CONFIG"])
     }
 
-    public func liveOutputRecords(provider: Provider? = nil, origin: UsageOrigin = .all) throws -> [UsageRecord] {
+    public func liveOutputRecords(provider: Provider? = nil, origin: UsageOrigin = .all) async throws -> [UsageRecord] {
+        try await liveOutputInspection(provider: provider, origin: origin, refreshRemote: true).records
+    }
+
+    public func liveOutputInspection(
+        provider: Provider? = nil, origin: UsageOrigin = .all, refreshRemote: Bool = false
+    ) async throws -> LiveOutputInspection {
         let settings = try loadSettings()
         let start = Date.now.addingTimeInterval(-180)
         let remotes = try store.read("observations.json", default: Observations()).hostSettings ?? [:]
         let configuredHosts = Set(settings.remoteHosts.map(\.destination))
         let candidates: [Provider] = [.codex, .claude, .antigravity, .grok, .cursor, .opencode, .zcode, .kimi]
         var scans: [UsageRecord] = []
+        var turns: [CodexTurn] = []
         var used: [String: ScanContext] = [:]
 
         func collect(_ tool: Provider, key: String, home: URL, environment: [String: String]) {
@@ -253,7 +261,9 @@ public actor UsageEngine {
                 ?? ScanContext(home: home, environment: environment)
             reading.recentFrom = start
             used[key] = reading
-            scans += Self.scan(tool, using: reading).records
+            let scan = Self.scan(tool, using: reading)
+            scans += scan.records
+            turns += scan.turns
             if tool == .cursor {
                 let cursorData = reading.directory("Library/Application Support/Cursor", environment: "CURSOR_USER_DATA_DIR")
                 scans += CursorHooks.scan(reading, cursorData: cursorData, localIDEIDs: []).records
@@ -281,6 +291,18 @@ public actor UsageEngine {
             liveContexts.merge(used) { _, updated in updated }
         }
 
+        if refreshRemote {
+            for host in settings.remoteHosts where origin.includes(host.destination) {
+                let events = await remoteLiveOutput.latest(for: host, sshConfig: context.environment["TOKEN_USAGE_SSH_CONFIG"])
+                scans += events.filter { row in
+                    (provider == nil || provider == row.provider)
+                        && settings.tracksCLIUsage(row.provider, on: .remote(host.destination))
+                        && remotes[host.destination]?.sources[row.provider.rawValue]?.preference.mode != .removed
+                        && !row.eventID.hasPrefix("cursor-dashboard:")
+                }
+            }
+        }
+
         var rows: [String: UsageRecord] = [:]
         for row in try sortedHistory().prefix(while: { ($0.timestamp ?? .distantPast) >= start }) {
             guard origin.includes(row), provider == nil || provider == row.provider,
@@ -292,9 +314,15 @@ public actor UsageEngine {
             } else if settings.sourcePreference(for: row.provider).mode == .removed { continue }
             rows[row.id] = row
         }
-        for row in scans where row.timestamp.map({ $0 >= start }) == true {
-            guard row.isValid, (row.tokens.output ?? -1) > (rows[row.id]?.tokens.output ?? -1) else { continue }
-            rows[row.id] = row
+        for row in scans where row.timestamp.map({ $0 >= start }) == true && row.isValid {
+            guard let saved = rows[row.id] else {
+                rows[row.id] = row
+                continue
+            }
+            let newest = (row.tokens.output ?? -1) >= (saved.tokens.output ?? -1) ? row : saved
+            rows[row.id] = newest.withMetadata(title: row.title ?? saved.title,
+                                               parentID: row.parentConversationID ?? saved.parentConversationID,
+                                               parentTitle: row.parentTitle ?? saved.parentTitle)
         }
         var preferred: [SourceGroup: Int] = [:]
         for row in rows.values {
@@ -302,13 +330,17 @@ public actor UsageEngine {
                 preferred[group] = max(preferred[group, default: rank], rank)
             }
         }
-        return rows.values.filter { row in
+        let records = rows.values.filter { row in
             guard let (group, rank) = Self.sourcePriority(row) else { return true }
             return preferred[group] == rank
         }
+        return LiveOutputInspection(records: records, turns: turns)
     }
 
-    public func releaseLiveOutputCache() { liveContexts.removeAll() }
+    public func releaseLiveOutputCache() async {
+        liveContexts.removeAll()
+        await remoteLiveOutput.reset()
+    }
 
     public func tick(
         force: Bool = false, provider: Provider? = nil, fetch: CheckKind = .all,
@@ -757,6 +789,11 @@ public actor UsageEngine {
 
     private func merge(_ incoming: [UsageRecord]) throws -> Int {
         guard !incoming.isEmpty else { return 0 }
+        if let encoded = try? Interchange.encode(incoming),
+           let response = RustCollector.run(["__merge-usage", "native"], stdin: encoded, dataDirectory: paths.dataDirectory),
+           let count = try? JSONDecoder().decode(Int.self, from: response) {
+            return count
+        }
         var updated = Set<String>()
         try store.withExclusiveLock {
             let revision = store.revision("usage.json")

@@ -40,7 +40,7 @@
   --warning: #875500;
   --danger: #ba3341;
 }
-:root[data-material="glass"] {
+:root:is([data-material="glass"], [data-material="clearGlass"]) {
   --surface: color-mix(in srgb, var(--background) 74%, transparent);
   --surface-raised: color-mix(in srgb, var(--text) 7%, transparent);
   --border: color-mix(in srgb, var(--text) 17%, transparent);
@@ -48,8 +48,14 @@
   background: radial-gradient(ellipse at 18% 0%, color-mix(in srgb, #5366a2 27%, var(--background)), transparent 70%),
     radial-gradient(ellipse at 100% 30%, color-mix(in srgb, #4c887d 21%, var(--background)), var(--background) 68%);
 }
-:root[data-material="glass"] .panel,
-:root[data-material="glass"] .sidebar { backdrop-filter: blur(18px) saturate(1.12); }
+:root[data-material="clearGlass"] {
+  --surface: color-mix(in srgb, var(--background) 40%, transparent);
+  --sidebar: color-mix(in srgb, var(--background) 58%, transparent);
+}
+:root:is([data-material="glass"], [data-material="clearGlass"]) :is(.panel, .sidebar) {
+  backdrop-filter: blur(18px) saturate(1.12);
+}
+:root[data-material="clearGlass"] :is(.panel, .sidebar) { backdrop-filter: blur(7px) saturate(1.05); }
 * { box-sizing: border-box; }
 [hidden] { display: none !important; }
 body { margin: 0; font-size: 13px; height: 100vh; overflow: hidden; }
@@ -189,3 +195,38 @@ input[type="checkbox"] { accent-color: var(--accent-solid); }
 @media (prefers-reduced-motion: no-preference) {
   button { transition: background-color 100ms ease; }
 }
+.content > .skill-page { gap: 0; max-width: 1080px; }
+.skill-page .page-head { align-items: center; margin-bottom: 14px; }
+.skill-refresh { font-size: 15px; line-height: 1; }
+.skill-controls { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 7px 16px; border-bottom: 1px solid var(--border); }
+.skill-tabs { display: flex; gap: 12px; }
+.button.skill-tab { border-radius: 5px 5px 0 0; border: 0; padding: 10px 5px; color: var(--muted); }
+.button.skill-tab[aria-pressed="true"] { color: var(--text); box-shadow: inset 0 -2px var(--accent); }
+.skill-search-group { display: flex; align-items: center; gap: 6px; flex: 0 1 370px; min-width: 0; margin-bottom: 4px; }
+.skill-search-group input { flex: 1; min-width: 0; }
+.skill-count, .skill-feedback { font-size: 12px; padding: 9px 0; }
+.skill-list-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding-block: 4px; }
+.skill-results { container: skills / inline-size; }
+.skill-row { display: flex; align-items: center; gap: 16px; min-height: 49px; padding: 9px 0; border-bottom: 1px solid var(--border); }
+.skill-details { display: grid; gap: 3px; flex: 1; min-width: 0; line-height: 1.35; }
+.skill-details strong, .skill-repository { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.skill-description { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; overflow-wrap: anywhere; font-size: 12px; }
+.skill-row .form-actions { flex: 0 0 auto; }
+.skill-targets { display: grid; grid-template-columns: repeat(var(--skill-columns, 8), 30px); gap: 4px; flex: none; }
+@container skills (max-width: 559px) {
+  .skill-targets { grid-template-columns: repeat(var(--skill-compact-columns, 4), 30px); }
+}
+.button.skill-target { position: relative; width: 30px; min-height: 30px; padding: 0; }
+.skill-target .an-mark { width: 24px; height: 24px; flex-basis: 24px; }
+.skill-target[data-status="off"] .an-mark { filter: grayscale(1); opacity: .56; }
+.skill-target:is([data-status="synced"], [data-status="local"]) {
+  background: color-mix(in srgb, var(--accent-solid) 18%, transparent);
+}
+.skill-target-badge {
+  position: absolute; display: grid; place-items: center; bottom: 0; right: 0; width: 12px; height: 12px; border-radius: 50%;
+  background: var(--surface); color: var(--positive); font-size: 9px; line-height: 1;
+}
+.skill-target-badge.external { color: var(--muted); }
+.skill-pages { display: flex; align-items: center; justify-content: end; gap: 4px; padding-top: 8px; }
+.skill-manifest { max-height: 240px; overflow: auto; white-space: pre-wrap; padding: 10px; background: var(--surface-raised); }
+.skill-target-options { display: grid; grid-template-columns: repeat(2, 1fr); gap: 6px 16px; border: 1px solid var(--border); border-radius: 6px; }

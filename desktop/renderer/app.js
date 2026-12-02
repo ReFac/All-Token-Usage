@@ -1,5 +1,6 @@
 import { renderAnalytics } from './analytics.js'
 import { renderManagement } from './management.js'
+import { renderSkillsManager } from './mini-apps.js'
 import { renderTray } from './tray.js'
 import { button, element as e, empty, picker, timeLabel } from './dom.js'
 
@@ -11,11 +12,11 @@ const toast = document.querySelector('#toast')
 const tray = new URLSearchParams(location.search).get('surface') === 'tray'
 const analytics = new Set(['overview', 'conversations', 'models', 'outputSpeed'])
 const management = new Set(['sources', 'accounts', 'settings', 'remote', 'pricing'])
-const validPages = new Set([...analytics, ...management])
+const validPages = new Set([...analytics, ...management, 'miniApps'])
 const storageKey = 'all-token-usage-desktop-ui' + (tray ? '-tray' : '')
 const status = document.documentElement.dataset
 const state = {
-  page: 'overview', filters: { origin: 'all', period: 'all' }, ui: {}, system: { version: '1.6.8' },
+  page: 'overview', filters: { origin: 'all', period: 'all' }, ui: {}, system: { version: '1.7.0' },
   settings: {}, data: null, trayData: null, syncing: false, dark: false,
   workspaces: [], activeWorkspace: null
 }
@@ -50,6 +51,7 @@ const sourceIcons = {
   accounts: 'M12 13a4 4 0 1 0 0-8 4 4 0 0 0 0 8zM4 21c0-3 4-5 8-5s8 2 8 5',
   remote: 'M3 5h18v11H3zM8 20h8m-4-4v4M7 9l2 2-2 2m4 0h5',
   pricing: 'M18 7H9a3 3 0 0 0 0 6h6a3 3 0 0 1 0 6H6m6-16v18',
+  miniApps: 'M4 7h5V5a2 2 0 0 1 4 0v2h5v5h2a2 2 0 0 1 0 4h-2v5h-5v-2a2 2 0 0 0-4 0v2H4v-5h2a2 2 0 0 0 0-4H4z',
   settings: 'M5 4v15m7-15v15m7-15v15M2 9h6m1 6h6m1-7h6'
 }
 function icon(name) {
@@ -257,7 +259,8 @@ function renderSidebar() {
     [t('Usage', '用量'), [['overview', t('Overview', '概览')], ['conversations', t('Conversations', '对话')],
       ['models', t('Models', '模型')], ['outputSpeed', t('Output token speed', '输出 Token 速度')]]],
     [t('Manage', '管理'), [['sources', t('Data sources', '数据源')], ['accounts', t('Accounts', '账户')], ['remote', t('Remote hosts', '远程主机')],
-      ['pricing', t('Pricing', '价格')], ['settings', t('Settings', '设置')]]]
+      ['pricing', t('Pricing', '价格')], ['settings', t('Settings', '设置')]]],
+    [t('Mini Apps', '小应用'), [['miniApps', t('Skills Manager', 'Skill 管理')]]]
   ]
   sidebar.replaceChildren(
     e('div', { class: 'brand' }, e('img', { src: state.settings.appIcon === 'dark' ? './assets/icon.png' : './assets/icon-light.png', alt: '' }),
@@ -295,8 +298,9 @@ function render() {
   }
   if (tray) renderTray(main, context)
   else if (analytics.has(state.page)) disposeAnalytics = renderAnalytics(main, {
-    ...context, update: changes => update(changes, !changes.filters)
+    ...context, update: (changes, draw = !changes.filters) => update(changes, draw)
   })
+  else if (state.page === 'miniApps') renderSkillsManager(main, context)
   else renderManagement(main, state.page, context)
   status.ready = 'true'
 }
@@ -304,7 +308,8 @@ function render() {
 async function reload() {
   const revision = ++fetchRevision
   const hostViews = needsHostViews()
-  const query = { ...(tray ? { period: 'all', origin: 'all' } : state.filters), hostViews, content: snapshotContent() }
+  const query = { ...(tray ? { period: 'all', origin: 'all' } : state.filters), hostViews, content: snapshotContent(),
+    adaptiveActivity: !tray && state.ui.adaptiveActivity !== false }
   const data = await desktop.request('snapshot', query)
   if (fetchRevision !== revision) return
   let trayData = null

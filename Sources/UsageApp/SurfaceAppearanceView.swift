@@ -34,8 +34,8 @@ private struct SurfaceBackground: ViewModifier {
 
     func body(content: Content) -> some View {
         let shape = RoundedRectangle(cornerRadius: radius)
-        if style == .glass && !reduceTransparency {
-            content.glassEffect(.regular, in: shape)
+        if style.isGlass && !reduceTransparency {
+            content.glassEffect(style == .clearGlass ? .clear : .regular, in: shape)
         } else {
             content.background(color, in: shape)
         }
@@ -58,19 +58,23 @@ struct DashboardBackdrop: View {
     @Environment(\.appPalette) var palette
 
     var body: some View {
-        if style == .glass && !reduceTransparency { WindowMaterial().ignoresSafeArea() }
+        if style.isGlass && !reduceTransparency { WindowMaterial(clear: style == .clearGlass).ignoresSafeArea() }
         else { palette.canvas }
     }
 
     private struct WindowMaterial: NSViewRepresentable {
+        let clear: Bool
+
         func makeNSView(context: Context) -> NSVisualEffectView {
             let material = NSVisualEffectView()
             material.blendingMode = .behindWindow
-            material.material = .underWindowBackground
             material.state = .followsWindowActiveState
             return material
         }
 
-        func updateNSView(_ view: NSVisualEffectView, context: Context) {}
+        func updateNSView(_ view: NSVisualEffectView, context: Context) {
+            view.material = clear ? .popover : .underWindowBackground
+            view.alphaValue = clear ? 0.55 : 1
+        }
     }
 }

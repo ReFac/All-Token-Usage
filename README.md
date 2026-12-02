@@ -10,7 +10,7 @@
 
 ### Track AI coding token usage, API costs, and account quotas across every CLI and machine
 
-A local-first desktop dashboard, menu bar monitor, **5 native macOS widgets**, and shared Terminal / SSH collector covering **51 AI coding tool & plan entries** across macOS, Windows, and Ubuntu.
+A local-first desktop dashboard, menu bar monitor, **6 native macOS widgets**, and shared Terminal / SSH collector covering **51 AI coding tool & plan entries** across macOS, Windows, and Ubuntu.
 
 </div>
 
@@ -24,7 +24,7 @@ Download the latest release for your platform.
 
 | Edition | Platform & requirements | Download | Installation |
 |---|---|---|---|
-| **macOS Desktop** | macOS 26+ on Apple silicon, includes menu bar and 5 widgets | [Download Mac app](https://github.com/ReFac/All-Token-Usage/releases/latest/download/All-Token-Usage-macOS-arm64.zip) | [Mac app guide](#macos-desktop) |
+| **macOS Desktop** | macOS 26+ on Apple silicon, includes menu bar and 6 widgets | [Download Mac app](https://github.com/ReFac/All-Token-Usage/releases/latest/download/All-Token-Usage-macOS-arm64.zip) | [Mac app guide](#macos-desktop) |
 | **Windows Desktop** | Windows x64 (Intel or AMD) | [Download EXE](https://github.com/ReFac/All-Token-Usage/releases/latest/download/All-Token-Usage-windows-x64.exe) | [Windows guide](desktop/README.md#install) |
 | **Ubuntu Desktop** | Ubuntu 24.04+ x64 (Intel or AMD) | [Download DEB](https://github.com/ReFac/All-Token-Usage/releases/latest/download/All-Token-Usage-ubuntu-x64.deb) · [AppImage](https://github.com/ReFac/All-Token-Usage/releases/latest/download/All-Token-Usage-ubuntu-x64.AppImage) | [Ubuntu guide](desktop/README.md#install) |
 | **macOS Native Terminal** | macOS 26+ on Apple silicon | [Download Mac CLI](https://github.com/ReFac/All-Token-Usage/releases/latest/download/All-Token-Usage-terminal-macOS-arm64.zip) | [Terminal guide](#macos-native-terminal) |
@@ -56,7 +56,7 @@ ditto ./RemoteAgent ~/.local/bin/RemoteAgent
 
 ### Portable Terminal & SSH
 
-On Linux or Windows, download the Terminal ZIP for your platform and architecture from Releases. The combined `All-Token-Usage-server.zip` includes the same binaries. Standalone collectors use Python 3.9 or later. Reading Codex Zstandard archives requires Python 3.14 or the `zstd` command.
+On Linux or Windows, download `All-Token-Usage-server.zip` from Releases. The installer selects the Rust binary for your platform and architecture. Standalone collectors use Python 3.9 or later. Reading Codex Zstandard archives requires Python 3.14 or the `zstd` command.
 
 - **Linux**: run `./install.sh`
 - **Windows (PowerShell)**: run `.\install.ps1`
@@ -85,7 +85,7 @@ Save the current host, date range, CLI and project under **Workspaces** in the d
 ## ✨ Features
 
 - 🔌 **51 catalog entries out of the box** — 50 local usage sources plus MiniMax coding plan quota, with automatic discovery, full-catalog search, hide/restore, and custom path overrides
-- 🖥️ **Cross-platform desktop & Terminal** — native SwiftUI app + 5 WidgetKit widgets on macOS 26+, unified Electron app on Windows and Ubuntu 24.04+, and a shared `token-usage` CLI
+- 🖥️ **Cross-platform desktop & Terminal** — native SwiftUI app + 6 WidgetKit widgets on macOS 26+, unified Electron app on Windows and Ubuntu 24.04+, and a shared `token-usage` CLI
 - 🎨 **Independent surface themes & materials** — follow System, Light, or Dark separately for the main window, menu bar, and macOS widgets, each with Standard or Liquid Glass material (dark theme uses the VS Code Dark Modern palette)
 - 📊 **Interactive charts & conversation tree** — daily/hourly token charts (toggle Input, Output, Cache, Reasoning), 3–12 month activity calendar, project history, and root conversations with nested subagent/coordinator attribution
 - 📐 **Customizable overview layout** — show, hide, reorder sections, and adjust column layout & spacing separately for the All-CLI overview and individual CLI views
@@ -135,12 +135,12 @@ flowchart LR
     R["Remote SSH Hosts<br/>OpenSSH Config Discovery"] -->|SSH worker| B
     P["8 Official Pricing Pages<br/>Cached USD Rates"] --> B
     B --> C[("Shared Local Store<br/>History · Settings · Prices")]
-    C --> D["macOS Desktop & Menu Bar<br/>5 WidgetKit Widgets"]
+    C --> D["macOS Desktop & Menu Bar<br/>6 WidgetKit Widgets"]
     C --> E["Windows & Ubuntu<br/>Electron Desktop App"]
     C --> F["Terminal CLI<br/>token-usage"]
 ```
 
-1. **Local & SSH collection** — The native macOS collector and portable Python runtime read session files, SQLite databases, and telemetry read-only without modifying source logs.
+1. **Local & SSH collection** — Rust parses Codex, Claude Code, and Kimi transcripts and merges normalized usage into the shared store. The existing macOS and portable adapters cover other sources, quota, and remote collection.
 2. **Token & cache accounting** — **Input** includes ordinary input, cache hits, and cache writes; **Cache miss** = `input − cache hits`; **Cache tokens** combines reported cache reads and writes; **Cache hit rate** = `sum(cache hits) / sum(inputs)` across requests reporting both counts. A dash (`—`) means unavailable, and `+` marks an aggregate with incomplete telemetry.
 3. **USD cost estimation** — Estimates apply official standard USD per-million-token rates (with input tiers and cache read/write rates) for OpenAI, Anthropic, xAI, Google Gemini, Grok Build, Z.ai, MiniMax, and Moonshot AI, retaining prior successful rates if a pricing page is temporarily unreachable. Subscription fees, taxes, tool fees, and unpriced tokens are excluded.
 4. **Unified surfaces** — Desktop apps, menu bar, widgets, and Terminal CLI all read and write the same shared store (`~/Library/Application Support/CLI Token Usage` on macOS; `%LOCALAPPDATA%\CLI Token Usage` on Windows).
@@ -150,14 +150,15 @@ flowchart LR
 ## 🖥️ Desktop, Menu Bar, Widgets & Accounts
 
 <details>
-<summary><b>Menu Bar & 5 Native macOS Widgets</b></summary>
+<summary><b>Menu Bar & 6 Native macOS Widgets</b></summary>
 
 <br/>
 
 - **Plans & Tokens tabs**: Switch between **Plans** (tracked accounts, used/remaining quota bars, and reset times) and **Tokens** (configurable summary cards, 3–12 month activity calendar, trend curve, and model breakdown).
-- **Status bar label**: Display today's or lifetime estimated USD cost next to the menu bar icon.
+- **Status bar label**: Choose which CLI quota percentages to show as command names, display live output speed and estimated USD cost, and use one or two lines. The menu calendar and the Overview calendar have separate settings.
 - **Custom ordering**: Drag to reorder providers separately in the Menu Bar vs. Sources/Overview.
-- **5 WidgetKit desktop widgets**: Right-click the macOS desktop → **Edit Widgets → All Token Usage** to add **Token Totals**, **Activity Calendar**, **Usage Overview**, **Top Models**, or **Account Quota**. Right-click any placed widget to choose its host, period, theme, and Standard / Liquid Glass material.
+- **Floating sidebar (macOS)**: In **Settings → Sidebar**, choose which CLI quotas, today's totals, active sessions, and output speed to show in a separate panel. The window, menu, sidebar, and widgets can each use Standard, Liquid Glass, or Clear Liquid Glass.
+- **6 WidgetKit desktop widgets**: Right-click the macOS desktop → **Edit Widgets → All Token Usage** to add **Token Totals**, **Activity Calendar**, **Usage Overview**, **Top Models**, **Account Quota**, or **Output Token Speed**. Right-click a placed widget to choose its filters, theme, or material.
 
 </details>
 
@@ -196,7 +197,7 @@ flowchart LR
 | **No prompts or code stored** | Usage history stores token counts, timestamps, model names, and identifying metadata — not prompt/completion bodies. |
 | **Isolated credentials** | API keys and optional console cookies stay in a private local credential directory and are excluded from usage exports and SSH transfers. |
 | **No forced cloud account** | All tracking, cost calculation, and dashboard analytics run locally on your machine and your own SSH hosts. |
-| **Signed release updates** | Desktop and Terminal updates verify Ed25519 signatures (`.sig`) against the embedded publisher public key before replacing binaries. |
+| **Signed release updates** | Desktop and Terminal updates verify the Ed25519 signatures in `update.json` against the embedded publisher public key before replacing binaries. |
 
 ---
 
@@ -322,7 +323,7 @@ The standard release uses ad-hoc signing. Verify your download against `SHA256SU
 
 <br/>
 
-During testing under ad-hoc signing, macOS registered the WidgetKit extension, though visibility of all five layouts in the desktop gallery has not been verified on every system. On systems that omit ad-hoc extensions from the gallery, a Developer ID–signed build is required (see [docs/release-signing.md](docs/release-signing.md)).
+During testing under ad-hoc signing, macOS registered the WidgetKit extension, though visibility of all six layouts in the desktop gallery has not been verified on every system. On systems that omit ad-hoc extensions from the gallery, a Developer ID–signed build is required (see [docs/release-signing.md](docs/release-signing.md)).
 
 </details>
 

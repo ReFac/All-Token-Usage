@@ -2,6 +2,7 @@ import SwiftUI
 
 struct AdaptiveCardColumns: Layout {
     let minimumCardWidth: CGFloat
+    var maximumColumns: Int = .max
     private let spacing: CGFloat = 12
 
     func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
@@ -21,7 +22,7 @@ struct AdaptiveCardColumns: Layout {
 
     private func arrange(width: CGFloat, subviews: Subviews) -> (height: CGFloat, cardWidth: CGFloat, positions: [CGPoint]) {
         let fit = (max(0, width) + spacing) / (minimumCardWidth + spacing)
-        let columns = max(1, Int(min(fit, CGFloat(subviews.count))))
+        let columns = max(1, Int(min(fit, CGFloat(min(maximumColumns, subviews.count)))))
         let cardWidth = (width - CGFloat(columns - 1) * spacing) / CGFloat(columns)
         let proposal = ProposedViewSize(width: cardWidth, height: nil)
         var heights = Array(repeating: CGFloat.zero, count: columns)

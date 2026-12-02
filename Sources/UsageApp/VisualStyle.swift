@@ -29,7 +29,7 @@ extension EnvironmentValues {
     @Entry var providerLogoStyle: ProviderLogoStyle = .official
 
     var appPalette: AppPalette {
-        AppPalette(colorScheme: colorScheme, translucentSidebar: usageSurfaceStyle == .glass && !accessibilityReduceTransparency)
+        AppPalette(colorScheme: colorScheme, translucentSidebar: usageSurfaceStyle.isGlass && !accessibilityReduceTransparency)
     }
 }
 

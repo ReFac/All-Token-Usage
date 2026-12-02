@@ -33,6 +33,9 @@
 "See daily token usage, estimated costs, and the model mix." = "查看每日 Token 用量、估算成本和模型分布。";
 "See the most-used models for your selected period." = "查看所选时间范围内，用量最高的模型。";
 "See reported plan allowances and their reset times." = "查看已报告的套餐额度和重置时间。";
+"Output token speed" = "输出 Token 速度";
+"Choose the CLI, host, and appearance for output speed." = "选择输出速度对应的 CLI、主机和外观。";
+"See the latest measured CLI output speed in tokens per second." = "查看最近测得的 CLI 每秒输出 Token 数。";
 
 "Quota layout" = "配额布局";
 "Compact" = "精简";
@@ -41,4 +44,5 @@
 "Use widget default material" = "使用小组件默认材质";
 "Standard" = "标准";
 "Liquid Glass" = "液态玻璃";
+"Clear Glass" = "更透明的玻璃";
 "Automatic" = "自动";

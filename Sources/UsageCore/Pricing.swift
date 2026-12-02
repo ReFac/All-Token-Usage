@@ -9,12 +9,14 @@ public struct OfficialRate: Codable, Equatable, Identifiable, Sendable {
     public let cacheWrite: Decimal?
     public let longCacheWrite: Decimal?
     public let minimumInput: Int64
+    public let offPeak: OffPeakPrice?
 
     public var id: String { "\(vendor):\(model):\(minimumInput)" }
 
     public init(
         vendor: String, model: String, input: Decimal, output: Decimal, cacheRead: Decimal? = nil,
-        cacheWrite: Decimal? = nil, longCacheWrite: Decimal? = nil, minimumInput: Int64 = 0
+        cacheWrite: Decimal? = nil, longCacheWrite: Decimal? = nil, minimumInput: Int64 = 0,
+        offPeak: OffPeakPrice? = nil
     ) {
         self.vendor = vendor
         self.model = model
@@ -24,10 +26,15 @@ public struct OfficialRate: Codable, Equatable, Identifiable, Sendable {
         self.cacheWrite = cacheWrite
         self.longCacheWrite = longCacheWrite
         self.minimumInput = minimumInput
+        self.offPeak = offPeak
     }
 
     func estimate(_ record: UsageRecord) -> Decimal? {
         guard let inputCount = record.tokens.input, let outputCount = record.tokens.output else { return nil }
+        let discount = offPeak.flatMap { $0.applies(at: record.timestamp) ? $0 : nil }
+        let input = discount?.input ?? self.input
+        let output = discount?.output ?? self.output
+        let cacheRead = discount?.cacheRead ?? self.cacheRead
         if record.tokens.cachedInput == nil, let cacheRead, cacheRead != input { return nil }
         if record.tokens.cacheWrite == nil, let cacheWrite, cacheWrite != input { return nil }
         let reads = record.tokens.cachedInput ?? 0
@@ -79,9 +86,17 @@ public struct PricingCatalog: Codable, Equatable, Sendable {
 
     mutating func apply(_ results: [OfficialPriceSource], attempt: Date) {
         for var source in results {
-            if source.rates.isEmpty, let prior = sources.first(where: { $0.id == source.id }) {
-                source.rates = prior.rates
-                source.fetchedAt = prior.fetchedAt
+            if let prior = sources.first(where: { $0.id == source.id }) {
+                let lostOffPeak = source.id == "deepseek" && !source.rates.isEmpty
+                    && !source.rates.contains { $0.offPeak != nil }
+                    && prior.rates.contains { $0.offPeak != nil }
+                if source.rates.isEmpty || lostOffPeak {
+                    source.rates = prior.rates
+                    source.fetchedAt = prior.fetchedAt
+                    if lostOffPeak {
+                        source.message = "Could not refresh the official off-peak tariff."
+                    }
+                }
             }
             if let index = sources.firstIndex(where: { $0.id == source.id }) {
                 sources[index] = source
@@ -533,16 +548,30 @@ enum PricingParser {
               let header = rows.first, header.count > 1 else { return [] }
         let modelIDs = header.dropFirst().map { modelID(String($0.split(separator: " ").first ?? "")) }
         let version = rows.first { $0.first?.uppercased() == "MODEL VERSION" }
-        var tiers: [[Decimal]] = []
+        let note = pattern(#"(?i)peak hours are\s+([^<.]+?)\s+UTC,\s*Monday through Friday"#, on: text(page)).first
+        let windows = note.map { match in
+            pattern(#"(\d{2}):(\d{2})\s*[-–—]\s*(\d{2}):(\d{2})"#, on: match[1]).compactMap { range -> OffPeakPrice.Window? in
+                guard let firstHour = Int(range[1]), let firstMinute = Int(range[2]),
+                      let lastHour = Int(range[3]), let lastMinute = Int(range[4]),
+                      firstHour < 24, firstMinute < 60, lastHour <= 24, lastMinute < 60 else { return nil }
+                let start = firstHour * 60 + firstMinute
+                let end = lastHour * 60 + lastMinute
+                return start < end && end <= 1440 ? .init(start: start, end: end) : nil
+            }
+        } ?? []
+        var peak: [[Decimal]] = []
+        var offPeak: [[Decimal]] = []
         var pricing = false
         for row in rows {
             if row.first?.uppercased().hasPrefix("PRICING") == true { pricing = true }
-            if pricing, row.contains(where: { $0.uppercased() == "PEAK" }) {
-                let prices = row.suffix(modelIDs.count).compactMap { dollars($0).first }
-                if prices.count == modelIDs.count { tiers.append(prices) }
-            }
+            guard pricing else { continue }
+            let prices = row.suffix(modelIDs.count).compactMap { dollars($0).first }
+            guard prices.count == modelIDs.count else { continue }
+            let marker = row.dropLast(modelIDs.count).last?.uppercased()
+            if marker == "PEAK" { peak.append(prices) }
+            if marker == "OFF-PEAK" { offPeak.append(prices) }
         }
-        guard tiers.count == 3 else { return [] }
+        guard peak.count == 3 else { return [] }
         return modelIDs.enumerated().flatMap { index, name -> [OfficialRate] in
             guard name.hasPrefix("deepseek-") else { return [] }
             var names = [name]
@@ -550,8 +579,10 @@ enum PricingParser {
             if name == "deepseek-flash", page.contains("deepseek-v4-flash-vision-exp") {
                 names += ["deepseek-v4-flash", "deepseek-v4-flash-vision-exp"]
             }
-            return names.map { OfficialRate(vendor: "deepseek", model: $0, input: tiers[1][index],
-                                            output: tiers[2][index], cacheRead: tiers[0][index]) }
+            let discount = offPeak.count == 3 && !windows.isEmpty
+                ? OffPeakPrice(input: offPeak[1][index], output: offPeak[2][index], cacheRead: offPeak[0][index], peakUTC: windows) : nil
+            return names.map { OfficialRate(vendor: "deepseek", model: $0, input: peak[1][index],
+                                            output: peak[2][index], cacheRead: peak[0][index], offPeak: discount) }
         }
     }
 

@@ -10,7 +10,7 @@ struct ReorderableProviderCards<Card: View>: View {
 
 
     var body: some View {
-        ReorderableCardGrid(items: providers, layout: AdaptiveCardColumns(minimumCardWidth: minimumCardWidth),
+        ReorderableCardGrid(items: providers, layout: { _ in AdaptiveCardColumns(minimumCardWidth: minimumCardWidth) },
                             language: model.language, save: saveOrder, card: card)
     }
 
@@ -21,7 +21,7 @@ struct ReorderableProviderCards<Card: View>: View {
 
 struct ReorderableCardGrid<Item: Hashable & Sendable, Grid: Layout, Card: View>: View {
     let items: [Item]
-    let layout: Grid
+    let layout: ([Item]) -> Grid
     let language: AppLanguage
     let save: ([Item]) -> Void
     @ViewBuilder let card: (Item, ProviderCardHandle) -> Card
@@ -35,8 +35,10 @@ struct ReorderableCardGrid<Item: Hashable & Sendable, Grid: Layout, Card: View>:
     @State private var inside = true
 
     var body: some View {
-        layout {
-            ForEach(inside ? drag?.order ?? items : items, id: \.self) { item in
+        let order = inside ? drag?.order ?? items : items
+        let grid = layout(order)
+        grid {
+            ForEach(order, id: \.self) { item in
                 let lifted = drag?.item == item
                 card(item, handle(for: item))
                     .opacity(lifted ? 0.16 : 1)

@@ -286,13 +286,17 @@ enum ZcodeAdapter {
     static func scan(_ context: ScanContext) -> SourceScan {
         let database = context.directory(".zcode/cli/db/db.sqlite", environment: "ZCODE_SESSION_DB_PATH")
         let databases = FileManager.default.fileExists(atPath: database.path) ? [database] : []
-        var result = context.collect(databases, sqlite: true, parse: readDatabase)
+        var result = context.collectScans(databases, sqlite: true, transcriptFormat: "zcode-native") {
+            SourceScan(records: try readDatabase($0))
+        }
         let storedSessions = Set(result.records.map(\.conversationID))
 
         let rollouts = context.files(in: context.directory(".zcode/cli/rollout")) { file in
             file.lastPathComponent.hasPrefix("model-io-") && file.pathExtension == "jsonl"
         }
-        var historical = context.collect(rollouts, parse: readRollout)
+        var historical = context.collectScans(rollouts, transcriptFormat: "zcode") {
+            SourceScan(records: try readRollout($0))
+        }
         // SQLite and rollouts describe the same requests. Use the database wherever it has session usage.
         historical.records.removeAll { storedSessions.contains($0.conversationID) }
         result.merge(historical)

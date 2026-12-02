@@ -33,7 +33,8 @@ def check_session_lineage(agent, root):
                         b'{ "payload": {"id": "session"}, "type": "session_meta"}\n' +
                         prefix + b'"type":"token_usage_record","payload":{"response_id":"r","usage":{"input_tokens":4,"output_tokens":1}}}')
     decode = json.loads
-    with mock.patch.object(agent.json, "loads", wraps=decode) as decoded:
+    with mock.patch.object(agent, "rust_executable", return_value=None), \
+         mock.patch.object(agent.json, "loads", wraps=decode) as decoded:
         (row,) = agent.codex_file(rollout, {})
         assert row["tokens"]["input"] == 4 and row["eventID"] == "response:r"
         assert decoded.call_count == 2
@@ -532,8 +533,18 @@ def run():
         terminal("settings", "activity-calendar", "8")
         settings = json.loads(terminal("settings", "--json"))
         assert [settings[key] for key in ("theme", "menuTheme", "widgetTheme")] == ["system", "light", "dark"]
-        assert settings["surfaceAppearance"] == {"app": "glass", "menu": "standard", "widgets": "glass"}
+        assert settings["surfaceAppearance"] == {
+            "app": "glass", "menu": "standard", "sidebar": "glass", "widgets": "glass",
+        }
+        terminal("settings", "surface", "sidebar", "clearGlass")
+        assert json.loads(terminal("settings", "--json"))["surfaceAppearance"]["sidebar"] == "clearGlass"
         assert settings["calendarMonths"] == 8
+        assert settings["menuCalendarMonths"] == 5
+        terminal("settings", "menu-activity-calendar", "3")
+        terminal("settings", "menu-status-providers", "codex,antigravity")
+        settings = json.loads(terminal("settings", "--json"))
+        assert settings["calendarMonths"] == 8 and settings["menuCalendarMonths"] == 3
+        assert settings["menuBarOptions"]["statusQuotaProviders"] == ["codex", "antigravity"]
 
         fixture = root / "usage.json"
         fixture.write_text(json.dumps([{

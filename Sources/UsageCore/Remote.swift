@@ -19,7 +19,71 @@ struct RemoteHostUpdate: Sendable {
     let metadata: Metadata?
 }
 
+/// Shares a single in-flight SSH request per host across the dashboard and menu.
+/// Keep serving local samples while a remote collector is starting or reconnecting.
+actor RemoteLiveOutput {
+    private struct Slot {
+        var configuration: String?
+        var runner: RemoteCommand?
+        var records: [UsageRecord] = []
+        var nextRead = Date.distantPast
+        var pending: UUID?
+    }
+
+    private var hosts: [String: Slot] = [:]
+
+    func latest(for remote: RemoteHost, sshConfig: String?) -> [UsageRecord] {
+        let now = Date.now
+        var slot = hosts[remote.destination] ?? Slot(configuration: sshConfig)
+        if slot.configuration != sshConfig { slot = Slot(configuration: sshConfig) }
+        if slot.pending == nil, now >= slot.nextRead {
+            let id = UUID()
+            let previous = slot.runner
+            slot.pending = id
+            Task {
+                let result = try? await RemoteUsage.liveSample(remote, sshConfig: sshConfig, runner: previous)
+                finish(host: remote.destination, id: id, reading: result)
+            }
+        }
+        hosts[remote.destination] = slot
+        return slot.records
+    }
+
+    private func finish(host: String, id: UUID, reading: (RemoteCommand, [UsageRecord])?) {
+        guard var slot = hosts[host], slot.pending == id else { return }
+        slot.pending = nil
+        slot.runner = reading?.0
+        slot.records = reading?.1 ?? []
+        slot.nextRead = Date.now.addingTimeInterval(reading == nil ? 30 : 1)
+        hosts[host] = slot
+    }
+
+    func reset() { hosts.removeAll() }
+}
+
 enum RemoteUsage {
+    static func liveSample(
+        _ host: RemoteHost, sshConfig: String?, runner saved: RemoteCommand?
+    ) async throws -> (RemoteCommand, [UsageRecord]) {
+        let remote = try RemoteHost(destination: host.destination)
+        let configuration = try Self.configuration(sshConfig)
+        let runner: RemoteCommand
+        if let saved {
+            runner = saved
+        } else if let payload = RemotePayload.load() {
+            runner = try await prepare(host: remote, configuration: configuration, payload: payload)
+        } else {
+            runner = RemoteCommand(prefix: ["token-usage-agent"])
+        }
+        let response = try await connect(host: remote, configuration: configuration,
+                                         command: runner.prefix + ["live"], timeout: 15)
+        guard response.status == 0 else { throw UsageError.operation("Could not read recent output from this SSH host.") }
+        let records = try Interchange.decode(response.output)
+            .filter { $0.tokens.output != nil }
+            .map { $0.withMetadata(origin: remote.destination) }
+        return (runner, records)
+    }
+
     static func setPolling(
         _ host: RemoteHost, provider: Provider?, changes: [(PollingKind, Int?)], sshConfig: String?
     ) async throws -> RemoteHostSettings {

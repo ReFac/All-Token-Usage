@@ -54,21 +54,26 @@ public enum QuotaMenuData {
         snapshot: UsageSnapshot, settings preferences: AppSettings, now: Date, origin: UsageOrigin = .local
     ) -> [QuotaMenuGroup] {
         guard preferences.menuBar.showsPlanQuota else { return [] }
-        return orderedGroups(snapshot: snapshot, settings: preferences, now: now, origin: origin)
+        return orderedGroups(snapshot: snapshot, settings: preferences, now: now, origin: origin,
+                             providers: preferences.menuBar.visibleProviders)
     }
 
     public static func statusGroups(
         snapshot: UsageSnapshot, settings preferences: AppSettings, now: Date, origin: UsageOrigin = .local
     ) -> [QuotaMenuGroup] {
-        guard preferences.menuBar.showsStatusQuota else { return [] }
-        return orderedGroups(snapshot: snapshot, settings: preferences, now: now, origin: origin)
+        let menu = preferences.menuBar
+        guard menu.showsStatusQuota, menu.statusQuotaProviders?.isEmpty != true else { return [] }
+        let groups = orderedGroups(snapshot: snapshot, settings: preferences, now: now, origin: origin,
+                                   providers: menu.statusQuotaProviders ?? menu.visibleProviders)
+        // Seed the checkboxes from the user's existing status display.
+        return menu.statusQuotaProviders != nil || menu.showsMultipleAccountLabels ? groups : Array(groups.prefix(1))
     }
 
     private static func orderedGroups(
-        snapshot: UsageSnapshot, settings preferences: AppSettings, now: Date, origin: UsageOrigin
+        snapshot: UsageSnapshot, settings preferences: AppSettings, now: Date, origin: UsageOrigin, providers: [Provider]?
     ) -> [QuotaMenuGroup] {
         let settings = preferences.menuBar
-        let permitted = settings.visibleProviders.map(Set.init)
+        let permitted = providers.map(Set.init)
         let groups = trackedGroups(snapshot: snapshot, settings: preferences, origin: origin).filter {
             permitted?.contains($0.provider) ?? true
         }
@@ -91,14 +96,6 @@ public enum QuotaMenuData {
                 break
             }
             return order[left.provider, default: .max] < order[right.provider, default: .max]
-        }
-    }
-
-    public static func statusAccounts(_ groups: [QuotaMenuGroup], showingMultiple: Bool) -> [QuotaMenuAccount] {
-        guard showingMultiple else { return groups.first?.preferred.map { [$0] } ?? [] }
-        return groups.flatMap { group -> [QuotaMenuAccount] in
-            guard let preferred = group.preferred else { return [] }
-            return [preferred] + group.rows.filter { $0.id != preferred.id }
         }
     }
 

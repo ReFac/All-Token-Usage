@@ -1251,16 +1251,34 @@ def extra_token_rates(page, vendor, tables):
             return
         names = [cell.split()[0] for cell in rows[0][1:]]
         versions = next((row[1:] for row in rows if row[0].upper() == "MODEL VERSION"), [])
-        tiers = [[usd(cell) for cell in row[-len(names):]] for row in rows if "PEAK" in row] if names else []
-        if len(tiers) != 3 or any(None in tier for tier in tiers):
+        if not names:
             return
+        def prices(marker):
+            index = len(names) + 1
+            table = [[usd(cell) for cell in row[-len(names):]] for row in rows
+                     if len(row) >= index and row[-index].upper() == marker]
+            return table if len(table) == 3 and all(None not in tier for tier in table) else []
+        peak, off_peak = prices("PEAK"), prices("OFF-PEAK")
+        if not peak:
+            return
+        note = re.search(r"peak hours are\s+([^<.]+?)\s+UTC,\s*Monday through Friday", re.sub(r"<[^>]+>", " ", page), re.I)
+        windows = []
+        if note:
+            for first_hour, first_minute, last_hour, last_minute in re.findall(r"(\d{2}):(\d{2})\s*[-–—]\s*(\d{2}):(\d{2})", note[1]):
+                start, end = int(first_hour) * 60 + int(first_minute), int(last_hour) * 60 + int(last_minute)
+                if 0 <= start < end <= 1440 and int(first_minute) < 60 and int(last_minute) < 60:
+                    windows.append({"start": start, "end": end})
         for index, name in enumerate(names):
             aliases = [name, *versions[index:index + 1]]
             if name == "deepseek-flash" and "deepseek-v4-flash-vision-exp" in page:
                 aliases += ["deepseek-v4-flash", "deepseek-v4-flash-vision-exp"]
             for model in aliases:
                 if model.lower().startswith("deepseek-"):
-                    yield rate(model, *(tier[index] for tier in tiers))
+                    entry = rate(model, *(tier[index] for tier in peak))
+                    if off_peak and windows:
+                        read, inp, out = (tier[index] for tier in off_peak)
+                        entry["offPeak"] = {"input": inp, "output": out, "cacheRead": read, "peakUTC": windows}
+                    yield entry
     elif vendor == "mimo":
         for table in tables:
             realtime = False
@@ -1379,6 +1397,10 @@ def refresh_prices(store, reference):
                     and any(rate.get("minimumInput", 0) > 0 for rate in prior.get("rates", []))):
                 # Keep the last full catalog if a fallback only supplies the short-context rates.
                 entry = {**prior, "message": "Could not refresh the official long-context rates."}
+            if (entry["id"] == "deepseek" and "rates" in entry
+                    and not any(rate.get("offPeak") for rate in entry["rates"])
+                    and any(rate.get("offPeak") for rate in prior.get("rates", []))):
+                entry = {**prior, "message": "Could not refresh the official off-peak tariff."}
             if "rates" not in entry:
                 entry["rates"] = prior.get("rates", [])
                 if "fetchedAt" in prior:
@@ -1405,6 +1427,34 @@ def price_candidates(provider, name, vendor):
     return tuple(dict.fromkeys((source, candidate) for source in vendors for candidate in (model, base)))
 
 
+# State Council notices for 2026 and 2027. All weekends remain off-peak.
+_CHINA_HOLIDAYS = (
+    (20260101, 20260103), (20260215, 20260223), (20260404, 20260406),
+    (20260501, 20260505), (20260619, 20260621), (20260925, 20260927), (20261001, 20261007),
+    (20270101, 20270103), (20270205, 20270213), (20270403, 20270405),
+    (20270501, 20270505), (20270609, 20270609), (20270915, 20270915), (20271001, 20271007),
+)
+
+
+def _off_peak_at(stamp, windows):
+    try:
+        if isinstance(stamp, str):
+            stamp = dt.datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+        elif type(stamp) in (int, float):
+            stamp = REFERENCE + dt.timedelta(seconds=stamp)
+        if not isinstance(stamp, dt.datetime) or stamp.tzinfo is None or stamp.timestamp() < 1786896000:
+            return False
+        utc = stamp.astimezone(dt.timezone.utc)
+        minutes = utc.hour * 60 + utc.minute
+        if utc.weekday() >= 5 or not any(start <= minutes < end for start, end in windows):
+            return True
+        china = utc + dt.timedelta(hours=8)
+        date = china.year * 10_000 + china.month * 100 + china.day
+        return any(first <= date <= last for first, last in _CHINA_HOLIDAYS)
+    except (ValueError, OverflowError, OSError):
+        return False
+
+
 class PriceIndex:
     """Compile rates once per report, retaining source precedence and input tiers."""
     def __init__(self, catalog):
@@ -1424,8 +1474,18 @@ class PriceIndex:
                     amounts = inp, out, read, write, long_write, "cacheRead" in rate
                 except (InvalidOperation, TypeError, ValueError, KeyError):
                     amounts = None
+                discount = None
+                if vendor == "deepseek" and isinstance(rate.get("offPeak"), dict):
+                    off_peak = rate["offPeak"]
+                    try:
+                        windows = tuple((window["start"], window["end"]) for window in off_peak["peakUTC"])
+                        if windows and all(type(start) is int and type(end) is int and 0 <= start < end <= 1440
+                                           for start, end in windows):
+                            discount = windows, tuple(Decimal(str(off_peak[field])) for field in ("input", "output", "cacheRead"))
+                    except (InvalidOperation, TypeError, ValueError, KeyError):
+                        pass
                 key = vendor, rate.get("model")
-                self.tiers.setdefault(key, []).append((rate.get("minimumInput", 0), amounts))
+                self.tiers.setdefault(key, []).append((rate.get("minimumInput", 0), amounts, discount))
         for tiers in self.tiers.values():
             tiers.sort(key=lambda tier: tier[0], reverse=True)
 
@@ -1438,12 +1498,20 @@ class PriceIndex:
         if not name or counts.get("input") is None or counts.get("output") is None:
             return None
         for candidate in price_candidates(row["provider"], name, row.get("modelVendor")):
-            for minimum, amounts in self.tiers.get(candidate, ()):
+            for minimum, amounts, discount in self.tiers.get(candidate, ()):
                 if counts["input"] < minimum:
                     continue
                 if amounts is None:
                     return None
                 inp, out, read, write, long_write, has_read = amounts
+                if discount and _off_peak_at(row.get("_desktopDate") or row.get("timestamp"), discount[0]):
+                    full_input = inp
+                    inp, out, read = discount[1]
+                    has_read = True
+                    if write == full_input:
+                        write = inp
+                    if long_write == full_input:
+                        long_write = inp
                 cached = counts.get("cachedInput", 0)
                 creation = counts.get("cacheWrite", 0)
                 bulk = row.get("cacheWriteLong", 0)

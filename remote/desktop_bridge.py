@@ -196,14 +196,16 @@ def settings_patch(edit, patch):
             edit.setdefault(key, {})
             if edit[key] is None:
                 edit[key] = {}
-            edit[key].update({surface: enum_value(material, ("standard", "glass"), "material")
+            edit[key].update({surface: enum_value(material, ("standard", "glass", "clearGlass"), "material")
                               for surface, material in surfaces.items()})
         elif key == "logoStyle":
             edit[key] = enum_value(value, ("official", "monochrome"), "provider icons")
         elif key == "appIcon":
             edit[key] = enum_value(value, ("dark", "light"), "app icon")
         elif key == "calendarMonths":
-            edit[key] = integer_value(value, 3, 12, "Activity calendar months")
+            usage.set_overview_calendar_months(edit, integer_value(value, 3, 12, "Overview calendar months"))
+        elif key == "menuCalendarMonths":
+            edit[key] = integer_value(value, 3, 12, "Menu calendar months")
         elif key == "modelUsageColumns":
             edit[key] = id_list(value, MODEL_FIELDS, "model columns")
         elif key == "providerOrder":
@@ -263,7 +265,8 @@ def settings_patch(edit, patch):
                          "density": ("compact", "detailed"), "measure": ("used", "remaining"),
                          "quotaWindowPreference": ("fiveHour", "other"),
                          "order": ("configured", "mostUsed", "nearestReset", "name"),
-                         "menuTab": ("plans", "tokens"), "tokenTrend": ("day", "week", "month", "total")}
+                         "menuTab": ("plans", "tokens"), "tokenTrend": ("day", "week", "month", "total"),
+                         "textLayout": ("single", "double")}
                 if field in enums:
                     current[field] = enum_value(item, enums[field], field)
                 elif field == "showPlanQuota":
@@ -272,6 +275,8 @@ def settings_patch(edit, patch):
                     current[field] = bool_value(item, field)
                 elif field in ("customOrder", "visibleProviders"):
                     current[field] = id_list(item, usage.PROVIDERS, field)
+                elif field == "statusQuotaProviders":
+                    current[field] = id_list(item, usage.QUOTA_PROVIDERS, field)
                 elif field == "tokenHost":
                     current[field] = origin_value(item)
                 elif field == "tokenDisplay":
@@ -324,6 +329,15 @@ def settings_patch(edit, patch):
                             section[layout] = enum_value(change, ("compact", "comfortable"), layout)
                         elif layout == "columns":
                             section[layout] = enum_value(change, ("automatic", "single", "double"), layout)
+                        elif layout == "sectionWidths":
+                            widths = dict(section.get(layout) or {})
+                            for section_id, width in object_value(change, "section widths").items():
+                                enum_value(section_id, SECTIONS, "dashboard section")
+                                if width is None:
+                                    widths.pop(section_id, None)
+                                else:
+                                    widths[section_id] = enum_value(width, ("half", "full"), "section width")
+                            section[layout] = widths
                         else:
                             raise ValueError("Invalid dashboard layout field.")
                     current[field] = section
@@ -473,7 +487,8 @@ class DesktopBridge:
             provider = enum_value(provider, usage.PROVIDERS, "provider")
         project = self.project_query(params)
         interval = usage.live_speed_interval(config)
-        key = origin, provider, project, interval, config.get("hostCLISwitches"), config.get("sourceOptions")
+        refresh_remote = bool_value(params.get("refreshRemote", False), "remote live output")
+        key = origin, provider, project, interval, config.get("hostCLISwitches"), config.get("sourceOptions"), refresh_remote
         channel = bool_value(params.get("tray", False), "tray speed observer")
         now = dt.datetime.now(dt.timezone.utc)
         observer = usage.LiveOutputObserver()
@@ -485,7 +500,7 @@ class DesktopBridge:
                 return sample
             if 0 <= age < interval * 3:
                 observer = cached_observer
-        rows = observer.read(self.store, config, origin=origin, provider=provider, cached=self.records())
+        rows = observer.read(self.store, config, origin=origin, provider=provider, cached=self.records(), refresh_remote=refresh_remote)
         if project:
             path, scope = project
             rows = [row for row in rows if row.get("project", "") == path and self.includes_origin(row, scope)]
@@ -500,8 +515,7 @@ class DesktopBridge:
         ascending = params.get("ascending")
         if ascending is not None:
             bool_value(ascending, "sort direction")
-        months = config.get("calendarMonths", 5)
-        months = months if type(months) is int and 3 <= months <= 12 else 5
+        months = 12 if bool_value(params.get("adaptiveActivity", False), "adaptive activity calendar") else usage.activity_calendar_months(config)
         records = self.records()
         project = self.project_query(params)
         inventory = state.get("inventory") or ()
@@ -578,6 +592,7 @@ class DesktopBridge:
         menu_accounts = self.host_accounts(host_views, config, menu_origin, quota_only=True)
         dashboard_accounts = self.host_accounts(host_views, config, origin, quota_only=True) if dashboard_needs_hosts else None
         codex_accounts = self.codex_accounts(config)
+        status_quotas = self.status_quotas(config, quota_rows, codex_accounts, menu_accounts)
         return {
             "revision": str(hash(tuple(self.revision(name) for name in
                                       ("usage.json", "observations.json", "prices.json", "settings.json")))),
@@ -585,6 +600,7 @@ class DesktopBridge:
             "providers": [{"id": provider, "name": usage.NAMES[provider], "usage": usage_rows.get(provider),
                            "quota": quota_rows.get(provider), "supportsUsage": provider in usage.USAGE_PROVIDERS,
                            "supportsQuota": provider in usage.QUOTA_PROVIDERS, "managed": provider in portable_profiles.METHODS,
+                           "statusQuotaName": usage.status_quota_name(provider),
                            "methods": portable_profiles.METHODS.get(provider, []), "inlineMethods": (
                                ["geminiKey"] if provider == "antigravity" else
                                ["apiKey"] if provider == "codex" or provider in portable_profiles.KEY_VARIABLES else []),
@@ -596,7 +612,8 @@ class DesktopBridge:
             "menuAccounts": menu_accounts,
             "dashboardAccounts": dashboard_accounts,
             "codexAccounts": codex_accounts,
-            "trayLabel": self.tray_label(config, catalog, quota_rows, codex_accounts, menu_accounts),
+            "trayLabel": self.tray_label(config, catalog, status_quotas),
+            "statusQuotaProviderIDs": [provider for provider, _ in status_quotas],
             "scannedAt": usage.read_storage_date(state.get("scannedAt")),
             "cursorUsage": self.cursor_report(cursor_report),
             "cursorImportedUsage": self.cursor_report(state.get("cursorImportedUsage")),
@@ -609,8 +626,8 @@ class DesktopBridge:
         label = None
         if config.get("showMenuBar", True) and menu["label"] != "iconOnly":
             if menu["label"] != "quota":
-                label = self.tray_label(config, self.prices(), {}, [], None)
-            elif usage.status_quota_enabled(menu):
+                label = self.tray_label(config, self.prices(), [])
+            elif usage.status_quota_enabled(menu) and menu.get("statusQuotaProviders") != []:
                 state = self.store.observations()
                 quotas = {row["provider"]: desktop_quota(row, config) for row in usage.account_rows(state, None, self.store)
                           if (config.get("sourceOptions") or {}).get(row["provider"], {}).get("mode") != "removed"}
@@ -621,10 +638,10 @@ class DesktopBridge:
                     credentials = usage.cursor_usage_credentials(self.store)
                     hosted = self.host_accounts(self.host_views(state, config, sources, credentials), config, origin, quota_only=True)
                 codex = self.codex_accounts(config)
-                label = self.tray_label(config, {}, quotas, codex, hosted)
+                label = self.tray_label(config, {}, self.status_quotas(config, quotas, codex, hosted))
         return {"settings": config, "trayLabel": label}
 
-    def tray_label(self, config, catalog, quotas, codex_accounts, menu_accounts):
+    def tray_label(self, config, catalog, status_quotas):
         menu = {**usage.MENU_DEFAULTS, **(config.get("menuBarOptions") or {})}
         label = menu["label"]
         if label in ("tokensToday", "spendToday", "spendTotal"):
@@ -650,9 +667,15 @@ class DesktopBridge:
                         if summary["pricedEvents"] else None)
             self.tray_cache = key, text
             return text
-        if label != "quota" or not usage.status_quota_enabled(menu):
-            return None
-        names = menu.get("visibleProviders")
+        return " · ".join(f"{usage.status_quota_name(provider)} {min(100, max(0, percent)):.1f}".removesuffix(".0") + "%"
+                          for provider, percent in status_quotas) or None
+
+    def status_quotas(self, config, quotas, codex_accounts, menu_accounts):
+        menu = config["menuBarOptions"]
+        selected = menu.get("statusQuotaProviders")
+        if menu["label"] != "quota" or not usage.status_quota_enabled(menu) or selected == []:
+            return []
+        names = selected if selected is not None else menu.get("visibleProviders")
         order = tuple(dict.fromkeys([*(menu.get("customOrder") or []), *usage.display_order(config)]))
 
         groups = {}
@@ -677,30 +700,17 @@ class DesktopBridge:
             if not rows:
                 continue
             chosen = next((row for row in rows if row.get("isSelected")), rows[0])
-            if chosen is not rows[0]:
-                rows.remove(chosen)
-                rows.insert(0, chosen)
-            choices.append((provider, rows))
-        if not choices:
-            return None
+            choices.append((provider, chosen["status"]))
         if menu["order"] == "mostUsed":
-            choices.sort(key=lambda entry: -entry[1][0]["status"]["primaryWindow"]["usedPercent"])
+            choices.sort(key=lambda entry: -entry[1]["primaryWindow"]["usedPercent"])
         elif menu["order"] == "nearestReset":
-            choices.sort(key=lambda entry: usage.as_date(entry[1][0]["status"]["nextReset"])
+            choices.sort(key=lambda entry: usage.as_date(entry[1].get("nextReset"))
                          or dt.datetime.max.replace(tzinfo=dt.timezone.utc))
         elif menu["order"] == "name":
             choices.sort(key=lambda entry: usage.NAMES[entry[0]].casefold())
-        provider, rows = choices[0]
-        multiple = menu.get("showMultipleAccountLabels") and len(rows) > 1
-        labels = []
-        for row in rows[:2 if multiple else 1]:
-            percent = min(100, max(0, row["status"]["primaryWindow"]["usedPercent"]))
-            amount = f"{percent:g}%"
-            origin = row.get("origin", "local")
-            label = (row.get("label") or origin.removeprefix("remote:")) if multiple else usage.NAMES[provider]
-            suffix = " · " + origin[7:] if not multiple and origin.startswith("remote:") else ""
-            labels.append(label + " " + amount + suffix)
-        return " · ".join(labels)
+        if selected is None and not menu.get("showMultipleAccountLabels"):
+            choices = choices[:1]
+        return [(provider, status["primaryWindow"]["usedPercent"]) for provider, status in choices]
 
     def tray(self, params):
         config = self.store.settings()
@@ -712,8 +722,7 @@ class DesktopBridge:
         records = self.records()
         catalog = self.prices()
         visible = usage.overview_providers(config)
-        months = config.get("calendarMonths", 5)
-        months = months if type(months) is int and 3 <= months <= 12 else 5
+        months = usage.activity_calendar_months(config, menu=True)
         key = (self.record_revision, self.price_revision, frozenset(visible), months, origin, trend, now.date(),
                config.get("hostCLISwitches"))
         if self.tray_report_cache and self.tray_report_cache[0] == key:

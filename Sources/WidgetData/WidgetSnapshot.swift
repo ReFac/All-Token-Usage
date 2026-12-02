@@ -98,6 +98,7 @@ public struct UsageWidgetSnapshot: Codable, Equatable, Sendable {
     public static let quotaKind = "io.github.clis-token-usage.widgets.quota"
     public static let filename = "widget-snapshot.json"
     public let glass: Bool?
+    public let clearGlass: Bool?
     public let darkAppearance: Bool?
     public let monochromeLogos: Bool?
     public let language: String?
@@ -110,8 +111,10 @@ public struct UsageWidgetSnapshot: Codable, Equatable, Sendable {
 
     public init(generatedAt: Date, days: [UsageWidgetDay], models: [UsageWidgetModelDay], accounts: [UsageWidgetAccount],
                 glass: Bool? = nil, darkAppearance: Bool? = nil, language: String? = nil,
-                remoteHosts: [String]? = nil, quotaScopes: [String: [UsageWidgetAccount]]? = nil, monochromeLogos: Bool? = nil) {
+                remoteHosts: [String]? = nil, quotaScopes: [String: [UsageWidgetAccount]]? = nil, monochromeLogos: Bool? = nil,
+                clearGlass: Bool? = nil) {
         self.glass = glass
+        self.clearGlass = clearGlass
         self.darkAppearance = darkAppearance
         self.monochromeLogos = monochromeLogos
         self.language = language
@@ -146,6 +149,10 @@ public struct UsageWidgetSnapshot: Codable, Equatable, Sendable {
     }
 
     public func write(to directory: URL) throws {
+        try Self.write(self, named: Self.filename, to: directory)
+    }
+
+    static func write(_ snapshot: some Encodable, named filename: String, to directory: URL) throws {
         let manager = FileManager.default
         try manager.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         let attributes = try manager.attributesOfItem(atPath: directory.path)
@@ -153,8 +160,8 @@ public struct UsageWidgetSnapshot: Codable, Equatable, Sendable {
               (attributes[.posixPermissions] as? NSNumber)?.intValue == 0o700 else {
             throw CocoaError(.fileWriteNoPermission)
         }
-        let file = directory.appending(path: Self.filename)
-        try JSONEncoder().encode(self).write(to: file, options: .atomic)
+        let file = directory.appending(path: filename)
+        try JSONEncoder().encode(snapshot).write(to: file, options: .atomic)
         try manager.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
     }
 

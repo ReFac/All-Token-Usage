@@ -26,6 +26,8 @@ struct CursorAccountUsageView: View {
                 Button(l.text("Refresh account usage", "刷新账户用量"), systemImage: "arrow.clockwise") {
                     model.requestCursorQuotaAccess()
                 }
+                .labelStyle(.iconOnly)
+                .help(l.text("Refresh account usage", "刷新账户用量"))
                 .disabled(model.isRefreshing)
             }
 
@@ -90,37 +92,73 @@ struct CursorAccountUsageView: View {
     }
 
     private func bucketTable(_ rows: [CursorAccountUsageBucket]) -> some View {
-        VStack(spacing: 8) {
-            HStack(spacing: 8) {
-                Text(l.text("Day (UTC)", "日期（UTC）")).frame(width: 93, alignment: .leading)
-                Text(l.text("Model / source", "模型 / 来源")).frame(maxWidth: .infinity, alignment: .leading)
-                Text(l.text("Tokens", "Token 数")).frame(minWidth: 105, alignment: .trailing)
-                Text(l.text("Events", "事件")).frame(width: 60, alignment: .trailing)
-            }
-            .font(.caption.weight(.medium)).foregroundStyle(.secondary)
-            ForEach(rows.prefix(expanded ? rows.count : 8)) { row in
-                Divider()
-                HStack(spacing: 8) {
-                    Text(utcDay(row.day)).frame(width: 93, alignment: .leading)
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text(row.model ?? l.text("Unknown model", "未知模型")).lineLimit(1)
-                        Text(row.source.map(sourceTitle) ?? l.text("Source unknown · account-wide", "来源未知 · 全账户"))
-                            .font(.caption).foregroundStyle(.secondary)
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    Text(row.tokens.resolvedTotal?.formatted(.number.locale(l.locale)) ?? "—")
-                        .frame(minWidth: 105, alignment: .trailing)
-                    Text(row.events.formatted(.number.locale(l.locale))).frame(width: 60, alignment: .trailing)
-                }
-                .font(.callout.monospacedDigit())
+        let shown = rows.prefix(expanded ? rows.count : 8)
+        return VStack(alignment: .leading, spacing: 8) {
+            ViewThatFits(in: .horizontal) {
+                bucketRows(shown, narrow: false).frame(minWidth: 475)
+                bucketRows(shown, narrow: true)
             }
             if rows.count > 8 {
                 Button(expanded ? l.text("Show fewer days and models", "收起明细") : l.text("Show all days and models", "展开日期和模型明细")) {
                     expanded.toggle()
                 }
-                .buttonStyle(.link).frame(maxWidth: .infinity, alignment: .leading)
+                .buttonStyle(.link)
             }
         }
+    }
+
+    private func bucketRows(_ rows: ArraySlice<CursorAccountUsageBucket>, narrow: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if !narrow {
+                HStack(spacing: 8) {
+                    Text(l.text("Day (UTC)", "日期（UTC）")).frame(width: 93, alignment: .leading)
+                    Text(l.text("Model / source", "模型 / 来源")).frame(maxWidth: .infinity, alignment: .leading)
+                    Text(l.text("Tokens", "Token 数")).frame(minWidth: 105, alignment: .trailing)
+                    Text(l.text("Events", "事件")).frame(width: 60, alignment: .trailing)
+                }
+                .font(.caption.weight(.medium)).foregroundStyle(.secondary)
+            }
+            ForEach(rows) { row in
+                Divider()
+                if narrow {
+                    VStack(alignment: .leading, spacing: 5) {
+                        bucketModel(row)
+                        HStack(spacing: 6) {
+                            Text(utcDay(row.day)).foregroundStyle(.secondary)
+                            Spacer(minLength: 0)
+                            Text(bucketTokens(row) + " Token")
+                            Text(l.text("\(eventCount(row)) events", "\(eventCount(row)) 个事件"))
+                                .foregroundStyle(.secondary)
+                        }
+                        .font(.caption.monospacedDigit())
+                    }
+                } else {
+                    HStack(spacing: 8) {
+                        Text(utcDay(row.day)).frame(width: 93, alignment: .leading)
+                        bucketModel(row).frame(maxWidth: .infinity, alignment: .leading)
+                        Text(bucketTokens(row)).frame(minWidth: 105, alignment: .trailing)
+                        Text(eventCount(row)).frame(width: 60, alignment: .trailing)
+                    }
+                    .font(.callout.monospacedDigit())
+                }
+            }
+        }
+    }
+
+    private func bucketModel(_ row: CursorAccountUsageBucket) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(row.model ?? l.text("Unknown model", "未知模型")).lineLimit(2)
+            Text(row.source.map(sourceTitle) ?? l.text("Source unknown · account-wide", "来源未知 · 全账户"))
+                .font(.caption).foregroundStyle(.secondary)
+        }
+    }
+
+    private func bucketTokens(_ row: CursorAccountUsageBucket) -> String {
+        row.tokens.resolvedTotal?.formatted(.number.locale(l.locale)) ?? "—"
+    }
+
+    private func eventCount(_ row: CursorAccountUsageBucket) -> String {
+        row.events.formatted(.number.locale(l.locale))
     }
 
     private func sum(_ rows: [CursorAccountUsageBucket], _ field: KeyPath<TokenCounts, Int64?>) -> String {

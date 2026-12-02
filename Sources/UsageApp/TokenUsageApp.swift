@@ -40,6 +40,12 @@ struct TokenUsageApp: App {
                 }
                 .keyboardShortcut(",")
             }
+            CommandGroup(after: .sidebar) {
+                Button(model.settings.sidebar.isVisible ? model.language.text("Hide floating sidebar", "隐藏悬浮侧栏")
+                       : model.language.text("Show floating sidebar", "显示悬浮侧栏")) {
+                    model.modifySettings { $0.sidebar.isVisible.toggle() }
+                }
+            }
         }
 
         MenuBarExtra(isInserted: Binding(
@@ -119,6 +125,7 @@ private struct DashboardHost: View {
                 lifecycle.model = model
                 let open = openWindow
                 lifecycle.showDashboard = { model.showDashboard(using: open) }
+                model.showDashboardFromSidebar = { [weak model = model] in model?.showDashboard(using: open) }
             }
     }
 }
@@ -128,12 +135,21 @@ struct WidgetNavigation: Identifiable {
     let provider: Provider?
     let quota: Bool
     let origin: UsageOrigin
+    let page: DashboardPage
 }
 
 private actor WidgetPublisher {
     private var previous: UsageWidgetSnapshot?
     private var publishedRevision = 0
     private var history = WidgetUsageCache()
+    private var lastSpeedHadOutput: Bool?
+    private var lastSpeedReload = Date.distantPast
+    private var lastSpeedReloadHadOutput = false
+
+    private var directory: URL {
+        let group = Bundle.main.object(forInfoDictionaryKey: "UsageWidgetAppGroup") as? String
+        return UsageWidgetSnapshot.storageDirectory(home: group?.isEmpty == false ? nil : AppPaths().home)
+    }
 
     func update(_ snapshot: UsageSnapshot, revision: Int) {
         guard revision > publishedRevision else { return }
@@ -141,15 +157,15 @@ private actor WidgetPublisher {
         let next = snapshot.widgetSnapshot(cache: &history)
         guard next.days != previous?.days || next.models != previous?.models || next.accounts != previous?.accounts
                 || next.remoteHosts != previous?.remoteHosts || next.quotaScopes != previous?.quotaScopes
-                || next.glass != previous?.glass || next.darkAppearance != previous?.darkAppearance
+                || next.glass != previous?.glass || next.clearGlass != previous?.clearGlass || next.darkAppearance != previous?.darkAppearance
                 || next.monochromeLogos != previous?.monochromeLogos || next.language != previous?.language else { return }
         do {
-            let group = Bundle.main.object(forInfoDictionaryKey: "UsageWidgetAppGroup") as? String
-            let directory = UsageWidgetSnapshot.storageDirectory(home: group?.isEmpty == false ? nil : AppPaths().home)
             try next.write(to: directory)
             let onlyQuotaChanged = previous.map {
                 $0.days == next.days && $0.models == next.models && $0.remoteHosts == next.remoteHosts
-                    && $0.glass == next.glass && $0.darkAppearance == next.darkAppearance && $0.language == next.language
+                    && $0.glass == next.glass && $0.clearGlass == next.clearGlass
+                    && $0.darkAppearance == next.darkAppearance && $0.language == next.language
+                    && $0.monochromeLogos == next.monochromeLogos
             } ?? false
             previous = next
             if onlyQuotaChanged {
@@ -161,6 +177,19 @@ private actor WidgetPublisher {
             // A later refresh retries publication when the widget directory becomes available.
         }
     }
+
+    func updateSpeed(_ reading: LiveOutputSpeed) {
+        let hasOutput = !reading.sessions.isEmpty
+        guard hasOutput || lastSpeedHadOutput != false else { return }
+        guard (try? reading.widgetReading().write(to: directory)) != nil else { return }
+        lastSpeedHadOutput = hasOutput
+        let interval = hasOutput && !lastSpeedReloadHadOutput ? 60 : WidgetSpeedSnapshot.refreshInterval
+        if reading.sampledAt.timeIntervalSince(lastSpeedReload) >= interval {
+            lastSpeedReload = reading.sampledAt
+            lastSpeedReloadHadOutput = hasOutput
+            WidgetCenter.shared.reloadTimelines(ofKind: WidgetSpeedSnapshot.kind)
+        }
+    }
 }
 
 @MainActor
@@ -170,26 +199,32 @@ final class UsageAppModel {
     private let engine: UsageEngine
     private let settingsWriter: SettingsWriter
     @ObservationIgnored private let widgetPublisher = WidgetPublisher()
+    @ObservationIgnored private let sidebarWindow = SidebarWindowController()
+    @ObservationIgnored var showDashboardFromSidebar: (() -> Void)?
     @ObservationIgnored private var widgetRevision = 0
     @ObservationIgnored private weak var dashboardWindow: NSWindow?
     @ObservationIgnored private var dashboardIsOpen = false
     var widgetDestination: WidgetNavigation?
 
     func openWidgetURL(_ url: URL) -> Bool {
-        guard url.scheme == "clis-token-usage", let host = url.host, ["dashboard", "quota"].contains(host) else { return false }
+        guard url.scheme == "clis-token-usage", let host = url.host, ["dashboard", "quota", "speed"].contains(host) else { return false }
         let query = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
         let provider = query.first { $0.name == "provider" }?.value.flatMap(SourceCatalog.match)
         let origin = query.first { $0.name == "host" }?.value.flatMap(UsageOrigin.init(storageValue:)) ?? .local
         if case .remote(let destination) = origin, (try? RemoteHost(destination: destination)) == nil { return false }
-        widgetDestination = WidgetNavigation(provider: provider, quota: host == "quota", origin: origin)
-        page = .overview
+        let destination: DashboardPage = host == "speed" ? .outputSpeed : .overview
+        if destination == .outputSpeed { interface.outputSpeedOrigin = origin }
+        widgetDestination = WidgetNavigation(provider: provider, quota: host == "quota", origin: origin, page: destination)
+        page = destination
         return true
     }
     @ObservationIgnored private var pollTask: Task<Void, Never>?
     @ObservationIgnored private var automaticScan: Task<Void, Never>?
     @ObservationIgnored private var settingsWrite: Task<Void, Never>?
-    @ObservationIgnored private var menuSpeedTask: Task<Void, Never>?
-    @ObservationIgnored private var menuSpeedSelection: MenuSpeedSelection?
+    @ObservationIgnored private var liveSpeedTask: Task<Void, Never>?
+    @ObservationIgnored private var liveSpeedSelection: LiveSpeedSelection?
+    @ObservationIgnored private var speedWidgetInstalled = false
+    var showRunningConversationsOnly = false
     @ObservationIgnored private var lastAutomaticUpdate = Date.distantPast
     @ObservationIgnored private var settingsRevision = 0
     @ObservationIgnored private var savedSettingsRevision = 0
@@ -197,6 +232,7 @@ final class UsageAppModel {
     var interface: DesktopSelection {
         didSet {
             guard oldValue != interface else { return }
+            if oldValue.page != interface.page, pollTask != nil { configureLiveOutputSpeed() }
             settingsWriter.saveSelection(interface, paths: paths) { [weak self] in
                 Task { @MainActor in
                     guard let self else { return }
@@ -219,20 +255,29 @@ final class UsageAppModel {
     }
     var snapshot = UsageSnapshot()
     private(set) var menuOutputSpeed: LiveOutputSpeed?
+    private(set) var sidebarOutputSpeed: LiveOutputSpeed?
+    private(set) var activeSessions: [LiveOutputSpeed.Session] = []
     private(set) var tokenMenuRevision = 0
     var settings: AppSettings {
         didSet {
-            if pollTask != nil { configureMenuOutputSpeed() }
+            if pollTask != nil { configureLiveOutputSpeed() }
+            if oldValue.sidebar != settings.sidebar { sidebarWindow.update(model: self) }
             if oldValue.hostCLISwitches != settings.hostCLISwitches { tokenMenuRevision += 1 }
             if widgetRevision > 0, oldValue.menuBar.quotaWindowPreference != settings.menuBar.quotaWindowPreference
-                || oldValue.providerLogoStyle != settings.providerLogoStyle || oldValue.hostCLISwitches != settings.hostCLISwitches {
+                || oldValue.providerLogoStyle != settings.providerLogoStyle || oldValue.hostCLISwitches != settings.hostCLISwitches
+                || oldValue.appearance(for: .widgets) != settings.appearance(for: .widgets)
+                || oldValue.theme(for: .widgets) != settings.theme(for: .widgets) || oldValue.language != settings.language {
                 publishWidgets()
             }
         }
     }
 
-    private struct MenuSpeedSelection: Equatable {
-        let origin: UsageOrigin
+    private struct LiveSpeedSelection: Equatable {
+        let menuOrigin: UsageOrigin?
+        let sidebarOrigin: UsageOrigin?
+        let historyOrigin: UsageOrigin?
+        let tracksConversations: Bool
+        let publishesWidget: Bool
         let interval: Int
         let switches: [String: HostCLISwitches]?
         let sources: [String: SourcePreference]?
@@ -309,7 +354,9 @@ final class UsageAppModel {
                 await wakeups.wait(until: engine.nextPoll)
             }
         }
-        configureMenuOutputSpeed()
+        configureLiveOutputSpeed()
+        watchForSpeedWidget()
+        sidebarWindow.update(model: self)
     }
 
     func refresh(_ provider: Provider? = nil, origin: UsageOrigin = .all) {
@@ -321,42 +368,75 @@ final class UsageAppModel {
     }
 
     func releaseLiveOutputCache() async {
-        guard menuSpeedSelection == nil else { return }
+        guard liveSpeedSelection == nil else { return }
         await engine.releaseLiveOutputCache()
     }
 
-    private func configureMenuOutputSpeed() {
-        let selection = settings.showMenuBar && settings.menuBar.showsLiveSpeed
-            ? MenuSpeedSelection(origin: settings.menuBar.tokenUsageHost, interval: settings.liveSpeedInterval,
-                                 switches: settings.hostCLISwitches, sources: settings.sourceOptions,
-                                 remoteHosts: settings.remoteHosts) : nil
-        guard selection != menuSpeedSelection else { return }
-        menuSpeedSelection = selection
-        menuSpeedTask?.cancel()
-        menuSpeedTask = nil
-        menuOutputSpeed = nil
-        guard let selection else {
-            if page != .outputSpeed { Task { await releaseLiveOutputCache() } }
-            return
-        }
-        menuSpeedTask = Task(priority: .utility) { [weak self] in
-            var observer = LiveOutputSpeed.Observer()
-            while !Task.isCancelled {
-                let rows = await self?.readMenuSpeed(origin: selection.origin)
-                guard self != nil, !Task.isCancelled else { return }
-                var reading: LiveOutputSpeed?
-                if let rows {
-                    let sample = observer.sample(rows, at: .now, interval: selection.interval)
-                    reading = sample.sessions.isEmpty ? nil : sample
+    private func watchForSpeedWidget() {
+        Task(priority: .utility) { [weak self] in
+            while self != nil, !Task.isCancelled {
+                if let configurations = try? await WidgetCenter.shared.currentConfigurations(), let self {
+                    let installed = configurations.contains { $0.kind == WidgetSpeedSnapshot.kind }
+                    if installed != speedWidgetInstalled {
+                        speedWidgetInstalled = installed
+                        configureLiveOutputSpeed()
+                    }
                 }
-                self?.menuOutputSpeed = reading
-                try? await Task.sleep(for: .seconds(selection.interval), tolerance: .seconds(1))
+                try? await Task.sleep(for: .seconds(60), tolerance: .seconds(5))
             }
         }
     }
 
-    private func readMenuSpeed(origin: UsageOrigin) async -> [UsageRecord]? {
-        try? await liveOutputRecords(provider: nil, origin: origin)
+    private func configureLiveOutputSpeed() {
+        let menuOrigin: UsageOrigin? = settings.showMenuBar && settings.menuBar.showsLiveSpeed ? settings.menuBar.tokenUsageHost : nil
+        let sidebar = settings.sidebar
+        let sidebarOrigin: UsageOrigin? = sidebar.isVisible && sidebar.showsSpeed ? sidebar.origin : nil
+        let tracksConversations = (page == .conversations && dashboardIsOpen) || (sidebar.isVisible && sidebar.showsConversations)
+        let historyOrigin = page == .conversations && dashboardIsOpen ? (settings.dashboardFilters?.origin ?? .all) : nil
+        let interactive = menuOrigin != nil || sidebarOrigin != nil || tracksConversations
+        let selection = interactive || speedWidgetInstalled
+            ? LiveSpeedSelection(menuOrigin: menuOrigin, sidebarOrigin: sidebarOrigin, historyOrigin: historyOrigin,
+                                 tracksConversations: tracksConversations,
+                                 publishesWidget: speedWidgetInstalled, interval: interactive ? settings.liveSpeedInterval : 60,
+                                 switches: settings.hostCLISwitches, sources: settings.sourceOptions,
+                                 remoteHosts: settings.remoteHosts) : nil
+        guard selection != liveSpeedSelection else { return }
+        liveSpeedSelection = selection
+        liveSpeedTask?.cancel()
+        liveSpeedTask = nil
+        menuOutputSpeed = nil
+        sidebarOutputSpeed = nil
+        activeSessions = []
+        guard let selection else {
+            if page != .outputSpeed { Task { await releaseLiveOutputCache() } }
+            return
+        }
+        liveSpeedTask = Task(priority: .utility) { [weak self] in
+            let places = Set([selection.menuOrigin, selection.sidebarOrigin, selection.historyOrigin].compactMap { $0 })
+            let origin: UsageOrigin = selection.publishesWidget || places.count != 1
+                ? .all : places.first ?? .all
+            var observer = LiveOutputSpeed.Observer()
+            while !Task.isCancelled {
+                let remote = selection.publishesWidget || places.contains { $0 != .local }
+                let inspection = try? await self?.engine.liveOutputInspection(origin: origin, refreshRemote: remote)
+                guard self != nil, !Task.isCancelled else { return }
+                if let inspection {
+                    let sample = observer.sample(inspection.records, at: .now, interval: selection.interval)
+                    if let menuOrigin = selection.menuOrigin {
+                        let filtered = sample.matching(origin: menuOrigin)
+                        self?.menuOutputSpeed = filtered.sessions.isEmpty ? nil : filtered
+                    }
+                    if let sidebarOrigin = selection.sidebarOrigin { self?.sidebarOutputSpeed = sample.matching(origin: sidebarOrigin) }
+                    if selection.tracksConversations { self?.activeSessions = inspection.activeSessions(in: sample) }
+                    if selection.publishesWidget { await self?.widgetPublisher.updateSpeed(sample) }
+                } else {
+                    self?.menuOutputSpeed = nil
+                    self?.sidebarOutputSpeed = nil
+                    if selection.tracksConversations { self?.activeSessions = [] }
+                }
+                try? await Task.sleep(for: .seconds(selection.interval), tolerance: .seconds(1))
+            }
+        }
     }
 
     func refreshQuota(_ provider: Provider) {
@@ -633,11 +713,13 @@ final class UsageAppModel {
     func setDashboardWindow(_ window: NSWindow) {
         dashboardWindow = window
         dashboardIsOpen = true
+        if pollTask != nil { configureLiveOutputSpeed() }
         updateDock()
     }
 
     func dashboardWillClose() {
         dashboardIsOpen = false
+        if pollTask != nil { configureLiveOutputSpeed() }
         // The window is still visible when AppKit sends willClose.
         Task { @MainActor [weak self] in self?.updateDock() }
     }
@@ -832,7 +914,7 @@ final class UsageAppModel {
         hostOptions(including: settings.menuBar.tokenUsageHost, historical: true)
     }
 
-    private func hostOptions(including selection: UsageOrigin, historical: Bool = false) -> [UsageOrigin] {
+    func hostOptions(including selection: UsageOrigin, historical: Bool = false) -> [UsageOrigin] {
         var hosts = Set(settings.remoteHosts.map(\.destination))
         if historical { hosts.formUnion(snapshot.remoteOrigins) }
         if case .remote(let host) = selection { hosts.insert(host) }
@@ -929,9 +1011,13 @@ private struct SettingsDelta: Sendable {
         if previous.language != next.language { current.language = next.language }
         if previous.theme != next.theme { current.theme = next.theme }
         if previous.menuTheme != next.menuTheme { current.menuTheme = next.menuTheme }
+        if previous.sidebarTheme != next.sidebarTheme { current.sidebarTheme = next.sidebarTheme }
         if previous.widgetTheme != next.widgetTheme { current.widgetTheme = next.widgetTheme }
         if previous.activityCalendarMonths != next.activityCalendarMonths {
             current.activityCalendarMonths = next.activityCalendarMonths
+        }
+        if previous.menuActivityCalendarMonths != next.menuActivityCalendarMonths {
+            current.menuActivityCalendarMonths = next.menuActivityCalendarMonths
         }
         if previous.providerLogoStyle != next.providerLogoStyle { current.providerLogoStyle = next.providerLogoStyle }
         if previous.appIconStyle != next.appIconStyle { current.appIconStyle = next.appIconStyle }
@@ -946,6 +1032,8 @@ private struct SettingsDelta: Sendable {
             current.menuBar.showsStatusQuota = next.menuBar.showsStatusQuota
         }
         if previous.menuBar.label != next.menuBar.label { current.menuBar.label = next.menuBar.label }
+        if previous.menuBar.statusTextLayout != next.menuBar.statusTextLayout { current.menuBar.statusTextLayout = next.menuBar.statusTextLayout }
+        if previous.sidebar != next.sidebar { current.sidebar = next.sidebar }
         if previous.menuBar.density != next.menuBar.density { current.menuBar.density = next.menuBar.density }
         if previous.menuBar.measure != next.menuBar.measure { current.menuBar.measure = next.menuBar.measure }
         if previous.menuBar.quotaWindowPreference != next.menuBar.quotaWindowPreference {
@@ -954,6 +1042,9 @@ private struct SettingsDelta: Sendable {
         if previous.menuBar.order != next.menuBar.order { current.menuBar.order = next.menuBar.order }
         if previous.menuBar.visibleProviders != next.menuBar.visibleProviders {
             current.menuBar.visibleProviders = next.menuBar.visibleProviders
+        }
+        if previous.menuBar.statusQuotaProviders != next.menuBar.statusQuotaProviders {
+            current.menuBar.statusQuotaProviders = next.menuBar.statusQuotaProviders
         }
         if previous.dashboardDisplay != next.dashboardDisplay {
             var display = current.dashboardDisplay
@@ -969,6 +1060,9 @@ private struct SettingsDelta: Sendable {
                 if before.hiddenSections != after.hiddenSections { layout.hiddenSections = after.hiddenSections }
                 if before.density != after.density { layout.density = after.density }
                 if before.columns != after.columns { layout.columns = after.columns }
+                for section in after.orderedSections(in: scope) where before.width(for: section) != after.width(for: section) {
+                    layout.setWidth(after.width(for: section), for: section)
+                }
                 display.setLayout(layout, for: scope)
             }
             current.dashboardDisplay = display

@@ -1,5 +1,6 @@
 import Foundation
 import Testing
+import WidgetData
 @testable import UsageCore
 
 @Test func menuSpeedIsOptInAndSumsConcurrentSessions() throws {
@@ -39,6 +40,61 @@ import Testing
     let expired = observer.sample([row("ongoing", 80, -2), row("reply", 10, 10)],
                                   at: now.addingTimeInterval(46), interval: 15)
     #expect(expired.sessions.isEmpty)
+}
+
+@Test func liveOutputUsesParentTitlesWithinEachDevice() {
+    let now = Date(timeIntervalSince1970: 1_800_000_000)
+    let encodedID = "01a21dd5-9062-7d40-aa91-527dba9dae15"
+    let records = [
+        UsageRecord(provider: .codex, conversationID: "child", eventID: "turn", model: "test",
+                    timestamp: now, tokens: TokenCounts(output: 90), title: "Worker", origin: "remote",
+                    parentConversationID: "intermediate", parentTitle: "Intermediate worker"),
+        UsageRecord(provider: .codex, conversationID: "child", eventID: "turn", model: "test",
+                    timestamp: now, tokens: TokenCounts(output: 60), title: "Local task"),
+        UsageRecord(provider: .codex, conversationID: encodedID, eventID: "turn", model: "test",
+                    timestamp: now, tokens: TokenCounts(output: 30), title: encodedID),
+    ]
+    let inventory = [
+        ConversationInventoryEntry(provider: .codex, conversationID: "intermediate", title: nil, project: nil,
+                                   timestamp: nil, source: nil, origin: "remote", parentConversationID: "root"),
+        ConversationInventoryEntry(provider: .codex, conversationID: "root", title: "Remote parent task", project: nil,
+                                   timestamp: nil, source: nil, origin: "remote"),
+        ConversationInventoryEntry(provider: .codex, conversationID: "root", title: "Other device", project: nil,
+                                   timestamp: nil, source: nil),
+    ]
+    var observer = LiveOutputSpeed.Observer()
+    let reading = observer.sample(records, at: now, interval: 15, inventory: inventory)
+    #expect(reading.sessions.map(\.title) == ["Remote parent task", "Local task", nil])
+    #expect(reading.sessions.first?.rootKey.conversationID == "root")
+    #expect(reading.tokensPerSecond == 6)
+}
+
+@Test func widgetOutputSpeedKeepsOnlyScopedCountsAndExpires() throws {
+    let now = Date(timeIntervalSince1970: 1_800_000_000)
+    let records = [
+        UsageRecord(provider: .codex, conversationID: "private", eventID: "a", model: nil, timestamp: now,
+                    tokens: TokenCounts(output: 27), title: "private"),
+        UsageRecord(provider: .codex, conversationID: "private", eventID: "b", model: nil, timestamp: now,
+                    tokens: TokenCounts(output: 33)),
+        UsageRecord(provider: .claude, conversationID: "private", eventID: "c", model: nil, timestamp: now,
+                    tokens: TokenCounts(output: 150), origin: "build"),
+    ]
+    var observer = LiveOutputSpeed.Observer()
+    let reading = observer.sample(records, at: now, interval: 15)
+    let widget = reading.widgetReading()
+    #expect(widget.output.count == 2)
+    #expect(reading.matching(origin: .local).tokensPerSecond == 2)
+    #expect(widget.rate(provider: nil, host: "all", at: now) == 7)
+    #expect(widget.rate(provider: "codex", host: "local", at: now) == 2)
+    #expect(widget.rate(provider: "claude", host: "remote:build", at: now) == 5)
+    #expect(widget.rate(provider: "codex", host: "remote:build", at: now) == nil)
+    #expect(widget.rate(provider: nil, host: "all", at: widget.expiresAt) == nil)
+    let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    try widget.write(to: directory)
+    #expect(try WidgetSpeedSnapshot.load(from: directory) == widget)
+    let contents = try String(contentsOf: directory.appending(path: WidgetSpeedSnapshot.filename), encoding: .utf8)
+    #expect(!contents.contains("private"))
 }
 
 @Test func speedUsesRecordedOutputAndMinuteBoundaries() {

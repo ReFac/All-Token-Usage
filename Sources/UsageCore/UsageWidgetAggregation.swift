@@ -132,10 +132,11 @@ public extension UsageSnapshot {
         let scopes: [UsageOrigin] = hosts.isEmpty ? [] : [.all] + hosts.map(UsageOrigin.remote)
         let quotaScopes = Dictionary(uniqueKeysWithValues: scopes.map { ($0.storageValue, quotas($0)) })
         return UsageWidgetSnapshot(generatedAt: now, days: cache.days, models: cache.models, accounts: quotas(.local),
-                                   glass: settings.appearance(for: .widgets) == .glass,
+                                   glass: settings.appearance(for: .widgets).isGlass,
                                    darkAppearance: settings.theme(for: .widgets).prefersDark,
                                    language: settings.language.locale.identifier,
                                    remoteHosts: hosts.isEmpty ? nil : hosts, quotaScopes: quotaScopes.isEmpty ? nil : quotaScopes,
-                                   monochromeLogos: settings.providerLogoStyle == .monochrome ? true : nil)
+                                   monochromeLogos: settings.providerLogoStyle == .monochrome ? true : nil,
+                                   clearGlass: settings.appearance(for: .widgets) == .clearGlass ? true : nil)
     }
 }

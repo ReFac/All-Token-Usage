@@ -3,6 +3,50 @@ import Testing
 import UsageCore
 @testable import UsageApp
 
+@Test func overviewCardsUseAvailableWidthAndRestoreTheirSavedSpans() {
+    let layout = DashboardSectionLayout(columns: .automatic, spacing: 16)
+    let spans: [DashboardSectionSpan] = [.full, .half, .automaticHalf, .half, .full, .automaticHalf, .full, .half]
+    let heights: [CGFloat] = [100, 160, 60, 50, 40, 50, 60, 70]
+    let wide = layout.frames(at: 900, spans: spans) { index, _ in heights[index] }
+    #expect(wide.map(\.width) == [900, 442, 442, 442, 900, 900, 900, 442])
+    #expect(wide[1].minY == wide[2].minY)
+    #expect(wide[3].minX == wide[2].minX)
+    #expect(wide[3].minY == wide[2].maxY + 16)
+    #expect(wide[4].minY == wide[1].maxY + 16)
+    for columns in [DashboardLayoutColumns.automatic, .double, .single] {
+        let narrow = DashboardSectionLayout(columns: columns, spacing: 16).frames(at: 650, spans: spans) { index, _ in heights[index] }
+        #expect(narrow.allSatisfy { $0.width == 650 && $0.minX == 0 })
+        #expect(zip(narrow, narrow.dropFirst()).allSatisfy { pair in pair.0.maxY + 16 == pair.1.minY })
+    }
+    #expect(layout.frames(at: 900, spans: spans) { index, _ in heights[index] } == wide)
+}
+
+@Test func overviewPaginationClampsToTenItemsAndKeepsUnknownAmountsLast() {
+    let first = DashboardPagination(count: 27, selected: 0)
+    let last = DashboardPagination(count: 27, selected: 8)
+    #expect(first.range == 0..<10)
+    #expect(last.range == 20..<27)
+    #expect(last.pages == 3 && last.index == 2)
+    #expect(DashboardPagination(count: 0, selected: 1).range.isEmpty)
+    #expect(displayedOrder(nil as Int?, 0, descending: false) == .orderedDescending)
+    #expect(displayedOrder(3, 1, descending: true) == .orderedAscending)
+}
+
+@Test func settingsSearchFindsLiveOutputAndSeparatesCalendarSurfaces() {
+    #expect(SettingsLocation.liveSpeed.matches("输出 Token 速度"))
+    #expect(SettingsLocation.liveSpeed.matches("output token speed"))
+    #expect(SettingsLocation.menuTokens.matches("菜单栏 活动日历"))
+    #expect(!SettingsLocation.activity.matches("菜单栏 活动日历"))
+}
+
+@Test func statusQuotaLabelUsesCommandAndPercentageWithoutPeriod() {
+    let quota = QuotaWindow(name: "Five-hour limit", usedPercent: 37.2, resetsAt: nil)
+    let english = QuotaPresentation(language: .english)
+    let chinese = QuotaPresentation(language: .simplifiedChinese)
+    #expect(english.statusLabel(.codex, window: quota) == "Codex 37.2%")
+    #expect(chinese.statusLabel(.antigravity, window: quota) == "agy 37.2%")
+}
+
 @MainActor
 @Test func dashboardStartsWithSavedLanguageAndWorkspaces() throws {
     let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)

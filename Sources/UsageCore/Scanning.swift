@@ -132,12 +132,14 @@ enum JSONLines {
 
 struct SourceScan {
     var records: [UsageRecord] = []
+    var turns: [CodexTurn] = []
     var files = 0
     var failures = 0
     var note: String?
 
     mutating func merge(_ other: Self) {
         records += other.records
+        turns += other.turns
         files += other.files
         failures += other.failures
         note = [note, other.note].compactMap { $0 }.joined(separator: " ").nilIfEmpty
@@ -154,6 +156,7 @@ final class ScanContext {
     var recentFrom: Date?
     private var cache: [URL: CachedFile] = [:]
     private var visited: Set<URL> = []
+    private var history: (paths: [String], fingerprints: [Fingerprint], index: CodexHistoryIndex)?
 
     private struct Fingerprint: Equatable {
         let date: Date?
@@ -163,7 +166,7 @@ final class ScanContext {
 
     private struct CachedFile {
         let fingerprint: [Fingerprint]
-        let records: [UsageRecord]
+        let scan: SourceScan
     }
 
     init(home: URL, environment: [String: String]) {
@@ -198,29 +201,51 @@ final class ScanContext {
     func collect(
         _ files: [URL], sqlite: Bool = false, parse: (URL) throws -> [UsageRecord]
     ) -> SourceScan {
+        collectScans(files, sqlite: sqlite) { SourceScan(records: try parse($0)) }
+    }
+
+    func collectScans(
+        _ files: [URL], sqlite: Bool = false, transcriptFormat: String? = nil,
+        parse: (URL) throws -> SourceScan
+    ) -> SourceScan {
         var result = SourceScan()
-        for file in files where FileManager.default.fileExists(atPath: file.path) {
-            result.files += 1
-            let paths = sqlite ? [file.path, file.path + "-wal"] : [file.path]
-            let fingerprint = paths.map(makeFingerprint)
-            if let recentFrom, !fingerprint.contains(where: { ($0.date ?? .distantPast) >= recentFrom }) { continue }
-            visited.insert(file)
-            if let existing = cache[file], existing.fingerprint == fingerprint {
-                result.records += existing.records
-                continue
+        let batchSize = 32
+        for start in stride(from: 0, to: files.count, by: batchSize) {
+            let end = min(start + batchSize, files.count)
+            var pending: [(file: URL, paths: [String], fingerprint: [Fingerprint], cached: SourceScan?)] = []
+            for file in files[start..<end] where FileManager.default.fileExists(atPath: file.path) {
+                result.files += 1
+                let paths = sqlite ? [file.path, file.path + "-wal"] : [file.path]
+                let fingerprint = paths.map(makeFingerprint)
+                if let recentFrom, !fingerprint.contains(where: { ($0.date ?? .distantPast) >= recentFrom }) { continue }
+                visited.insert(file)
+                let cached = cache[file].flatMap { $0.fingerprint == fingerprint ? $0.scan : nil }
+                pending.append((file, paths, fingerprint, cached))
             }
-            do {
-                let parsed = try parse(file)
-                let records = recentFrom.map { start in
-                    parsed.filter { $0.timestamp.map { $0 >= start } == true }
-                } ?? parsed
-                // A writer may append after EOF or commit while a SQLite snapshot is being read.
-                if fingerprint == paths.map(makeFingerprint) {
-                    cache[file] = CachedFile(fingerprint: fingerprint, records: records)
+            var native: Array<SourceScan?>.Iterator?
+            if let transcriptFormat {
+                let changed = pending.filter { $0.cached == nil }.map(\.file)
+                if !changed.isEmpty {
+                    native = RustCollector.transcripts(transcriptFormat, files: changed).makeIterator()
                 }
-                result.records += records
-            } catch {
-                result.failures += 1
+            }
+            for entry in pending {
+                if let cached = entry.cached {
+                    result.merge(cached)
+                    continue
+                }
+                do {
+                    let available = native?.next() ?? nil
+                    var parsed = try available ?? parse(entry.file)
+                    if let recentFrom { parsed.records.removeAll { ($0.timestamp ?? .distantPast) < recentFrom } }
+                    // A writer may append after EOF or commit while a SQLite snapshot is being read.
+                    if entry.fingerprint == entry.paths.map(makeFingerprint) {
+                        cache[entry.file] = CachedFile(fingerprint: entry.fingerprint, scan: parsed)
+                    }
+                    result.merge(parsed)
+                } catch {
+                    result.failures += 1
+                }
             }
         }
         return result
@@ -238,6 +263,17 @@ final class ScanContext {
     func finishPass() {
         cache = cache.filter { visited.contains($0.key) }
         visited.removeAll()
+    }
+
+    func codexHistory(at root: URL) -> CodexHistoryIndex {
+        let titleFile = root.appending(path: "session_index.jsonl")
+        let database = CodexHistoryIndex.database(in: root)
+        let paths = [titleFile.path] + (database.map { [$0.path, $0.path + "-wal"] } ?? [])
+        let fingerprints = paths.map(makeFingerprint)
+        if let history, history.paths == paths, history.fingerprints == fingerprints { return history.index }
+        let index = CodexHistoryIndex(titleFile: titleFile, database: database)
+        history = (paths, fingerprints, index)
+        return index
     }
 }
 

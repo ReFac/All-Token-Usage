@@ -36,7 +36,7 @@ pub fn directory() -> io::Result<PathBuf> {
     }
 }
 
-fn home() -> io::Result<PathBuf> {
+pub(crate) fn home() -> io::Result<PathBuf> {
     if cfg!(target_os = "macos")
         && let Some(path) = env::var_os("CFFIXED_USER_HOME").filter(|value| !value.is_empty())
     {
@@ -178,7 +178,7 @@ impl Settings {
     }
 }
 
-#[derive(Default, Deserialize, Serialize)]
+#[derive(Clone, Default, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Tokens {
     #[serde(skip_serializing_if = "Option::is_none")]

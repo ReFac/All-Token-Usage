@@ -709,12 +709,18 @@ private struct Terminal {
                       + " / " + settings.appearance(for: surface).rawValue)
             }
             let months = settings.activityCalendarMonths
-            print(language.text("Activity calendar · \(months) months", "活动日历 · \(months) 个月"))
+            let menuMonths = settings.menuActivityCalendarMonths
+            print(language.text("Overview activity calendar · \(months) months", "概览活动日历 · \(months) 个月"))
+            print(language.text("Menu bar activity calendar · \(menuMonths) months", "菜单栏活动日历 · \(menuMonths) 个月"))
             print(language.text("Provider logos", "提供商图标") + " · " + settings.providerLogoStyle.rawValue)
             print(language.text("App icon", "应用图标") + " · " + settings.appIconStyle.rawValue)
             print(language.text("Menu bar", "菜单栏") + " · " + status(settings.showMenuBar))
             print(language.text("Show plans in menu", "在弹出菜单中显示套餐") + " · " + status(settings.menuBar.showsPlanQuota))
             print(language.text("Show quota in menu bar", "在菜单栏显示配额") + " · " + status(settings.menuBar.showsStatusQuota))
+            let statusProviders = settings.menuBar.statusQuotaProviders.map { providers in
+                providers.isEmpty ? language.text("None", "无") : providers.map(\.rawValue).joined(separator: ", ")
+            } ?? language.text("Default", "默认")
+            print(language.text("Quota labels beside the icon", "图标旁显示配额的 CLI") + " · " + statusProviders)
             print(language.text("Preferred quota window", "优先显示的配额周期") + " · " + settings.menuBar.quotaWindowPreference.rawValue)
             print("Dock · " + status(settings.showDock))
             print(language.text("Automatic pricing refresh", "自动刷新价格") + " · " + status(settings.refreshPricesAutomatically))
@@ -764,10 +770,13 @@ private struct Terminal {
                   let theme = DisplayTheme(rawValue: arguments[2].lowercased()),
                   DisplayTheme.colorThemes.contains(theme) else { throw settingsUsage() }
             update = { $0.setTheme(theme, for: surface) }
-        case "activity-calendar":
+        case "activity-calendar", "menu-activity-calendar":
             guard arguments.count == 2, let months = Int(arguments[1]),
                   AppSettings.activityCalendarMonthRange.contains(months) else { throw settingsUsage() }
-            update = { $0.activityCalendarMonths = months }
+            update = {
+                if setting == "menu-activity-calendar" { $0.menuActivityCalendarMonths = months }
+                else { $0.activityCalendarMonths = months }
+            }
         case "logo-style":
             guard arguments.count == 2, let style = ProviderLogoStyle(rawValue: arguments[1].lowercased()) else {
                 throw settingsUsage()
@@ -783,24 +792,28 @@ private struct Terminal {
                 throw settingsUsage()
             }
             update = { $0.claudeSwitchPreference = preference }
-        case "provider-order", "menu-providers", "menu-custom-order":
+        case "provider-order", "menu-providers", "menu-status-providers", "menu-custom-order":
             guard arguments.count == 2 else { throw settingsUsage() }
             let input = arguments[1]
             let ids: [Provider]?
             if (setting != "menu-providers" && input == "default")
                 || (setting == "menu-providers" && input == "all") {
                 ids = nil
-            } else if setting == "menu-providers" && input == "none" {
+            } else if ["menu-providers", "menu-status-providers"].contains(setting) && input == "none" {
                 ids = []
             } else {
                 let parts = input.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }
                 let parsed = try parts.map { try Self.provider($0, language: language) }
-                guard !parsed.isEmpty, Set(parsed).count == parsed.count else { throw settingsUsage() }
+                guard !parsed.isEmpty, Set(parsed).count == parsed.count,
+                      setting != "menu-status-providers" || parsed.allSatisfy(SourceCatalog.quotaProviders.contains) else {
+                    throw settingsUsage()
+                }
                 ids = parsed
             }
             update = {
                 if setting == "provider-order" { $0.providerOrder = ids }
                 else if setting == "menu-custom-order" { $0.menuBar.customOrder = ids }
+                else if setting == "menu-status-providers" { $0.menuBar.statusQuotaProviders = ids }
                 else { $0.menuBar.visibleProviders = ids }
             }
         case "model-columns":
@@ -1228,8 +1241,8 @@ private struct Terminal {
           token-usage settings [--json]
           token-usage settings language system|en|zh-CN
           token-usage settings theme dark|light|system
-          token-usage settings surface-theme app|menu|widgets dark|light|system
-          token-usage settings activity-calendar MONTHS
+          token-usage settings surface-theme app|menu|sidebar|widgets dark|light|system
+          token-usage settings activity-calendar|menu-activity-calendar MONTHS
             \(language.text("3–12 months. Default is 5.", "3–12 个月。默认 5 个月。"))
           token-usage settings logo-style official|monochrome
           token-usage settings app-icon dark|light
@@ -1242,6 +1255,7 @@ private struct Terminal {
           token-usage settings menu-live-speed on|off
           token-usage settings provider-order ID,ID,…|default
           token-usage settings menu-providers ID,ID,…|all|none
+          token-usage settings menu-status-providers ID,ID,…|default|none
           token-usage settings menu-label iconOnly|tokensToday|spendToday|spendTotal|quota
           token-usage settings quota-window fiveHour|other
             \(language.text("Prefer five-hour limits (default) or other reported limits.", "优先显示 5 小时（默认）或其他已报告的配额周期。"))
@@ -1251,7 +1265,7 @@ private struct Terminal {
           token-usage settings menu-token-host all|local|remote:SSH_HOST
           token-usage settings menu-token-sections cards,heatmap,trend,models|all
           token-usage settings menu-trend day|week|month|total
-          token-usage settings surface app|menu|widgets theme|standard|glass
+          token-usage settings surface app|menu|sidebar|widgets theme|standard|glass|clearGlass
           token-usage settings model-columns FIELD,FIELD,…|default
           token-usage settings menu-custom-order ID,ID,…|default
           token-usage settings menu-order configured|mostUsed|nearestReset|name

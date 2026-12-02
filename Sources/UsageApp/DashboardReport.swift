@@ -157,7 +157,7 @@ struct DashboardOverviewReport: Sendable {
         if sections.contains(.byProject) {
             projects = Dictionary(grouping: records) { HistoryProjectKey(path: $0.project, origin: $0.origin) }.map { key, events in
                 UsageBreakdown(id: key.stableID, title: key.title(scope.language), detail: key.filterTitle(scope.language),
-                               project: key, events: events)
+                               project: key, events: events, pricing: snapshot.pricing)
             }
         }
         if sections.contains(.modelCosts) { costs = ModelSpend.group(records, pricing: snapshot.pricing) }

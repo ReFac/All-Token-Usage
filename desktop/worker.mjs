@@ -6,15 +6,9 @@ import { fileURLToPath } from 'node:url'
 const sourceRuntime = fileURLToPath(new URL('../remote/', import.meta.url))
 
 export function collectorCommand(packaged, args = []) {
-  const runtime = packaged ? join(process.resourcesPath, 'remote') : sourceRuntime
-  const entry = packaged
-    ? join(process.resourcesPath, 'collector', process.platform === 'win32' ? 'token-usage-bridge.exe' : 'token-usage-bridge')
-    : process.env.ALL_TOKEN_USAGE_PYTHON || (process.platform === 'win32' ? 'python' : 'python3')
-  return {
-    entry,
-    args: packaged ? args : [join(runtime, 'desktop_bridge.py'), ...args],
-    env: { ...process.env, PYTHONUTF8: '1', TOKEN_USAGE_RUNTIME_DIR: runtime }
-  }
+  const command = terminalCommand(packaged, ['__desktop-rpc', ...args])
+  if (!packaged) command.env.TOKEN_USAGE_DESKTOP_ADAPTER = join(sourceRuntime, 'desktop_bridge.py')
+  return command
 }
 
 export function terminalCommand(packaged, args = []) {

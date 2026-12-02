@@ -106,7 +106,7 @@ import Testing
     let first = try #require(formatter.date(from: "2023-03-01T00:00:00Z"))
     let today = calendar.startOfDay(for: now)
     var snapshot = UsageSnapshot()
-    snapshot.settings.activityCalendarMonths = 12
+    snapshot.settings.menuActivityCalendarMonths = 12
     snapshot.records = [
         UsageRecord(provider: .codex, conversationID: "old", eventID: "old", model: "fixture",
                     timestamp: first.addingTimeInterval(-1), tokens: TokenCounts(total: 10)),
@@ -132,7 +132,7 @@ import Testing
     let now = try #require(formatter.date(from: "2026-11-29T18:00:00Z"))
     let first = try #require(formatter.date(from: "2026-08-30T00:00:00Z"))
     var snapshot = UsageSnapshot()
-    snapshot.settings.activityCalendarMonths = 3
+    snapshot.settings.menuActivityCalendarMonths = 3
     snapshot.records = [
         UsageRecord(provider: .codex, conversationID: "old", eventID: "old", model: "fixture",
                     timestamp: first.addingTimeInterval(-1), tokens: TokenCounts(total: 10)),
@@ -188,11 +188,12 @@ import Testing
     settings.menuBar.visibleProviders = [.codex, .cursor]
     try settings.setQuotaAccountAlias(" Cursor Team ", for: .cursor, profileID: nil)
 
-    let groups = QuotaMenuData.groups(snapshot: snapshot, settings: settings, now: now)
-    #expect(QuotaMenuData.statusAccounts(groups, showingMultiple: false).map(\.status.provider) == [.cursor])
-    let labels = QuotaMenuData.statusAccounts(groups, showingMultiple: true)
-    #expect(labels.map(\.status.provider) == [.cursor, .codex])
-    #expect(labels.allSatisfy { $0.label == nil && !$0.canRename })
+    #expect(QuotaMenuData.statusGroups(snapshot: snapshot, settings: settings, now: now).map(\.id) == [.cursor])
+    settings.menuBar.visibleProviders = [.cursor, .codex]
+    settings.menuBar.statusQuotaProviders = [.claude, .codex, .cursor]
+    let labels = QuotaMenuData.statusGroups(snapshot: snapshot, settings: settings, now: now)
+    #expect(labels.map(\.id) == [.cursor, .codex, .claude])
+    #expect(labels.compactMap(\.preferred).allSatisfy { $0.label == nil && !$0.canRename })
     settings.menuBar.order = .mostUsed
     #expect(QuotaMenuData.groups(snapshot: snapshot, settings: settings, now: now).map(\.id) == [.codex, .cursor])
 
@@ -205,20 +206,24 @@ import Testing
         UsageAccountIdentity(provider: .codex, profileID: nil, isSelected: false, profileName: nil, loginName: "casey"),
         UsageAccountIdentity(provider: .codex, profileID: codexTeam, isSelected: true, profileName: "Project", loginName: nil),
     ]
-    let ordered = QuotaMenuData.groups(snapshot: snapshot, settings: settings, now: now)
-    #expect(QuotaMenuData.statusAccounts(ordered, showingMultiple: true).map(\.id)
-            == ["codex:" + codexTeam, "codex:default", "cursor:"])
-    #expect(QuotaMenuData.statusAccounts(ordered, showingMultiple: true).map(\.label) == ["Project", "casey", nil])
+    let ordered = QuotaMenuData.statusGroups(snapshot: snapshot, settings: settings, now: now)
+    #expect(ordered.compactMap(\.preferred).map(\.id) == ["codex:" + codexTeam, "cursor:", "claude:"])
+    #expect(ordered.first?.preferred?.label == "Project")
     settings.setPollingInterval(nil, kind: .quota, for: .cursor)
     #expect(QuotaMenuData.groups(snapshot: snapshot, settings: settings, now: now).map(\.id) == [.codex])
     #expect(QuotaMenuData.rows(for: .cursor, snapshot: snapshot, settings: settings).count == 1)
     settings.menuBar.showsPlanQuota = false
     #expect(QuotaMenuData.groups(snapshot: snapshot, settings: settings, now: now).isEmpty)
-    #expect(QuotaMenuData.statusGroups(snapshot: snapshot, settings: settings, now: now).map(\.id) == [.codex])
+    #expect(QuotaMenuData.statusGroups(snapshot: snapshot, settings: settings, now: now).map(\.id) == [.codex, .claude])
     settings.menuBar.showsPlanQuota = true
     settings.menuBar.showsStatusQuota = false
     #expect(QuotaMenuData.groups(snapshot: snapshot, settings: settings, now: now).map(\.id) == [.codex])
     #expect(QuotaMenuData.statusGroups(snapshot: snapshot, settings: settings, now: now).isEmpty)
+    settings.menuBar.showsStatusQuota = true
+    settings.menuBar.statusQuotaProviders = []
+    let restored = try JSONDecoder().decode(AppSettings.self, from: JSONEncoder().encode(settings))
+    #expect(restored.menuBar.statusQuotaProviders == [])
+    #expect(QuotaMenuData.statusGroups(snapshot: snapshot, settings: restored, now: now).isEmpty)
 }
 
 @Test func quotaAccountAliasTracksProfileAndMergesIndependentChanges() async throws {

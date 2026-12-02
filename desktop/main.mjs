@@ -24,8 +24,9 @@ function currentAppIcon(settings = preferences) {
 }
 const collector = new CollectorWorker(packaged)
 const monitor = new CollectorWorker(packaged)
-const pages = new Set(['overview', 'conversations', 'models', 'sources', 'accounts', 'settings', 'remote', 'pricing'])
-const operations = new Set(['snapshot', 'refresh', 'settings', 'sources', 'conversations', 'accounts', 'quota', 'ssh', 'pricing', 'transfer', 'reset', 'cursor', 'tray', 'hostSettings', 'remotePolling', 'liveSpeed'])
+const skillsWorker = new CollectorWorker(packaged)
+const pages = new Set(['overview', 'conversations', 'models', 'outputSpeed', 'sources', 'accounts', 'miniApps', 'settings', 'remote', 'pricing'])
+const operations = new Set(['snapshot', 'refresh', 'settings', 'sources', 'conversations', 'accounts', 'quota', 'ssh', 'pricing', 'transfer', 'reset', 'cursor', 'tray', 'hostSettings', 'remotePolling', 'liveSpeed', 'skills'])
 const selectedFiles = new Map()
 const hostPattern = /^(?:[A-Za-z0-9_.-]+@)?(?:[A-Za-z0-9][A-Za-z0-9_.-]*|\[[0-9a-fA-F:]+\])$/
 let dashboard
@@ -222,6 +223,13 @@ function applyPreferences(settings, snapshot) {
 }
 
 function renderTrayTooltip() {
+  if (preferences?.menuBarOptions?.textLayout === 'double') {
+    const items = [...trayLabel.split(' · ').filter(Boolean), traySpeed].filter(Boolean)
+    const midpoint = Math.ceil(items.length / 2)
+    const labels = [items.slice(0, midpoint), items.slice(midpoint)].filter(row => row.length).map(row => row.join(' · '))
+    tray?.setToolTip(labels.join('\n') || title)
+    return
+  }
   tray?.setToolTip([title, trayLabel, traySpeed].filter(Boolean).join(' · '))
 }
 
@@ -245,7 +253,7 @@ function updateTraySpeed(settings) {
     if (traySpeedConfig !== config) return
     let display = ''
     try {
-      const { sessions, windowSeconds } = await collector.request('liveSpeed', { origin, tray: true })
+      const { sessions, windowSeconds } = await collector.request('liveSpeed', { origin, tray: true, refreshRemote: origin !== 'local' })
       if (sessions.length) {
         const amount = sessions.reduce((sum, row) => sum + row.output, 0) / windowSeconds
         display = number.format(amount) + '/s'
@@ -419,6 +427,11 @@ function installHandlers() {
       throw new Error('Unknown collector request.')
     }
     if (method === 'refresh') return refresh(params)
+    if (method === 'skills') {
+      const longOperation = params?.action === 'syncAll' || params?.action === 'undo'
+      try { return await skillsWorker.request(method, params, longOperation ? 300_000 : 115_000) }
+      finally { skillsWorker.closeWhenIdle() }
+    }
     if (method === 'remotePolling') {
       const result = await monitor.request(method, params, 120_000)
       emit('data')
@@ -449,8 +462,13 @@ function installHandlers() {
     if (method === 'snapshot') applyPreferences(result.settings, result)
     if (method === 'settings' && params.patch) {
       applyPreferences(result.settings ?? result)
+      const menu = params.patch.menuBarOptions || {}
+      if (['statusQuotaProviders', 'label', 'quotaWindowPreference'].some(key => Object.hasOwn(menu, key))) {
+        const status = await collector.request('trayStatus', {})
+        applyPreferences(status.settings, status)
+      }
       if (params.patch.hostViewOrigins || params.patch.quotaAccountHostPreferences ||
-          params.patch.menuBarOptions?.quotaWindowPreference) emit('data')
+          menu.quotaWindowPreference || params.patch.menuCalendarMonths) emit('data')
     }
     return result
   })
@@ -500,12 +518,34 @@ async function smokeCheck() {
       await new Promise(resolve => setTimeout(resolve, 180))
     }
     if (passed) {
-      for (const page of ['models', 'conversations', 'sources', 'accounts', 'remote', 'pricing', 'settings']) {
+      passed = await dashboard.webContents.executeJavaScript("(" + function () {
+        const section = id => document.querySelector('[data-sort-id="' + id + '"]')
+        const within = (id, selector) => section(id)?.querySelector(selector)
+        const modelRows = () => section('modelCosts')?.querySelectorAll('tbody tr:not(.an-table-detail)').length
+        const projectRows = () => section('byProject')?.querySelectorAll('button.an-breakdown').length
+        const cost = within('modelCosts', 'thead th:last-child button')
+        if (!cost || modelRows() !== 3 || projectRows() !== 10) return false
+        cost.click()
+        if (within('modelCosts', 'thead th:last-child')?.getAttribute('aria-sort') !== 'descending') return false
+        within('modelCosts', '.an-show-more')?.click()
+        if (modelRows() !== 10) return false
+        within('modelCosts', 'button[aria-label="Next page"]')?.click()
+        within('modelCosts', 'button[aria-label="Next page"]')?.click()
+        if (modelRows() !== 1) return false
+        within('byProject', 'button[aria-label="Next page"]')?.click()
+        return projectRows() === 10 && section('byProject').textContent.includes('Page 2 of 3')
+      }.toString() + ")()")
+    }
+    if (passed) passed = await smokeOverviewWidths()
+    if (passed) {
+      for (const page of ['models', 'conversations', 'outputSpeed', 'sources', 'accounts', 'remote', 'pricing', 'miniApps', 'settings']) {
         const exists = await dashboard.webContents.executeJavaScript(
           'document.querySelector("[data-navigation=' + page + ']")?.click(); ' +
           'document.querySelector("main")?.dataset.page === "' + page + '" && document.querySelector("main h1") !== null'
         )
         if (!exists) { passed = false; break }
+        if (page === 'outputSpeed' && !await smokeLiveOutput()) { passed = false; break }
+        if (page === 'miniApps' && !await smokeSkillsManager()) { passed = false; break }
       }
     }
     if (passed) {
@@ -571,6 +611,159 @@ async function smokeCheck() {
   }
 }
 
+async function smokeOverviewWidths() {
+  const read = () => dashboard.webContents.executeJavaScript("(" + function () {
+    const content = document.querySelector('#content')
+    const grid = document.querySelector('.an-overview')
+    if (!grid?.classList.contains('an-positioned')) return null
+    return {
+      width: grid.clientWidth,
+      cards: Object.fromEntries([...grid.children].map(card => [card.dataset.sortId, card.offsetWidth])),
+      hasOverflow: content.scrollWidth > content.clientWidth + 1 ||
+        [...grid.children].some(card => card.scrollWidth > card.clientWidth + 1)
+    }
+  }.toString() + ")()")
+  const waitFor = async predicate => {
+    const until = Date.now() + 8000
+    while (Date.now() < until) {
+      if (await predicate(await read())) return true
+      await new Promise(resolve => setTimeout(resolve, 100))
+    }
+    return false
+  }
+  const half = view => view && Math.abs(view.cards.modelCosts * 2 + 16 - view.width) <= 2 && !view.hasOverflow
+  dashboard.setContentSize(1220, 760)
+  await dashboard.webContents.executeJavaScript("(" + function () {
+    const width = document.querySelector('[data-sort-id="modelCosts"] .an-module-width')
+    width.value = 'half'
+    width.dispatchEvent(new Event('change', { bubbles: true }))
+  }.toString() + ")()")
+  if (!await waitFor(half)) return false
+  const settings = await collector.request('settings', {})
+  if (settings.dashboardOptions?.overall?.sectionWidths?.modelCosts !== 'half') return false
+  dashboard.setContentSize(760, 760)
+  if (!await waitFor(view => view && view.width < 690 && !view.hasOverflow &&
+      Object.values(view.cards).every(width => width === view.width))) return false
+  dashboard.setContentSize(1220, 760)
+  return await waitFor(half)
+}
+
+async function smokeSkillsManager() {
+  const run = check => dashboard.webContents.executeJavaScript('(' + check.toString() + ')()')
+  const passed = await run(async function () {
+    const waitFor = async condition => {
+      const until = Date.now() + 6000
+      while (Date.now() < until) {
+        if (condition()) return true
+        await new Promise(resolve => setTimeout(resolve, 50))
+      }
+      return false
+    }
+    const row = (name = 'atu-smoke-skill') => [...document.querySelectorAll('.skill-row')].find(item => item.querySelector('strong')?.textContent === name)
+    const target = (name, skill) => row(skill)?.querySelector('[aria-label^="' + name + ' · "]')
+    const action = title => [...document.querySelectorAll('.skill-page button')].find(button => button.textContent === title)
+    const tool = name => [...document.querySelectorAll('dialog fieldset label')]
+      .find(label => label.textContent.startsWith(name))?.querySelector('input')
+    const commit = () => document.querySelector('dialog button[value="confirm"]').click()
+    const tab = title => [...document.querySelectorAll('.skill-tab')].find(button => button.textContent === title)
+    if (document.querySelector('nav[aria-label="Mini Apps"] [data-navigation="miniApps"]')?.textContent !== 'Skills Manager' ||
+        document.querySelector('nav[aria-label="Manage"] [data-navigation="miniApps"]') ||
+        document.querySelector('main h1')?.textContent !== 'Skills Manager' ||
+        tab('My Skills')?.getAttribute('aria-pressed') !== 'true') return false
+
+    if (!await waitFor(row) || row().querySelectorAll('.skill-target').length !== 8 ||
+        row().querySelector('.skill-description')?.textContent !== 'Local example for the desktop Skills Manager.') return false
+    if (target('Claude Code')?.dataset.status !== 'local' || target('Claude Code').disabled) return false
+    target('Claude Code').click()
+    if (!await waitFor(() => tool('Claude Code')?.checked && tool('Claude Code').disabled)) return false
+    document.querySelector('dialog button[type="button"]').click()
+    if (!await waitFor(() => !document.querySelector('dialog[open]'))) return false
+    if (target('Codex')?.dataset.status !== 'off') return false
+    target('Codex').click()
+    if (!await waitFor(() => document.querySelector('dialog[open]'))) return false
+    if (!tool('Codex')?.checked || !tool('Claude Code')?.disabled) return false
+    commit()
+    if (!await waitFor(() => target('Codex')?.dataset.status === 'synced')) return false
+    target('Codex').click()
+    if (!await waitFor(() => target('Codex')?.dataset.status === 'off')) return false
+    action('Undo')?.click()
+    if (!await waitFor(() => target('Codex')?.dataset.status === 'synced')) return false
+
+    action('CLI settings')?.click()
+    if (!await waitFor(() => tool('Codex'))) return false
+    for (const label of document.querySelectorAll('dialog fieldset label')) {
+      if (!['Claude Code', 'Codex'].includes(label.textContent)) label.querySelector('input').click()
+    }
+    commit()
+    if (!await waitFor(() => row()?.querySelectorAll('.skill-target').length === 2)) return false
+    action('Sync all skills')?.click()
+    if (!await waitFor(() => target('Codex', 'atu-smoke-extra')?.dataset.status === 'synced')) return false
+    if (target('Codex')?.dataset.status !== 'synced') return false
+    action('Undo')?.click()
+    if (!await waitFor(() => target('Codex', 'atu-smoke-extra')?.dataset.status === 'off')) return false
+    if (target('Codex')?.dataset.status !== 'synced') return false
+    action('CLI settings')?.click()
+    if (!await waitFor(() => tool('Codex')?.checked && !tool('Gemini CLI')?.checked)) return false
+    const showAll = [...document.querySelectorAll('dialog button')].find(button => button.textContent === 'Select all')
+    showAll?.click()
+    commit()
+    if (!await waitFor(() => row()?.querySelectorAll('.skill-target').length === 8)) return false
+
+    tab('Discover').click()
+    if (!await waitFor(() => document.querySelector('.skill-row strong')?.textContent === 'atu-smoke-catalog')) return false
+    tab('My Skills').click()
+    const search = document.querySelector('.skill-search')
+    search.value = 'atu-smoke-skill'
+    search.dispatchEvent(new Event('input'))
+    return document.querySelectorAll('.skill-row').length === 1 && !!row()
+  })
+  if (!passed) return false
+  const original = join(smokeRoot, 'claude', 'skills', 'atu-smoke-skill', 'SKILL.md')
+  const copied = join(smokeRoot, 'home', '.agents', 'skills', 'atu-smoke-skill', 'SKILL.md')
+  const [originalManifest, copiedManifest] = await Promise.all([readFile(original, 'utf8'), readFile(copied, 'utf8')])
+  if (originalManifest !== copiedManifest) return false
+  try {
+    dashboard.setContentSize(760, 760)
+    return await run(async function () {
+      const until = Date.now() + 6000
+      const targets = document.querySelector('.skill-targets')
+      while (Date.now() < until) {
+        if (getComputedStyle(targets).gridTemplateColumns.split(' ').length === 4) {
+          const main = document.querySelector('main')
+          return main.scrollWidth <= main.clientWidth + 1
+        }
+        await new Promise(resolve => setTimeout(resolve, 50))
+      }
+      return false
+    })
+  } finally {
+    dashboard.setContentSize(1220, 760)
+  }
+}
+
+async function smokeLiveOutput() {
+  return dashboard.webContents.executeJavaScript('(' + (async function () {
+    const scope = document.querySelector('select[aria-label="Devices"]')
+    const values = [...(scope?.options || [])].map(option => option.value)
+    if (values.join(',') !== 'all,local,remote:fixture-linux.invalid,remote:fixture-windows.invalid' || scope.value !== 'all') return false
+    scope.value = 'local'
+    scope.dispatchEvent(new Event('change'))
+    // The smoke window runs hidden. Exercise the live observer without making SSH requests.
+    Object.defineProperty(document, 'hidden', { configurable: true, value: false })
+    try {
+      const until = Date.now() + 8000
+      while (Date.now() < until) {
+        const detail = document.querySelector('main')?.textContent
+        if (detail?.includes('Parent conversation title')) return !detail.includes('Child conversation title')
+        await new Promise(resolve => setTimeout(resolve, 75))
+      }
+      return false
+    } finally {
+      delete document.hidden
+    }
+  }).toString() + ')()')
+}
+
 async function start() {
   if (terminalFlag !== -1) {
     const command = terminalCommand(packaged, process.argv.slice(terminalFlag + 1))
@@ -582,7 +775,42 @@ async function start() {
   if (smoke) {
     smokeRoot = await mkdtemp(join(tmpdir(), 'all-token-desktop-smoke-'))
     process.env.TOKEN_USAGE_DATA_DIR = join(smokeRoot, 'data')
-    await mkdir(join(smokeRoot, 'electron'))
+    process.env.CLAUDE_CONFIG_DIR = join(smokeRoot, 'claude')
+    process.env.CODEX_HOME = join(smokeRoot, 'codex')
+    const homeVariable = process.platform === 'darwin' ? 'CFFIXED_USER_HOME' : process.platform === 'win32' ? 'USERPROFILE' : 'HOME'
+    process.env[homeVariable] = join(smokeRoot, 'home')
+    const fixtures = join(process.env.CLAUDE_CONFIG_DIR, 'skills', 'atu-smoke-skill')
+    const extraSkill = join(process.env.CLAUDE_CONFIG_DIR, 'skills', 'atu-smoke-extra')
+    const skillData = join(process.env.TOKEN_USAGE_DATA_DIR, 'mini-apps', 'skills')
+    await Promise.all([mkdir(join(smokeRoot, 'electron')), mkdir(fixtures, { recursive: true }),
+      mkdir(extraSkill, { recursive: true }), mkdir(skillData, { recursive: true })])
+    await Promise.all([
+      writeFile(join(fixtures, 'SKILL.md'), '---\nname: atu-smoke-skill\ndescription: >-\n  Local example for the\n  desktop Skills Manager.\n---\n'),
+      writeFile(join(extraSkill, 'SKILL.md'), '---\nname: atu-smoke-extra\ndescription: A second local skill.\n---\n'),
+      writeFile(join(skillData, 'public-catalog.json'), JSON.stringify([
+        { id: 'atu-smoke-catalog', slug: 'atu-smoke-catalog', name: 'atu-smoke-catalog', description: 'Catalog example.' }
+      ]))
+    ])
+    const sample = Array.from({length: 21}, (_, index) => {
+      const number = index + 1
+      return ['test-' + number, {
+        provider: 'codex', conversationID: 'session-' + number, eventID: 'request-' + number,
+        model: 'fixture-model-' + number, project: '/work/project-' + number,
+        timestamp: new Date(Date.now() - index * 86_400_000).toISOString(),
+        tokens: {input: number * 2000, output: 45, cachedInput: number * 1000},
+        reportedCostUSD: number / 10,
+        ...(index === 0 ? { parentConversationID: 'parent', title: 'Child conversation title' } : {})
+      }]
+    })
+    await Promise.all([
+      writeFile(join(process.env.TOKEN_USAGE_DATA_DIR, 'usage.json'), JSON.stringify(Object.fromEntries(sample))),
+      writeFile(join(process.env.TOKEN_USAGE_DATA_DIR, 'observations.json'), JSON.stringify({
+        inventory: [{ provider: 'codex', conversationID: 'parent', title: 'Parent conversation title' }]
+      })),
+      writeFile(join(process.env.TOKEN_USAGE_DATA_DIR, 'settings.json'), JSON.stringify({
+        remoteHosts: [{ destination: 'fixture-windows.invalid' }, { destination: 'fixture-linux.invalid' }]
+      }))
+    ])
     app.setPath('userData', join(smokeRoot, 'electron'))
   } else if (!app.requestSingleInstanceLock()) {
     app.quit()
@@ -639,6 +867,7 @@ app.on('before-quit', () => {
   traySpeedConfig = undefined
   collector.close()
   monitor.close()
+  skillsWorker.close()
 })
 start().catch(error => {
   if (smoke) console.error(error)

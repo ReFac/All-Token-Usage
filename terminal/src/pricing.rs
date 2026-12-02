@@ -1,4 +1,5 @@
-use crate::store::Record;
+use crate::store::{Record, Stamp};
+use chrono::{Datelike, Duration, Timelike};
 use regex::Regex;
 use rust_decimal::Decimal;
 use serde::Deserialize;
@@ -29,6 +30,55 @@ struct Rate {
     cache_read: Option<Decimal>,
     cache_write: Option<Decimal>,
     long_cache_write: Option<Decimal>,
+    off_peak: Option<OffPeak>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct OffPeak {
+    input: Decimal,
+    output: Decimal,
+    cache_read: Decimal,
+    #[serde(rename = "peakUTC", alias = "peakUtc")]
+    peak_utc: Vec<PeakWindow>,
+}
+
+#[derive(Deserialize)]
+struct PeakWindow {
+    start: u16,
+    end: u16,
+}
+
+impl OffPeak {
+    fn applies(&self, stamp: Stamp) -> bool {
+        if stamp.timestamp() < 1_786_896_000
+            || self.peak_utc.is_empty()
+            || !self
+                .peak_utc
+                .iter()
+                .all(|window| window.start < window.end && window.end <= 1440)
+        {
+            return false;
+        }
+        let minute = (stamp.hour() * 60 + stamp.minute()) as u16;
+        if stamp.weekday().num_days_from_monday() >= 5
+            || !self
+                .peak_utc
+                .iter()
+                .any(|window| (window.start..window.end).contains(&minute))
+        {
+            return true;
+        }
+        let Some(china) = stamp.checked_add_signed(Duration::hours(8)) else {
+            return false;
+        };
+        let date = china.year() * 10_000 + china.month() as i32 * 100 + china.day() as i32;
+        matches!(date,
+            20260101..=20260103 | 20260215..=20260223 | 20260404..=20260406 | 20260501..=20260505 |
+            20260619..=20260621 | 20260925..=20260927 | 20261001..=20261007 |
+            20270101..=20270103 | 20270205..=20270213 | 20270403..=20270405 | 20270501..=20270505 |
+            20270609 | 20270915 | 20271001..=20271007)
+    }
 }
 
 type ModelSources = Vec<(String, String)>;
@@ -96,20 +146,27 @@ impl Rate {
         let reads = row.tokens.cached_input.unwrap_or(0);
         let writes = row.tokens.cache_write.unwrap_or(0);
         let long_writes = row.cache_write_long.unwrap_or(0);
-        let read_rate = self.cache_read.unwrap_or(self.input);
-        let write_rate = self.cache_write.unwrap_or(self.input);
-        if (row.tokens.cached_input.is_none() && read_rate != self.input)
-            || (reads > 0 && self.cache_read.is_none())
-            || (row.tokens.cache_write.is_none() && write_rate != self.input)
+        let discount = self
+            .off_peak
+            .as_ref()
+            .filter(|price| row.stamp.is_some_and(|stamp| price.applies(stamp)));
+        let input_rate = discount.map_or(self.input, |rate| rate.input);
+        let output_rate = discount.map_or(self.output, |rate| rate.output);
+        let read = discount.map(|rate| rate.cache_read).or(self.cache_read);
+        let read_rate = read.unwrap_or(input_rate);
+        let write_rate = self.cache_write.unwrap_or(input_rate);
+        if (row.tokens.cached_input.is_none() && read_rate != input_rate)
+            || (reads > 0 && read.is_none())
+            || (row.tokens.cache_write.is_none() && write_rate != input_rate)
         {
             return None;
         }
         [
-            (input.checked_sub(reads)?.checked_sub(writes)?, self.input),
+            (input.checked_sub(reads)?.checked_sub(writes)?, input_rate),
             (reads, read_rate),
             (writes.checked_sub(long_writes)?, write_rate),
             (long_writes, self.long_cache_write.unwrap_or(write_rate)),
-            (output, self.output),
+            (output, output_rate),
         ]
         .into_iter()
         .try_fold(Decimal::ZERO, |sum, (tokens, rate)| {
@@ -224,5 +281,43 @@ mod tests {
             Some(Decimal::new(370, 6))
         );
         assert_eq!(prices.estimate(&record(100, None), true), None);
+    }
+
+    #[test]
+    fn deepseek_uses_timestamp_and_chinese_holidays_for_the_off_peak_tariff() {
+        let catalog = serde_json::from_value(json!({"sources": [{
+            "id": "deepseek", "rates": [{
+                "model": "deepseek-flash", "input": 0.3, "output": 0.6, "cacheRead": 0.08,
+                "offPeak": {"input": 0.15, "output": 0.3, "cacheRead": 0.04,
+                            "peakUTC": [{"start": 60, "end": 240}, {"start": 360, "end": 600}]}
+            }]
+        }]}))
+        .unwrap();
+        let mut pricing = Prices::new(catalog);
+        let peak = Decimal::new(79, 2);
+        let discount = Decimal::new(395, 3);
+        for (timestamp, expected) in [
+            (None, peak),
+            (Some("2026-08-16T15:59:59Z"), peak),
+            (Some("2026-11-23T00:59:59Z"), discount),
+            (Some("2026-11-23T01:00:00Z"), peak),
+            (Some("2026-11-23T12:00:00+08:00"), discount),
+            (Some("2026-11-23T06:00:00Z"), peak),
+            (Some("2026-11-23T10:00:00Z"), discount),
+            (Some("2026-11-22T02:00:00Z"), discount),
+            (Some("2026-10-01T02:00:00Z"), discount),
+        ] {
+            let record = serde_json::from_value(json!({
+                "provider": "dsh", "conversationID": "demo", "eventID": "request",
+                "model": "deepseek-flash", "timestamp": timestamp,
+                "tokens": {"input": 1_000_000, "output": 1_000_000, "cachedInput": 500_000}
+            }))
+            .unwrap();
+            assert_eq!(
+                pricing.estimate(&record, true),
+                Some(expected),
+                "{timestamp:?}"
+            );
+        }
     }
 }

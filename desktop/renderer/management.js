@@ -1,4 +1,4 @@
-import { providerMark, sectionLabels } from './analytics.js'
+import { providerMark, sectionLabels, sectionWidthChoices } from './analytics.js'
 import { button, checkbox, element as e, empty, formRow, heading, input, number, panel, picker, quotaWindows, reorderList, timeLabel } from './dom.js'
 
 const layouts = {
@@ -456,7 +456,7 @@ function pollingPanel(ctx) {
 function appearancePanel(ctx) {
   const t = ctx.t
   const theme = [['system', t('Follow system', '跟随系统')], ['light', t('Light', '浅色')], ['dark', t('Dark', '深色')]]
-  const material = [['standard', t('Standard', '标准')], ['glass', t('Glass', '毛玻璃')]]
+  const material = [['standard', t('Standard', '标准')], ['glass', t('Glass', '毛玻璃')], ['clearGlass', t('Clear Glass', '更透明的玻璃')]]
   const p = ctx.settings
   return panel(t('Appearance', '外观'),
     selectRow(t('Language', '语言'), p.language || 'english', [['english', 'English'], ['simplifiedChinese', '简体中文'], ['system', t('Follow system', '跟随系统')]], preference(ctx, 'language')),
@@ -470,7 +470,7 @@ function appearancePanel(ctx) {
       [['light', t('Ceramic (Light)', '陶瓷玻璃（浅色）')], ['dark', t('Liquid Glass (Dark)', '液态玻璃（深色）')]], preference(ctx, 'appIcon')),
     toggleRow(t('Show system tray icon', '显示系统托盘图标'), p.showMenuBar !== false, preference(ctx, 'showMenuBar')),
     toggleRow(t('Show in the taskbar', '在任务栏显示'), p.showDock !== false, preference(ctx, 'showDock')),
-    selectRow(t('Activity calendar span', '活动日历范围'), p.calendarMonths || 5,
+    selectRow(t('Overview calendar span', '概览活动日历范围'), p.calendarMonths || 5,
       Array.from({ length: 10 }, (_, index) => [String(index + 3), t((index + 3) + ' months', (index + 3) + ' 个月')]),
       value => ctx.perform(() => ctx.patch({ calendarMonths: Number(value) }))))
 }
@@ -501,11 +501,17 @@ function layoutPanel(ctx) {
       if (visible) hidden.delete(id); else hidden.add(id)
       edit({ hiddenSections: [...hidden] })
     }), labels[id] || id),
+    picker(t('Width of ' + labels[id], labels[id] + '宽度'), layout.sectionWidths?.[id] || 'automatic',
+      sectionWidthChoices(t), width => edit({ sectionWidths: { [id]: width === 'automatic' ? null : width } })),
     e('button', { class: 'button quiet icon-only', draggable: true, 'data-drag': 'true', 'aria-label': t('Drag to reorder', '拖动以排序') }, '≡'))))
   reorderList(rows, sectionOrder => edit({ sectionOrder }))
   return panel(t('Dashboard layout', '仪表盘布局'),
     toggleRow(t('Use custom dashboard layout', '使用自定义布局'), options.enabled === true,
       value => ctx.perform(() => ctx.patch({ dashboardOptions: { enabled: value } }))),
+    toggleRow(t('Fit activity calendar to window', '活动日历随窗口调整'), ctx.ui.adaptiveActivity !== false, value => {
+      ctx.update({ ui: { adaptiveActivity: value } }, true)
+      ctx.reload().catch(ctx.error)
+    }),
     selectRow(t('Dashboard', '仪表盘'), scope, [['overall', t('All CLIs', '全部 CLI')], ['provider', t('Individual CLI', '单个 CLI')]],
       value => ctx.update({ ui: { layoutScope: value } }, true)),
     selectRow(t('Density', '密度'), layout.density || 'comfortable',
@@ -522,27 +528,41 @@ function trayPanel(ctx) {
   const providers = ctx.data.providers || []
   const ids = providers.map(provider => provider.id)
   const visible = new Set(menu.visibleProviders || ids)
+  const statusEnabled = (menu.showStatusQuota ?? menu.showPlanQuota) !== false
+  const label = menu.label === 'quota' && !statusEnabled ? 'iconOnly' : menu.label || 'quota'
+  const checked = new Set(menu.statusQuotaProviders ?? ctx.data.statusQuotaProviderIDs ?? [])
   return panel(t('System tray', '系统托盘'),
     toggleRow(t('Show plan quotas', '显示套餐配额'), menu.showPlanQuota !== false, menuPreference(ctx, 'showPlanQuota')),
     toggleRow(t('Show live CLI output speed', '显示 CLI 实时输出速度'), menu.showLiveSpeed === true, menuPreference(ctx, 'showLiveSpeed')),
     selectRow(t('Preferred quota window', '优先显示的配额周期'), menu.quotaWindowPreference || 'fiveHour',
       [['fiveHour', t('5 hours', '5 小时')], ['other', t('Other periods', '其他周期')]], menuPreference(ctx, 'quotaWindowPreference')),
-    toggleRow(t('Show multiple account names', '显示多个账户名'), menu.showMultipleAccountLabels === true, menuPreference(ctx, 'showMultipleAccountLabels')),
-    selectRow(t('Tray tooltip', '托盘提示'), menu.label || 'quota', [
+    selectRow(t('Tray tooltip', '托盘提示'), label, [
       ['iconOnly', t('Icon only', '仅图标')], ['tokensToday', t('Tokens today', '今日 Token')],
       ['spendToday', t('Cost today', '今日费用')], ['spendTotal', t('All-time cost', '累计费用')], ['quota', t('Quota', '配额')]
-    ], menuPreference(ctx, 'label')),
+    ], value => ctx.perform(() => ctx.patch({ menuBarOptions: value === 'quota' ? { label: value, showStatusQuota: true } : { label: value } }))),
+    selectRow(t('Tooltip text layout', '托盘提示文字布局'), menu.textLayout || 'single',
+      [['single', t('Single line', '单行')], ['double', t('Two lines', '双行')]], menuPreference(ctx, 'textLayout')),
+    label === 'quota' ? e('div', {},
+      heading(t('Quotas in the tray tooltip', '托盘提示中显示的配额')),
+      providers.filter(p => p.supportsQuota).map(p => toggleRow(p.statusQuotaName || p.id, checked.has(p.id), included => {
+        if (included) checked.add(p.id); else checked.delete(p.id)
+        menuPreference(ctx, 'statusQuotaProviders')([...checked])
+      }))) : null,
     selectRow(t('Quota layout', '配额布局'), menu.density || 'compact', [['compact', t('Compact', '精简')], ['detailed', t('Detailed', '详细')]], menuPreference(ctx, 'density')),
     selectRow(t('Quota sort', '配额排序'), menu.order || 'configured', [['configured', t('Custom', '自定义')], ['mostUsed', t('Most used', '已用最多')],
       ['nearestReset', t('Next reset', '最早重置')], ['name', t('Name', '名称')]], menuPreference(ctx, 'order')),
     ...[['cards', t('Summary cards', '用量卡片')], ['heatmap', t('Activity calendar', '活动日历')], ['trend', t('Token trend', '用量趋势')],
       ['models', t('Top models', '模型排行')]].map(([id, label]) =>
       toggleRow(label, sections[id] !== false, value => menuPreference(ctx, 'tokenDisplay')({ [id]: value }))),
+    selectRow(t('Tray calendar span', '托盘活动日历范围'), ctx.settings.menuCalendarMonths ?? ctx.settings.calendarMonths ?? 5,
+      Array.from({ length: 10 }, (_, i) => [i + 3, t(`${i + 3} months`, `${i + 3} 个月`)]),
+      value => ctx.perform(() => ctx.patch({ menuCalendarMonths: Number(value) }))),
     e('details', {}, e('summary', {}, t('Tracked providers', '托盘显示的服务商')),
       providers.filter(p => p.supportsQuota).map(p => toggleRow(p.name, visible.has(p.id), included => {
         if (included) visible.add(p.id); else visible.delete(p.id)
         menuPreference(ctx, 'visibleProviders')([...visible])
       }))))
+
 }
 
 function maintenance(ctx) {
@@ -592,11 +612,43 @@ function settingsPage(ctx) {
     ['polling', t('Polling', '检测频率'), () => [liveSpeedPreferences(ctx), pollingPanel(ctx)]],
     ['tray', t('Tray', '托盘'), () => [trayPanel(ctx)]]
   ]
+  const search = input(t('Search settings', '搜索设置'), '', 'search')
+  search.placeholder = t('Search settings', '搜索设置')
+  const results = e('div', { class: 'stack settings-search-results' })
+  const grid = e('div', { class: 'settings-grid' }, (sections.find(([id]) => id === current) || sections[0])[2]())
+  const indexed = [
+    ['general', t('Appearance', '外观'), t('language theme material glass icon calendar months', '语言 主题 材质 玻璃 图标 活动日历 月份')],
+    ['general', t('Terminal and data', '终端和数据'), t('import export installation files', '导入 导出 安装 文件')],
+    ['general', t('App updates', '应用更新'), t('GitHub release automatic download', '发布 版本 自动 下载')],
+    ['general', t('Account controls', '账户设置'), t('login Claude account switching', '登录 账号 切换')],
+    ['layout', t('Dashboard layout', '仪表盘布局'), t('overview sections columns activity calendar fit', '概览 排版 模块 栏数 活动日历')],
+    ['polling', t('Live CLI output updates', 'CLI 实时输出更新'), t('output token speed interval', 'Token 输出速度 测速 检测频率')],
+    ['polling', t('Polling intervals', '检测频率'), t('usage quota refresh SSH remote host', '用量 配额 刷新 远程 主机')],
+    ['tray', t('System tray', '系统托盘'), t('menu bar plans tokens quota speed sorting calendar', '菜单栏 套餐 配额 Token 速度 排序 日历')],
+  ]
+  const jump = (id, label) => {
+    ctx.update({ ui: { settingsSection: id } }, true)
+    requestAnimationFrame(() => {
+      const target = [...document.querySelectorAll('.settings-grid h2')].find(node => node.textContent === label)
+      if (!target) return
+      target.tabIndex = -1
+      target.focus({ preventScroll: true })
+      target.scrollIntoView({ block: 'start' })
+    })
+  }
+  search.addEventListener('input', () => {
+    const query = search.value.trim().toLocaleLowerCase(ctx.language)
+    const matched = query ? indexed.filter(([, label, terms]) =>
+      query.split(/\s+/).every(word => (label + ' ' + terms).toLocaleLowerCase(ctx.language).includes(word))) : []
+    results.replaceChildren(...matched.map(([id, label]) => button(label, () => jump(id, label), 'quiet')))
+    if (query && !matched.length) results.append(empty(t('No settings match.', '没有匹配的设置。')))
+  })
   return [
     heading(t('Settings', '设置'), t('Configure collection, layout and appearance.', '管理数据采集、布局和外观。')),
+    search, results,
     e('div', { class: 'segmented' }, sections.map(([id, name]) => button(name,
       () => ctx.update({ ui: { settingsSection: id } }, true), '', { 'aria-pressed': id === current ? 'true' : 'false' }))),
-    e('div', { class: 'settings-grid' }, (sections.find(([id]) => id === current) || sections[0])[2]())
+    grid
   ]
 }
 

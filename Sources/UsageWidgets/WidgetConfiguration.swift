@@ -121,10 +121,10 @@ struct WidgetHosts: EntityQuery {
 }
 
 enum WidgetMaterial: String, AppEnum {
-    case app, standard, glass
+    case app, standard, glass, clearGlass
     static let typeDisplayRepresentation: TypeDisplayRepresentation = "Material"
     static let caseDisplayRepresentations: [Self: DisplayRepresentation] = [
-        .app: "Use widget default material", .standard: "Standard", .glass: "Liquid Glass",
+        .app: "Use widget default material", .standard: "Standard", .glass: "Liquid Glass", .clearGlass: "Clear Glass",
     ]
 }
 
@@ -147,6 +147,17 @@ struct UsageConfiguration: WidgetOptions {
     @Parameter(title: "Accent", default: .blue) var accent: WidgetAccent
     @Parameter(title: "Theme", default: .system) var appearance: WidgetAppearance
     @Parameter(title: "Material", default: .app) var material: WidgetMaterial
+
+    static var parameterSummary: some ParameterSummary {
+        Summary {
+            \.$period
+            \.$provider
+            \.$host
+            \.$appearance
+            \.$material
+            \.$accent
+        }
+    }
 }
 
 struct ActivityConfiguration: WidgetOptions {
@@ -176,6 +187,18 @@ struct QuotaConfiguration: WidgetOptions {
 
     var period: WidgetPeriod { .week }
     @Parameter(title: "Quota layout", default: .automatic) var quotaLayout: QuotaWidgetLayout
+    @Parameter(title: "CLI") var provider: WidgetProviderEntity?
+    @Parameter(title: "Host") var host: WidgetHostEntity?
+    @Parameter(title: "Accent", default: .blue) var accent: WidgetAccent
+    @Parameter(title: "Theme", default: .system) var appearance: WidgetAppearance
+    @Parameter(title: "Material", default: .app) var material: WidgetMaterial
+}
+
+struct OutputSpeedConfiguration: WidgetOptions {
+    static let title: LocalizedStringResource = "Output token speed"
+    static let description: IntentDescription = "Choose the CLI, host, and appearance for output speed."
+
+    var period: WidgetPeriod { .today }
     @Parameter(title: "CLI") var provider: WidgetProviderEntity?
     @Parameter(title: "Host") var host: WidgetHostEntity?
     @Parameter(title: "Accent", default: .blue) var accent: WidgetAccent

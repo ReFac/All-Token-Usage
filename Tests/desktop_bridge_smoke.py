@@ -155,10 +155,21 @@ def check_quota_priority(root):
         hosted = [{"provider": "codex", "label": label, "quotaEnabled": True, "isSelected": i == 0,
                    "origin": "remote:a", "status": desktop.desktop_quota(status, settings)} for i, (label, status)
                   in enumerate([("Work", limits), ("Side", {"windows": [week]})])]
-        assert bridge.tray_label(settings, {}, {}, [], hosted) == f"Work {expected[0]}% · Side 91%"
+        status_quotas = bridge.status_quotas(settings, {}, [], hosted)
+        assert bridge.tray_label(settings, {}, status_quotas) == f"Codex {expected[0]}%"
     assert not desktop.portable_accounts.is_five_hour_window({**short, "durationMinutes": 10080})
     assert not desktop.portable_accounts.is_five_hour_window({"name": "15h"})
     assert desktop.portable_accounts.is_five_hour_window({"name": "Model · 300-minute limit"})
+    agy = {"provider": "antigravity", "windows": [{**short, "usedPercent": 18.3}]}
+    store.mutate("observations.json", {}, lambda state: state["accounts"].update(antigravity=agy))
+    bridge.dispatch("settings", {"patch": {"menuBarOptions": {
+        "visibleProviders": ["codex"], "statusQuotaProviders": ["codex", "antigravity"]}}})
+    assert desktop.DesktopBridge(store).dispatch("trayStatus", {})["trayLabel"] == "Codex 91% · agy 18.3%"
+    bridge.dispatch("settings", {"patch": {"menuBarOptions": {"statusQuotaProviders": ["antigravity"]}}})
+    assert bridge.dispatch("trayStatus", {})["trayLabel"] == "agy 18.3%"
+    bridge.dispatch("settings", {"patch": {"menuBarOptions": {"statusQuotaProviders": []}}})
+    assert desktop.DesktopBridge(store).dispatch("trayStatus", {})["trayLabel"] is None
+    assert store.settings()["menuBarOptions"]["visibleProviders"] == ["codex"]
 
 
 def run():
@@ -193,6 +204,13 @@ def run():
             assert repeated["summary"] == result["summary"]
             slim = bridge.dispatch("snapshot", {"content": "management", "hostViews": True})
             assert slim["sources"] and slim["hosts"] == result["hosts"] and "summary" not in slim
+        bridge.dispatch("settings", {"patch": {"calendarMonths": 10}})
+        overview_days = len(bridge.dispatch("snapshot", {"period": "all"})["activity"])
+        tray_days = len(bridge.dispatch("tray", {})["activity"])
+        assert overview_days >= 300 and 140 <= tray_days <= 160
+        bridge.dispatch("settings", {"patch": {"menuCalendarMonths": 3}})
+        assert len(bridge.dispatch("snapshot", {"period": "all"})["activity"]) == overview_days
+        assert 89 <= len(bridge.dispatch("tray", {})["activity"]) <= 93
         revision = bridge.revision("usage.json")
         assert usage.merge(store, [first]) == 0 and bridge.revision("usage.json") == revision
         assert bridge.dispatch("snapshot", {"origin": "remote:local"})["summary"]["total"]["sum"] == 120
@@ -238,13 +256,20 @@ def run():
             "menuBarOptions": {"label": "tokensToday", "showPlanQuota": False},
             "polling": {"codex": {"usageSeconds": '4"30', "quotaSeconds": None}},
             "dashboardFilters": {"window": "month", "origin": "remote:local"},
-            "dashboardOptions": {"enabled": True, "overall": {"density": "compact"}},
+            "dashboardOptions": {"enabled": True, "overall": {"density": "compact",
+                "sectionWidths": {"usageSummary": "half", "dailyActivity": "full"}}},
             "providerOrder": ["cursor", "codex"],
         }})
         assert result["settings"]["appIcon"] == "light"
         assert edit["appIcon"] == desktop.DesktopBridge(store).dispatch("settings", {})["appIcon"] == "dark"
         assert edit["polling"]["codex"] == {"usageSeconds": 270, "quotaSeconds": None}
         assert edit["menuBarOptions"]["density"] == "compact"
+        widths = bridge.dispatch("settings", {"patch": {"dashboardOptions": {
+            "overall": {"sectionWidths": {"dailyActivity": None}}, "provider": {"sectionWidths": {"usageSummary": "full"}}
+        }}})["dashboardOptions"]
+        assert widths["overall"]["sectionWidths"] == {"usageSummary": "half"}
+        assert widths["provider"]["sectionWidths"] == {"usageSummary": "full"}
+        assert widths["overall"]["density"] == "compact"
         assert store.settings()["dashboardFilters"]["origin"] == "remote:local"
         snapshot = bridge.dispatch("snapshot", {})
         assert snapshot["providers"][0]["id"] == "cursor"

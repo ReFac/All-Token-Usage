@@ -87,7 +87,7 @@ public struct AppUpdate: Codable, Sendable {
 }
 
 public enum UpdateFeed {
-    public static let version = "1.6.8"
+    public static let version = "1.7.0"
 
     public static func check(_ url: URL) async throws -> AppUpdate? {
         guard url.isHTTPS else { throw UsageError.operation("The update feed must use HTTPS.") }

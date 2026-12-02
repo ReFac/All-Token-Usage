@@ -10,7 +10,7 @@
 
 ### 跨所有 CLI 与主机，清晰追踪 AI Token 用量、API 估算费用与账户配额
 
-本地优先的桌面看板、菜单栏监视器、**5 款 macOS 原生桌面小组件**，以及与桌面端共享数据的终端 / SSH 采集器 —— 开箱覆盖 **51 项 AI 编程工具与套餐目录**，支持 macOS、Windows 与 Ubuntu。
+本地优先的桌面看板、菜单栏监视器、**6 款 macOS 原生桌面小组件**，以及与桌面端共享数据的终端 / SSH 采集器 —— 开箱覆盖 **51 项 AI 编程工具与套餐目录**，支持 macOS、Windows 与 Ubuntu。
 
 </div>
 
@@ -25,7 +25,7 @@
 
 | 版本 | 平台与要求 | 下载 | 安装说明 |
 |---|---|---|---|
-| **macOS 完整版** | macOS 26+，Apple Silicon，含菜单栏与 5 款桌面小组件 | [下载 Mac 应用](https://github.com/ReFac/All-Token-Usage/releases/latest/download/All-Token-Usage-macOS-arm64.zip) | [Mac 应用安装步骤](#macos-完整版) |
+| **macOS 完整版** | macOS 26+，Apple Silicon，含菜单栏与 6 款桌面小组件 | [下载 Mac 应用](https://github.com/ReFac/All-Token-Usage/releases/latest/download/All-Token-Usage-macOS-arm64.zip) | [Mac 应用安装步骤](#macos-完整版) |
 | **Windows 桌面版** | Windows x64（Intel 或 AMD） | [下载 EXE](https://github.com/ReFac/All-Token-Usage/releases/latest/download/All-Token-Usage-windows-x64.exe) | [Windows 安装说明](desktop/README.zh-CN.md#安装) |
 | **Ubuntu 桌面版** | Ubuntu 24.04+ x64（Intel 或 AMD） | [下载 DEB](https://github.com/ReFac/All-Token-Usage/releases/latest/download/All-Token-Usage-ubuntu-x64.deb) · [AppImage](https://github.com/ReFac/All-Token-Usage/releases/latest/download/All-Token-Usage-ubuntu-x64.AppImage) | [Ubuntu 安装说明](desktop/README.zh-CN.md#安装) |
 | **macOS 原生终端版** | macOS 26+，Apple Silicon | [下载 Mac CLI](https://github.com/ReFac/All-Token-Usage/releases/latest/download/All-Token-Usage-terminal-macOS-arm64.zip) | [终端安装步骤](#macos-原生终端版) |
@@ -57,7 +57,7 @@ ditto ./RemoteAgent ~/.local/bin/RemoteAgent
 
 ### 便携终端与 SSH 版
 
-在 Linux 或 Windows 上，从 Release 下载对应系统和架构的终端版。合集 `All-Token-Usage-server.zip` 包含同样的二进制文件。独立采集器需要 Python 3.9 及以上版本。读取 Codex 压缩归档需 Python 3.14 或 `zstd` 命令。
+在 Linux 或 Windows 上，从 Release 下载 `All-Token-Usage-server.zip`。安装脚本会根据本机平台和架构选择 Rust 终端程序。独立采集器需要 Python 3.9 及以上版本。读取 Codex 压缩归档需 Python 3.14 或 `zstd` 命令。
 
 - **Linux**：运行 `./install.sh`
 - **Windows（PowerShell）**：运行 `.\install.ps1`
@@ -86,8 +86,8 @@ token-usage speed --cached --days 7
 ## ✨ 核心特性
 
 - 🔌 **开箱覆盖 51 项工具与套餐目录** —— 包含 50 个本机用量数据源与 MiniMax 套餐配额，支持自动探测、完整目录搜索、隐藏/恢复以及自定义路径覆盖
-- 🖥️ **跨平台桌面端与终端** —— macOS 26+ 原生 SwiftUI 应用与 5 款 WidgetKit 桌面小组件、Windows / Ubuntu 24.04+ 统一 Electron 桌面端，以及共享数据的 `token-usage` 终端命令
-- 🎨 **独立外观主题与材质** —— 主窗口、菜单栏和 macOS 小组件可各自选择跟随系统、浅色或深色主题（深色采用 VS Code Dark Modern 配色），并独立切换标准材质或液态玻璃（Liquid Glass）
+- 🖥️ **跨平台桌面端与终端** —— macOS 26+ 原生 SwiftUI 应用与 6 款 WidgetKit 桌面小组件、Windows / Ubuntu 24.04+ 统一 Electron 桌面端，以及共享数据的 `token-usage` 终端命令
+- 🎨 **独立外观主题与材质** —— 主窗口、菜单栏、悬浮侧栏和 macOS 小组件可各自选择跟随系统、浅色或深色主题（深色采用 VS Code Dark Modern 配色），并独立切换标准材质、液态玻璃或更透明的液态玻璃
 - 📊 **多维图表与子代理归因** —— 支持按天 / 按小时柱状图（可单独开关输入、输出、缓存、推理系列）、3–12 个月活动日历、项目全历史对话，并在主对话下归集产生用量的子代理与协调器
 - 📐 **可自定义概览布局** —— 总体概览与单个 CLI 页面均支持自定义显示、隐藏、模块排序与栏数间距
 - 📈 **实时账户配额与编程套餐** —— 追踪 **12 家配额提供商** 的限额与重置时间，支持优先展示 5 小时或长周期窗口、逐 CLI 独立轮询间隔（0.25–1,440 分钟）、多套账号配置切换（`account run`）及 Codex 重置卡兑换
@@ -136,7 +136,7 @@ flowchart LR
     R["远程 SSH 主机<br/>读取 OpenSSH 配置发现"] -->|SSH 采集器| B
     P["8 家官方定价页<br/>本地缓存 USD 费率"] --> B
     B --> C[("共享本地存储<br/>历史用量 · 设置 · 价格")]
-    C --> D["macOS 桌面端与菜单栏<br/>5 款 WidgetKit 小组件"]
+    C --> D["macOS 桌面端与菜单栏<br/>6 款 WidgetKit 小组件"]
     C --> E["Windows & Ubuntu<br/>Electron 桌面端"]
     C --> F["终端命令<br/>token-usage"]
 ```
@@ -151,14 +151,16 @@ flowchart LR
 ## 🖥️ 桌面端、菜单栏、小组件与账户
 
 <details>
-<summary><b>菜单栏与 5 款 macOS 原生桌面小组件</b></summary>
+<summary><b>菜单栏与 6 款 macOS 原生桌面小组件</b></summary>
 
 <br/>
 
 - **套餐与用量切换**：菜单栏顶部可切换 **套餐**（已跟踪账户的额度进度与重置时间）与 **用量**（可自定义的统计卡片、3–12 个月活动日历、趋势曲线与模型占比）。
 - **状态栏文字**：可在菜单栏图标旁显示今日或累计估算费用。
 - **自定义排序**：支持拖拽排序——菜单栏拥有独立排序，「数据源」与「概览」共用另一套排序。
-- **5 款 WidgetKit 小组件**：在 Mac 桌面右键选择 **编辑小组件 → All Token Usage**，可添加 **Token 总量**、**活动日历**、**用量概览**、**模型排行** 与 **账户配额**。右键已添加的小组件可单独更改主机、周期、主题及标准 / 液态玻璃材质。
+- **菜单栏自定义**：可逐个勾选显示 CLI 命令名和配额百分比，选用单行或双行。菜单栏和概览的活动日历月份可分别设置。
+- **悬浮侧栏（macOS）**：可在**设置 → 侧栏**独立开启，并逐项选择配额、用量、估算成本、运行中的对话和实时输出速度。
+- **6 款 WidgetKit 小组件**：在 Mac 桌面右键选择 **编辑小组件 → All Token Usage**，可添加 **Token 总量**、**活动日历**、**用量概览**、**模型排行**、**账户配额**和**输出 Token 速度**。右键已添加的小组件可单独更改筛选条件、主题及材质。
 
 </details>
 
@@ -197,7 +199,7 @@ flowchart LR
 | **不存储正文与代码** | 本地历史仅保存 Token 计数、时间戳、模型名与关联元数据，不保留提示词、模型回复与代码正文。 |
 | **凭据隔离存放** | API 密钥与可选控制台 Cookie 存储在私有本地目录，不包含在用量导出文件或 SSH 传输包内。 |
 | **无需云端账号** | 所有采集、定价计算与多机聚合均在你的本地设备和自有 SSH 主机上完成。 |
-| **Ed25519 签名校验** | 桌面端与终端更新器在替换应用或二进制文件前，均会使用内置公钥校验 `.sig` 签名。 |
+| **Ed25519 签名校验** | 桌面端与终端更新器在替换应用或二进制文件前，均会使用内置公钥校验 `update.json` 中的签名。 |
 
 ---
 
@@ -323,7 +325,7 @@ python3 Tests/desktop_bridge_smoke.py
 
 <br/>
 
-在临时签名构建的测试中，系统已注册小组件扩展，但五种布局在桌面图库中的可见性尚未在所有设备上得到验证。如果图库中未列出扩展，需使用 Developer ID 签名的构建进行验证（详见 [docs/release-signing.md](docs/release-signing.md)）。
+在临时签名构建的测试中，系统已注册小组件扩展，但六种布局在桌面图库中的可见性尚未在所有设备上得到验证。如果图库中未列出扩展，需使用 Developer ID 签名的构建进行验证（详见 [docs/release-signing.md](docs/release-signing.md)）。
 
 </details>
 

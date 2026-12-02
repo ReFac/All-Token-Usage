@@ -32,7 +32,7 @@ public struct MenuTokenAnalytics: Sendable {
         let week = UsageTimeGrouping.recentDayStart(dayCount: 7, through: day, calendar: calendar)
         let month = UsageTimeGrouping.recentDayStart(dayCount: 30, through: day, calendar: calendar)
         let calendarStart = UsageTimeGrouping.activityCalendarStart(
-            months: snapshot.settings.activityCalendarMonths, through: day, calendar: calendar
+            months: snapshot.settings.menuActivityCalendarMonths, through: day, calendar: calendar
         )
         let nextDay = calendar.date(byAdding: .day, value: 1, to: day) ?? now
         let timeGrouping = UsageTimeGrouping(timestamps: [], end: now, calendar: calendar)

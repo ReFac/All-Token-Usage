@@ -9,6 +9,10 @@ struct QuotaPresentation {
         measure.fraction(for: window).formatted(.percent.precision(.fractionLength(0...1)).locale(language.locale))
     }
 
+    func statusLabel(_ provider: Provider, window: QuotaWindow) -> String {
+        SourceCatalog.statusQuotaName(for: provider) + " " + percentage(window, measure: .used)
+    }
+
     func remaining(_ window: QuotaWindow, includeLimit: Bool = false) -> String {
         if let value = window.remainingAmount {
             let amount = formatAmount(value, unit: window.unit)

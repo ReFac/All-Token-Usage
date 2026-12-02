@@ -11,9 +11,10 @@ struct UsageWidgetView: View {
     @Environment(\.locale) private var locale
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     private var usesGlass: Bool {
-        renderingMode == .fullColor && !reduceTransparency &&
-            (entry.material == .glass || (entry.material == .app && entry.data?.glass == true))
+        !reduceTransparency &&
+            (entry.material == .glass || entry.material == .clearGlass || (entry.material == .app && entry.data?.glass == true))
     }
+    private var clearGlass: Bool { entry.material == .clearGlass || (entry.material == .app && entry.data?.clearGlass == true) }
     private var l: WidgetLanguage { WidgetLanguage(locale: entry.data?.language.map(Locale.init(identifier:)) ?? locale) }
     private var surfaceScheme: ColorScheme {
         // WidgetKit manages the presentation in accented and vibrant modes.
@@ -41,14 +42,19 @@ struct UsageWidgetView: View {
             case .models: models(data)
             case .quota:
                 WidgetQuotaView(accounts: data.accounts, entry: entry, language: l, palette: palette, narrow: compact, large: expanded)
+            case .speed: outputSpeed
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .foregroundStyle(renderingMode == .fullColor ? palette.foreground : Color.primary)
         .containerBackground(for: .widget) {
-            if usesGlass {
+            if usesGlass && renderingMode == .fullColor {
                 let tint = palette.dark ? Color.black.opacity(0.34) : Color.white.opacity(0.48)
-                Color.clear.glassEffect(.regular.tint(tint), in: .rect(cornerRadius: 20))
+                Rectangle().fill(clearGlass ? .ultraThinMaterial : .thinMaterial)
+                    .overlay { tint.opacity(clearGlass ? 0.22 : 0.75) }
+                    .glassEffect(clearGlass ? .clear : .regular.tint(tint), in: .rect(cornerRadius: 20))
+            } else if usesGlass {
+                palette.background.opacity(clearGlass ? 0.22 : 0.58)
             } else {
                 palette.background
             }
@@ -64,8 +70,9 @@ struct UsageWidgetView: View {
         case .overview: (l.text("Usage overview", "用量概览"), "chart.bar.xaxis")
         case .models: (l.text("Top models", "模型排行"), "chart.bar.doc.horizontal")
         case .quota: (l.text("Plan quota", "套餐配额"), "gauge.with.dots.needle.50percent")
+        case .speed: (l.text("Output token speed", "输出 Token 速度"), "speedometer")
         }
-        let scope = entry.host.id == WidgetHostEntity.local.id ? nil : entry.host.title(l)
+        let scope = entry.host.title(l)
         return HStack(spacing: 5) {
             Image(systemName: parts.1)
                 .foregroundStyle(palette.accent)
@@ -74,18 +81,42 @@ struct UsageWidgetView: View {
             Text(parts.0).fontWeight(.semibold).lineLimit(1).layoutPriority(1)
             if layout == .quota {
                 Spacer(minLength: 2)
-                if !compact, let scope {
+                if !compact {
                     Text(scope).foregroundStyle(palette.secondary).lineLimit(1).truncationMode(.middle)
                 }
                 Text(l.text("Used", "已用")).foregroundStyle(palette.secondary).fixedSize()
-            } else if !compact || scope != nil {
+            } else {
                 Spacer(minLength: 2)
-                let details = [compact ? nil : providerTitle, scope].compactMap { $0 }.joined(separator: " · ")
+                let details = compact || entry.provider == nil ? scope : providerTitle + " · " + scope
                 Text(details).foregroundStyle(palette.secondary).lineLimit(1)
             }
         }
         .font(.system(size: compact ? 12 : 13, weight: .medium))
         .accessibilityAddTraits(.isHeader)
+    }
+
+    private var outputSpeed: some View {
+        let value = entry.isPlaceholder ? 42.8 : entry.speed?.rate(provider: entry.provider, host: entry.host.id, at: entry.date)
+        return VStack(alignment: .leading, spacing: 3) {
+            Spacer(minLength: 0)
+            if let value {
+                Text(value.formatted(.number.precision(.fractionLength(1)).locale(l.locale)))
+                    .font(.system(size: compact ? 29 : 34, weight: .semibold, design: .rounded))
+                    .monospacedDigit().lineLimit(1).minimumScaleFactor(0.6)
+                Text(l.text("tokens/s", "Token/秒")).font(.caption).foregroundStyle(palette.secondary)
+            } else {
+                Text(l.text("No recent output", "暂无近期输出"))
+                    .font(.subheadline.weight(.medium)).foregroundStyle(palette.secondary)
+            }
+            Spacer(minLength: 0)
+            if value != nil, let speed = entry.speed {
+                HStack(spacing: 4) {
+                    Text(l.text("Sampled at", "采样时间"))
+                    Text(speed.sampledAt, style: .time).monospacedDigit()
+                }
+                .font(.caption2).foregroundStyle(palette.secondary)
+            }
+        }
     }
 
     private func totals(_ data: WidgetDataView) -> some View {

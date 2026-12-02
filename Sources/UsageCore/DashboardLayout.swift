@@ -10,6 +10,13 @@ public enum DashboardSectionID: String, Codable, Identifiable, Sendable {
 
     public var id: String { rawValue }
 
+    public var defaultWidth: DashboardSectionWidth {
+        switch self {
+        case .dailyActivity, .tokenDistribution, .byModel, .byProject, .recentConversations: .half
+        default: .full
+        }
+    }
+
     static func defaults(in scope: DashboardLayoutScope) -> [Self] {
         switch scope {
         case .overall:
@@ -34,13 +41,28 @@ public enum DashboardLayoutColumns: String, CaseIterable, Codable, Identifiable,
     public var id: String { rawValue }
 }
 
+public enum DashboardSectionWidth: String, CaseIterable, Codable, Sendable {
+    case half, full
+}
+
 public struct DashboardLayoutPreferences: Codable, Equatable, Sendable {
     public var sectionOrder: [DashboardSectionID] = []
     public var hiddenSections: [DashboardSectionID] = []
     public var density: DashboardLayoutDensity = .comfortable
     public var columns: DashboardLayoutColumns = .automatic
+    private var sectionWidths: [String: DashboardSectionWidth]?
 
     public init() {}
+
+    public func width(for section: DashboardSectionID) -> DashboardSectionWidth? {
+        sectionWidths?[section.rawValue]
+    }
+
+    public mutating func setWidth(_ width: DashboardSectionWidth?, for section: DashboardSectionID) {
+        var widths = sectionWidths ?? [:]
+        widths[section.rawValue] = width
+        sectionWidths = widths.isEmpty ? nil : widths
+    }
 
     public func orderedSections(in scope: DashboardLayoutScope) -> [DashboardSectionID] {
         let defaults = DashboardSectionID.defaults(in: scope)

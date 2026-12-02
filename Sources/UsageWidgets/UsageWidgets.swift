@@ -8,7 +8,7 @@ enum WidgetSnapshotReader {
 }
 
 struct UsageWidgetEntry: TimelineEntry {
-    let date: Date
+    var date: Date
     let period: WidgetPeriod
     let provider: String?
     let host: WidgetHostEntity
@@ -18,6 +18,7 @@ struct UsageWidgetEntry: TimelineEntry {
     let isPlaceholder: Bool
     var material: WidgetMaterial = .app
     var quotaLayout: QuotaWidgetLayout = .automatic
+    var speed: WidgetSpeedSnapshot?
 }
 
 struct UsageTimelineProvider<Options: WidgetOptions>: AppIntentTimelineProvider {
@@ -28,11 +29,22 @@ struct UsageTimelineProvider<Options: WidgetOptions>: AppIntentTimelineProvider 
     }
 
     func snapshot(for configuration: Options, in context: Context) async -> UsageWidgetEntry {
-        entry(configuration, data: context.isPreview ? nil : WidgetSnapshotReader.read(), placeholder: context.isPreview)
+        let data = WidgetSnapshotReader.read()
+        return entry(configuration, data: data, placeholder: data == nil && context.isPreview)
     }
 
     func timeline(for configuration: Options, in context: Context) async -> Timeline<UsageWidgetEntry> {
         let value = entry(configuration, data: WidgetSnapshotReader.read(), placeholder: false)
+        if Options.self == OutputSpeedConfiguration.self {
+            let next = value.date.addingTimeInterval(WidgetSpeedSnapshot.refreshInterval)
+            if let speed = value.speed, speed.expiresAt > value.date {
+                var expired = value
+                expired.date = speed.expiresAt
+                expired.speed = nil
+                return Timeline(entries: [value, expired], policy: .after(next))
+            }
+            return Timeline(entries: [value], policy: .after(next))
+        }
         let nextDay = Calendar.current.nextDate(after: value.date, matching: DateComponents(hour: 0), matchingPolicy: .nextTime)
         var nextRefresh = nextDay ?? value.date.addingTimeInterval(3_600)
         if Options.self == QuotaConfiguration.self {
@@ -44,9 +56,11 @@ struct UsageTimelineProvider<Options: WidgetOptions>: AppIntentTimelineProvider 
     }
 
     private func entry(_ config: Options, data: UsageWidgetSnapshot?, placeholder: Bool) -> UsageWidgetEntry {
-        UsageWidgetEntry(date: Date(), period: config.period, provider: config.provider?.providerID, host: config.host ?? .local, accent: config.accent,
-                         appearance: config.appearance, data: data, isPlaceholder: placeholder, material: config.material,
-                         quotaLayout: (config as? QuotaConfiguration)?.quotaLayout ?? .automatic)
+        let speed = !placeholder && Options.self == OutputSpeedConfiguration.self
+            ? try? WidgetSpeedSnapshot.load(from: UsageWidgetSnapshot.storageDirectory()) : nil
+        return UsageWidgetEntry(date: Date(), period: config.period, provider: config.provider?.providerID, host: config.host ?? .local,
+                                accent: config.accent, appearance: config.appearance, data: data, isPlaceholder: placeholder, material: config.material,
+                                quotaLayout: (config as? QuotaConfiguration)?.quotaLayout ?? .automatic, speed: speed)
     }
 }
 
@@ -58,6 +72,7 @@ struct UsageWidgets: WidgetBundle {
         UsageOverviewWidget()
         TopModelsWidget()
         AccountQuotaWidget()
+        OutputTokenSpeedWidget()
     }
 }
 
@@ -81,6 +96,7 @@ private func usageConfiguration(for layout: WidgetLayout) -> some WidgetConfigur
     .configurationDisplayName(layout.title)
     .description(layout.description)
     .supportedFamilies(layout.families)
+    .containerBackgroundRemovable(false)
 }
 
 struct ActivityCalendarWidget: Widget {
@@ -93,6 +109,7 @@ struct ActivityCalendarWidget: Widget {
         .configurationDisplayName(layout.title)
         .description(layout.description)
         .supportedFamilies(layout.families)
+        .containerBackgroundRemovable(false)
     }
 }
 
@@ -106,13 +123,35 @@ struct AccountQuotaWidget: Widget {
         .configurationDisplayName(layout.title)
         .description(layout.description)
         .supportedFamilies(layout.families)
+        .containerBackgroundRemovable(false)
+    }
+}
+
+struct OutputTokenSpeedWidget: Widget {
+    private let layout = WidgetLayout.speed
+
+    var body: some WidgetConfiguration {
+        AppIntentConfiguration(kind: layout.identifier, intent: OutputSpeedConfiguration.self,
+                               provider: UsageTimelineProvider<OutputSpeedConfiguration>()) {
+            UsageWidgetView(entry: $0, layout: layout)
+        }
+        .configurationDisplayName(layout.title)
+        .description(layout.description)
+        .supportedFamilies(layout.families)
+        .containerBackgroundRemovable(false)
     }
 }
 
 enum WidgetLayout: String {
-    case totals, activity, overview, models, quota
+    case totals, activity, overview, models, quota, speed
 
-    var identifier: String { self == .quota ? UsageWidgetSnapshot.quotaKind : "io.github.clis-token-usage.widgets." + rawValue }
+    var identifier: String {
+        switch self {
+        case .quota: UsageWidgetSnapshot.quotaKind
+        case .speed: WidgetSpeedSnapshot.kind
+        default: "io.github.clis-token-usage.widgets." + rawValue
+        }
+    }
 
     var title: LocalizedStringResource {
         switch self {
@@ -121,6 +160,7 @@ enum WidgetLayout: String {
         case .overview: "Usage overview"
         case .models: "Top models"
         case .quota: "Plan quota"
+        case .speed: "Output token speed"
         }
     }
 
@@ -131,12 +171,13 @@ enum WidgetLayout: String {
         case .overview: "See daily token usage, estimated costs, and the model mix."
         case .models: "See the most-used models for your selected period."
         case .quota: "See reported plan allowances and their reset times."
+        case .speed: "See the latest measured CLI output speed in tokens per second."
         }
     }
 
     var families: [WidgetFamily] {
         switch self {
-        case .totals, .models: [.systemSmall, .systemMedium]
+        case .totals, .models, .speed: [.systemSmall, .systemMedium]
         case .activity: [.systemMedium, .systemLarge]
         case .overview: [.systemMedium, .systemLarge, .systemExtraLarge]
         case .quota: [.systemSmall, .systemMedium, .systemLarge]
@@ -146,7 +187,11 @@ enum WidgetLayout: String {
     func deepLink(provider: String?, host: WidgetHostEntity) -> URL? {
         var components = URLComponents()
         components.scheme = "clis-token-usage"
-        components.host = self == .quota ? "quota" : "dashboard"
+        components.host = switch self {
+        case .quota: "quota"
+        case .speed: "speed"
+        default: "dashboard"
+        }
         var items = [URLQueryItem(name: "host", value: host.id)]
         if let provider { items.append(URLQueryItem(name: "provider", value: provider)) }
         components.queryItems = items

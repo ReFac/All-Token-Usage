@@ -53,6 +53,18 @@ public enum MenuBarLabelStyle: String, CaseIterable, Codable, Sendable, Identifi
     public var id: String { rawValue }
 }
 
+public enum MenuBarTextLayout: String, CaseIterable, Codable, Identifiable, Sendable {
+    case single, double
+    public var id: Self { self }
+
+    public func rows<Item>(_ items: [Item]) -> [ArraySlice<Item>] {
+        guard !items.isEmpty else { return [] }
+        guard self == .double, items.count > 1 else { return [items[...]] }
+        let split = (items.count + 1) / 2
+        return [items.prefix(split), items.dropFirst(split)]
+    }
+}
+
 public enum MenuBarDensity: String, CaseIterable, Codable, Sendable, Identifiable {
     case compact, detailed
     public var id: String { rawValue }
@@ -92,6 +104,18 @@ public struct MenuTokenSections: Codable, Equatable, Sendable {
     public init() {}
 }
 
+public struct SidebarPreferences: Codable, Equatable, Sendable {
+    public var isVisible = false
+    public var origin: UsageOrigin = .local
+    public var quotaProviders: [Provider] = [.codex, .claude, .antigravity, .cursor]
+    public var showsTokens = true
+    public var showsCost = true
+    public var showsConversations = true
+    public var showsSpeed = true
+
+    public init() {}
+}
+
 public enum ClaudeSwitchPreference: String, CaseIterable, Codable, Sendable, Identifiable {
     case ask, nextLaunch
     public var id: String { rawValue }
@@ -99,12 +123,13 @@ public enum ClaudeSwitchPreference: String, CaseIterable, Codable, Sendable, Ide
 
 public struct MenuBarPreferences: Codable, Equatable, Sendable {
     private enum CodingKeys: String, CodingKey {
-        case visibleProviders, customOrder, showPlanQuota, showStatusQuota, showMultipleAccountLabels, showLiveSpeed, menuTab, tokenTrend,
-             tokenDisplay, tokenHost, label, density, measure, order
+        case visibleProviders, statusQuotaProviders, customOrder, showPlanQuota, showStatusQuota, showMultipleAccountLabels, showLiveSpeed, menuTab, tokenTrend,
+             tokenDisplay, tokenHost, label, density, measure, order, textLayout
         case savedQuotaWindowPreference = "quotaWindowPreference"
     }
 
     public var visibleProviders: [Provider]?
+    public var statusQuotaProviders: [Provider]?
     public var customOrder: [Provider]?
     private var showPlanQuota: Bool?
     private var showStatusQuota: Bool?
@@ -114,6 +139,11 @@ public struct MenuBarPreferences: Codable, Equatable, Sendable {
     private var tokenTrend: MenuTokenTrendRange?
     private var tokenDisplay: MenuTokenSections?
     private var tokenHost: UsageOrigin?
+    private var textLayout: MenuBarTextLayout?
+    public var statusTextLayout: MenuBarTextLayout {
+        get { textLayout ?? .single }
+        set { textLayout = newValue }
+    }
     private var savedQuotaWindowPreference: String?
     public var quotaWindowPreference: QuotaWindowPreference {
         get { savedQuotaWindowPreference.flatMap(QuotaWindowPreference.init(rawValue:)) ?? .fiveHour }
@@ -218,18 +248,28 @@ public struct AppSettings: Codable, Equatable, Sendable {
     public var language: AppLanguage = .english
     public var theme: DisplayTheme?
     public var menuTheme: DisplayTheme?
+    public var sidebarTheme: DisplayTheme?
     public var widgetTheme: DisplayTheme?
     public var surfaceAppearance: [String: SurfaceAppearance]?
     private var calendarMonths: Int?
+    private var menuCalendarMonths: Int?
     public var activityCalendarMonths: Int {
-        get {
-            let months = calendarMonths ?? Self.defaultActivityCalendarMonths
-            return Self.activityCalendarMonthRange.contains(months) ? months : Self.defaultActivityCalendarMonths
-        }
+        get { Self.validCalendarMonths(calendarMonths) ?? Self.defaultActivityCalendarMonths }
         set {
-            guard Self.activityCalendarMonthRange.contains(newValue) else { return }
+            guard Self.activityCalendarMonthRange.contains(newValue), newValue != activityCalendarMonths else { return }
+            if Self.validCalendarMonths(menuCalendarMonths) == nil { menuCalendarMonths = menuActivityCalendarMonths }
             calendarMonths = newValue
         }
+    }
+    public var menuActivityCalendarMonths: Int {
+        get { Self.validCalendarMonths(menuCalendarMonths) ?? activityCalendarMonths }
+        set {
+            guard Self.activityCalendarMonthRange.contains(newValue) else { return }
+            menuCalendarMonths = newValue
+        }
+    }
+    private static func validCalendarMonths(_ value: Int?) -> Int? {
+        value.flatMap { activityCalendarMonthRange.contains($0) ? $0 : nil }
     }
     private var logoStyle: ProviderLogoStyle?
     public var providerLogoStyle: ProviderLogoStyle {
@@ -248,6 +288,11 @@ public struct AppSettings: Codable, Equatable, Sendable {
     public var installUpdatesAutomatically: Bool?
     public var providerOrder: [Provider]?
     public var menuBarOptions: MenuBarPreferences?
+    public var sidebarOptions: SidebarPreferences?
+    public var sidebar: SidebarPreferences {
+        get { sidebarOptions ?? SidebarPreferences() }
+        set { sidebarOptions = newValue }
+    }
     public var dashboardOptions: DashboardDisplayPreferences?
     public var dashboardFilters: DashboardFilters?
     public var claudeSwitchPreference: ClaudeSwitchPreference?

@@ -6,6 +6,7 @@ import contextlib
 import contextvars
 import datetime
 import hashlib
+from itertools import islice
 import json
 import math
 import os
@@ -20,6 +21,7 @@ from urllib.request import url2pathname
 
 MAX_COUNT = (1 << 63) - 1
 SCAN_ENVIRONMENT = contextvars.ContextVar("scan_environment", default=None)
+SCANNED_TRANSCRIPTS = contextvars.ContextVar("scanned_transcripts", default=None)
 
 
 def scan_env():
@@ -176,6 +178,10 @@ def opencode_usage(session, event, model, vendor, time, title, project, counts, 
 
 
 def opencode_db(path):
+    reading = rust_rollout("opencode", path)
+    if reading is not None:
+        yield from reading["records"]
+        return
     with database(path) as db:
         names = tables(db)
         recognized = False
@@ -262,6 +268,10 @@ def kimi_usage(session, event, usage, *, stream, legacy=False, **metadata):
 
 
 def kimi_current(path):
+    reading = rust_rollout("kimi", path)
+    if reading is not None:
+        yield from reading["records"]
+        return
     agent = path.parent
     session = agent.parent.parent
     state = optional_object(session / "state.json")
@@ -285,6 +295,10 @@ def kimi_current(path):
 
 
 def kimi_legacy(path):
+    reading = rust_rollout("kimi", path)
+    if reading is not None:
+        yield from reading["records"]
+        return
     agent = path.parent
     is_subagent = agent.parent.name == "subagents"
     session = agent.parent.parent if is_subagent else agent
@@ -381,7 +395,88 @@ def codex_messages(path):
                 yield value
 
 
+def rust_executable():
+    name = "token-usage.exe" if os.name == "nt" else "token-usage"
+    directory = Path(__file__).resolve().parent
+    frontend = scan_env().get("TOKEN_USAGE_FRONTEND") or os.environ.get("TOKEN_USAGE_FRONTEND")
+    if frontend:
+        executable = Path(frontend)
+    elif getattr(sys, "frozen", False):
+        executable = Path(sys.executable).with_name(name)
+    else:
+        executable = (directory.parent if directory.name == ".token-usage-runtime" else directory) / name
+    return executable if executable.is_file() else None
+
+
+def rust_transcripts(provider, paths):
+    executable = rust_executable()
+    if executable is None:
+        return None
+    try:
+        result = subprocess.run([executable, "__read-transcripts", provider],
+                                input=json.dumps([str(path) for path in paths]).encode("utf-8"),
+                                capture_output=True, timeout=60, check=True)
+        readings = json.loads(result.stdout)
+        if isinstance(readings, list) and len(readings) == len(paths):
+            return [item if isinstance(item, dict) and isinstance(item.get("records"), list) else None
+                    for item in readings]
+    except (OSError, ValueError, subprocess.SubprocessError):
+        pass
+    return None
+
+
+def rust_rollout(provider, path):
+    batch = SCANNED_TRANSCRIPTS.get()
+    if batch is not None and (provider, path) in batch:
+        return batch[provider, path]
+    reading = rust_transcripts(provider, [path])
+    return reading[0] if reading is not None else None
+
+
+def transcript_sources(provider, files):
+    files = iter(files)
+    while group := list(islice(files, 32)):
+        paths = [path for path, _ in group]
+        readings = rust_transcripts(provider, paths) or [None] * len(paths)
+        scope = SCANNED_TRANSCRIPTS.set({(provider, path): reading for path, reading in zip(paths, readings)})
+        try:
+            yield from group
+        finally:
+            SCANNED_TRANSCRIPTS.reset(scope)
+
+
+def codex_parent(parent, parents):
+    seen = set()
+    while parent in parents and parent not in seen:
+        seen.add(parent)
+        parent = parents[parent]
+    return parent
+
+
 def codex_file(path, titles, parents=None):
+    parents = parents or {}
+    reading = rust_rollout("codex", path)
+    if reading is None:
+        yield from codex_file_compatibility(path, titles, parents)
+        return
+    for entry in reading["records"]:
+        yield name_codex_record(entry, titles, parents)
+
+
+def name_codex_record(record, titles, parents):
+    entry = record.copy()
+    thread = entry["conversationID"]
+    parent = codex_parent(parents.get(thread, entry.get("parentConversationID")), parents)
+    if titles.get(thread):
+        entry["title"] = titles[thread]
+    if parent and parent != thread:
+        entry["parentConversationID"] = parent
+        if titles.get(parent):
+            entry["parentTitle"] = titles[parent]
+    return entry
+
+
+def codex_file_compatibility(path, titles, parents):
     parents = parents or {}
     parent = None
     automatic_review = False
@@ -448,11 +543,7 @@ def codex_file(path, titles, parents=None):
                 pending = (thread, identity, turn, current_model, stamp, counts)
     if pending:
         entries.append(pending)
-    parent = parents.get(thread, parent)
-    seen = set()
-    while parent in parents and parent not in seen:
-        seen.add(parent)
-        parent = parents[parent]
+    parent = codex_parent(parents.get(thread, parent), parents)
     for thread, event, turn, model, time, counts in entries:
         row = record("codex", thread, event, counts, model=models.get(turn, model), time=time,
                      title=titles.get(thread), project=project, vendor=vendor)
@@ -466,17 +557,16 @@ def codex_file(path, titles, parents=None):
             yield row
 
 
-def codex_sources(recent=False):
-    home = directory(".codex", "CODEX_HOME")
+def codex_history(home):
     titles = {}
     index = home / "session_index.jsonl"
-    if not recent and index.is_file():
+    if index.is_file():
         for _, line in json_lines(index):
             if isinstance(line.get("id"), str) and isinstance(line.get("thread_name"), str):
                 titles[line["id"]] = line["thread_name"]
 
     parents = {}
-    versions = [] if recent else [(int(path.stem[6:]), path) for path in home.glob("state_*.sqlite") if path.stem[6:].isdigit()]
+    versions = [(int(path.stem[6:]), path) for path in home.glob("state_*.sqlite") if path.stem[6:].isdigit()]
     if versions:
         with contextlib.suppress(sqlite3.Error), database(max(versions)[1]) as db:
             columns = {row[1] for row in db.execute("PRAGMA table_info(threads)")}
@@ -485,9 +575,19 @@ def codex_sources(recent=False):
                 for identity, name in db.execute("SELECT id, substr(" + expression + ",1,180) FROM threads"):
                     if name:
                         titles.setdefault(identity, name)
+            if "attached_thread_parent_id" in columns:
+                parents.update((child, parent) for parent, child in db.execute(
+                    "SELECT attached_thread_parent_id, id FROM threads WHERE attached_thread_parent_id IS NOT NULL")
+                               if parent and child and parent != child)
             if "thread_spawn_edges" in tables(db):
-                parents = {child: parent for parent, child in db.execute(
-                    "SELECT parent_thread_id, child_thread_id FROM thread_spawn_edges") if parent and child and parent != child}
+                parents.update((child, parent) for parent, child in db.execute(
+                    "SELECT parent_thread_id, child_thread_id FROM thread_spawn_edges") if parent and child and parent != child)
+    return titles, parents
+
+
+def codex_sources(recent=False):
+    home = directory(".codex", "CODEX_HOME")
+    titles, parents = ({}, {}) if recent else codex_history(home)
 
     def parse(path):
         return codex_file(path, titles, parents)
@@ -499,6 +599,10 @@ def codex_sources(recent=False):
 
 
 def claude_file(path):
+    reading = rust_rollout("claude", path)
+    if reading is not None:
+        yield from reading["records"]
+        return
     folder = path.parent
     agent_file = folder.name == "subagents" and path.stem.startswith("agent-")
     custom_titles, generated_titles, session_by_entry = {}, {}, {}
@@ -1118,6 +1222,10 @@ def zcode_counts(inp, output, hit, write, reasoning, total):
 
 
 def zcode_db(path):
+    reading = rust_rollout("zcode", path)
+    if reading is not None:
+        yield from reading["records"]
+        return
     with database(path) as db:
         has_session = "session" in tables(db)
         metadata = "s.title, s.directory" if has_session else "NULL, NULL"
@@ -1136,6 +1244,10 @@ def zcode_db(path):
 
 
 def zcode_rollout(path):
+    reading = rust_rollout("zcode", path)
+    if reading is not None:
+        yield from reading["records"]
+        return
     for _, line in json_lines(path):
         if line.get("type") != "model_io" or not isinstance(line.get("requestId"), str):
             continue
@@ -1473,6 +1585,8 @@ def scan(provider, status=None, environment=None, override=None, recent_since=No
         succeeded = 0
         sessions_by_parser = {}
         files = codex_sources(recent=True) if name == "codex" and recent_since is not None else SOURCES[name]()
+        if recent_since is None and name in ("codex", "claude", "kimi", "zcode") and rust_executable():
+            files = transcript_sources(name, files)
         for path, parse in files:
             try:
                 if recent_since is None:
@@ -1557,6 +1671,9 @@ def scan(provider, status=None, environment=None, override=None, recent_since=No
             }
             if name == "cursor" and any(key[0] == name and key[2].startswith(CURSOR_HOOK_PREFIX) for key in result):
                 status[name]["note"] = CURSOR_HOOK_NOTE
+    if provider == "codex" and recent_since is not None and result:
+        titles, parents = codex_history(directory(".codex", "CODEX_HOME"))
+        return [name_codex_record(row, titles, parents) for row in result.values()]
     return list(result.values())
 
 
@@ -1578,6 +1695,7 @@ def main():
     scan_command.add_argument("--provider", choices=tools)
     batch = commands.add_parser("batch", help="Collect several tools in one SSH request")
     batch.add_argument("providers", nargs="+", choices=tools)
+    commands.add_parser("live", help="Return recent local output events for SSH monitoring")
     inventory = commands.add_parser("inventory", help="Emit available Cursor IDE conversation metadata as a JSON array")
     inventory.add_argument("--provider", choices=("cursor",), default="cursor")
     metadata = commands.add_parser("metadata", help="Read this host's sources, polling and account quota summaries")
@@ -1602,6 +1720,11 @@ def main():
                 rows[name] = {"records": events, "failures": readings.get(name, {}).get("failures", 0)}
             except (OSError, ValueError):
                 rows[name] = {"records": [], "failures": 1}
+    elif args.command == "live":
+        from token_usage import LiveOutputObserver, Store, data_root
+        store = Store(data_root())
+        events = LiveOutputObserver().read(store, store.settings(), origin="local", cached=())
+        rows = [{key: value for key, value in row.items() if key != "_desktopDate"} for row in events]
     elif args.command == "inventory":
         rows, status = scan_cursor_ide()
         if status["failures"]:

@@ -13,15 +13,18 @@ struct DashboardLayoutSettingsView: View {
         VStack(alignment: .leading, spacing: 14) {
             VStack(alignment: .leading, spacing: 10) {
                 Text(l.text("Activity calendar", "活动日历")).font(.headline)
+                Toggle(l.text("Fit months to available width", "按窗口宽度显示月份"), isOn: Binding(
+                    get: { model.interface.adaptiveActivityCalendar ?? true },
+                    set: { model.interface.adaptiveActivityCalendar = $0 }
+                ))
                 ActivityCalendarSpanPicker(model: model).frame(maxWidth: 320)
-                Text(l.text("Applies to the menu bar and the All Time view in Overview.",
-                            "适用于菜单栏及概览的“全部时间”视图。"))
+                    .disabled(model.interface.adaptiveActivityCalendar ?? true)
+                Text(l.text("The Overview calendar shows up to 12 months.", "概览活动日历最多显示 12 个月。"))
                     .font(.caption).foregroundStyle(.secondary)
             }
-            .dashboardPanel()
+            .dashboardPanel().id(SettingsLocation.activity)
             appearance
-            modules
-                .disabled(!preferences.enabled)
+            modules.id(SettingsLocation.overviewLayout)
         }
     }
 
@@ -64,8 +67,8 @@ struct DashboardLayoutSettingsView: View {
                 .frame(maxWidth: 300)
 
                 if layout.columns != .single {
-                    Text(l.text("Wide sections span both columns. Narrow windows stack sections in a single column.",
-                                "较宽的模块跨两栏显示。窗口较窄时，模块以单栏排列。"))
+                    Text(l.text("Cards use their saved widths when the content area can fit two readable columns.",
+                                "内容区足够宽时，模块按保存的宽度排列。窄窗口自动切换为单栏。"))
                         .font(.caption).foregroundStyle(.secondary)
                 }
             }
@@ -108,6 +111,17 @@ struct DashboardLayoutSettingsView: View {
                 }
             }
             Spacer(minLength: 10)
+            Picker(l.text("Width of \(title)", "\(title)宽度"), selection: Binding(
+                get: { layout.width(for: section) },
+                set: { value in updateLayout { $0.setWidth(value, for: section) } }
+            )) {
+                Text(l.text("Automatic", "自动")).tag(DashboardSectionWidth?.none)
+                ForEach(DashboardSectionWidth.allCases, id: \.self) { option in
+                    Text(option.layoutTitle(l)).tag(Optional(option))
+                }
+            }
+            .labelsHidden()
+            .fixedSize()
             Toggle(l.text("Show \(title)", "显示\(title)"), isOn: Binding(
                 get: { layout.visibleSections(in: scope).contains(section) },
                 set: { visible in
@@ -123,9 +137,10 @@ struct DashboardLayoutSettingsView: View {
             .labelsHidden()
             .toggleStyle(.switch)
             .controlSize(.small)
+            .disabled(!preferences.enabled)
             .help(l.text("Show \(title)", "显示\(title)"))
-            moveButton(section, direction: -1).disabled(first)
-            moveButton(section, direction: 1).disabled(last)
+            moveButton(section, direction: -1).disabled(first || !preferences.enabled)
+            moveButton(section, direction: 1).disabled(last || !preferences.enabled)
         }
         .padding(.vertical, 2)
     }
@@ -158,6 +173,15 @@ struct DashboardLayoutSettingsView: View {
             var layout = settings.dashboardDisplay.layout(for: scope)
             update(&layout)
             settings.dashboardDisplay.setLayout(layout, for: scope)
+        }
+    }
+}
+
+extension DashboardSectionWidth {
+    func layoutTitle(_ l: AppLanguage) -> String {
+        switch self {
+        case .half: l.text("One cell · half width", "一格 · 半宽")
+        case .full: l.text("Two cells · full width", "两格 · 全宽")
         }
     }
 }

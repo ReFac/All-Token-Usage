@@ -1,13 +1,14 @@
 import Foundation
 
 public enum UsageSurface: String, CaseIterable, Identifiable, Codable, Sendable {
-    case app, menu, widgets
+    case app, menu, sidebar, widgets
     public var id: Self { self }
 }
 
 public enum SurfaceAppearance: String, CaseIterable, Identifiable, Codable, Sendable {
-    case standard, glass
+    case standard, glass, clearGlass
     public var id: Self { self }
+    public var isGlass: Bool { self != .standard }
 }
 
 public extension AppSettings {
@@ -16,6 +17,7 @@ public extension AppSettings {
         switch surface {
         case .app: selected = theme
         case .menu: selected = menuTheme ?? theme
+        case .sidebar: selected = sidebarTheme ?? theme
         case .widgets: selected = widgetTheme ?? theme
         }
         return selected == .glass ? .system : selected ?? .system
@@ -26,6 +28,7 @@ public extension AppSettings {
         switch surface {
         case .app:
             menuTheme = theme(for: .menu)
+            sidebarTheme = theme(for: .sidebar)
             widgetTheme = theme(for: .widgets)
             if theme == .glass {
                 for surface in UsageSurface.allCases where appearanceOverride(for: surface) == nil {
@@ -34,6 +37,7 @@ public extension AppSettings {
             }
             theme = newTheme
         case .menu: menuTheme = newTheme
+        case .sidebar: sidebarTheme = newTheme
         case .widgets: widgetTheme = newTheme
         }
     }

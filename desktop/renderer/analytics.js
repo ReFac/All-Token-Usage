@@ -26,10 +26,13 @@ const layouts = {
   overall: ['activitySummary', 'usageSummary', 'subscriptionQuota', 'dailyActivity', 'tokenDistribution', 'providers', 'dailyUsage', 'byProject', 'modelCosts', 'recentConversations'],
   provider: ['usageSummary', 'subscriptionQuota', 'dailyUsage', 'byModel', 'byProject', 'cursorAccount', 'modelCosts', 'recentConversations'],
 };
-const fullWidth = new Set(['activitySummary', 'usageSummary', 'subscriptionQuota', 'providers', 'dailyUsage', 'recentConversations', 'cursorAccount']);
+const fullWidth = new Set(['activitySummary', 'usageSummary', 'subscriptionQuota', 'providers', 'dailyUsage', 'cursorAccount', 'modelCosts']);
 const mounted = new WeakMap();
 const textFor = (language, pairs) => pairs[/^(zh|simplifiedChinese)/i.test(language || '') ? 1 : 0];
 export const sectionLabels = (language) => Object.fromEntries(Object.entries(dashboardSections).map(([key, pair]) => [key, textFor(language, pair)]));
+export const sectionWidthChoices = t => [
+  ['automatic', t('Auto', '自动')], ['half', t('1 cell · half width', '一格 · 半宽')], ['full', t('2 cells · full width', '两格 · 全宽')]
+];
 
 function element(tag, options = {}, ...children) {
   const result = document.createElement(tag);
@@ -136,17 +139,19 @@ function createContext(ctx, state) {
     ui: ctx.ui || {}, filters: ctx.filters || {}, section: sectionLabels(language)};
 }
 
+function remoteHostChoices(data, current) {
+  const hosts = new Set((data.hosts || []).map(host => host.destination || host.host || host)
+    .filter(name => typeof name === 'string' && name));
+  if (current.startsWith('remote:')) hosts.add(current.slice(7));
+  return [...hosts].sort().map(name => ['remote:' + name, name]);
+}
+
 function toolbar(view, title, subtitle) {
   const {l, data, filters, providerName, update, request, state} = view;
   const current = filters.period || 'all';
   const currentHost = filters.origin || 'all';
   const providers = data.providers || [];
-  const hosts = [['all', l('All hosts', '所有主机')], ['local', l('This computer', '本机')]];
-  for (const host of data.hosts || []) {
-    const name = host.destination || host.host || host;
-    if (typeof name === 'string') hosts.push(['remote:' + name, name]);
-  }
-  if (!hosts.some(row => row[0] === currentHost)) hosts.push([currentHost, currentHost.replace(/^remote:/, '')]);
+  const hosts = [['all', l('All hosts', '所有主机')], ['local', l('This computer', '本机')], ...remoteHostChoices(data, currentHost)];
   const selected = filters.provider || '';
   const cli = [['', l('All CLIs', '所有 CLI')]];
   const visible = new Set((data.sources || []).filter(row => row.preference?.mode !== 'removed' && (row.detected || row.events > 0 || row.preference?.mode === 'added')).map(row => row.provider));
@@ -243,15 +248,27 @@ function activityPanel(view) {
   const rows = (hourly ? data.hourly : data.activity || []).filter(row => row.date);
   if (!rows.length) return panel(view.section.dailyActivity,empty(view));
   const mode = hourly ? 'hours' : rows.length <= 7 ? 'week' : rows.length <= 31 ? 'month' : 'calendar';
-  const max = rows.reduce((maximum,row) => Math.max(maximum,normalizeMetric(row.total) || 0),1);
   const heatmap = e('div',{class:'an-heatmap '+mode,role:'group','aria-label':view.section.dailyActivity});
-  const first = dateStamp(rows[0].date).getDay();
-  const stops = mode === 'calendar' ? Math.ceil((rows.length+first)/7) : mode === 'week' ? rows.length : 6;
-  heatmap.style.setProperty('--an-weeks',stops);
-  const months = e('div',{class:'an-months',style:{gridTemplateColumns:'repeat('+stops+',minmax(0,1fr))'},'aria-hidden':'true'});
+  const months = e('div',{class:'an-months','aria-hidden':'true'});
   const hourFormat = hourly ? new Intl.DateTimeFormat(view.loc,{hour:'numeric'}) : null;
-  let lastMonth, lastColumn = -1;
-  rows.forEach((row,index) => {
+  let previousStops;
+  const first = dateStamp(rows[0].date).getDay();
+  const fullWeeks = Math.ceil((rows.length + first) / 7);
+  function draw(width) {
+    const stops = mode === 'calendar' && view.ui.adaptiveActivity !== false
+      ? Math.min(fullWeeks, Math.max(1, Math.floor((width + 3) / 16)))
+      : mode === 'calendar' ? fullWeeks : mode === 'week' ? rows.length : 6;
+    if (stops === previousStops) return;
+    previousStops = stops;
+    const skipped = mode === 'calendar' ? fullWeeks - stops : 0;
+    const shown = rows.slice(Math.max(0, skipped * 7 - first));
+    const max = shown.reduce((maximum,row) => Math.max(maximum,normalizeMetric(row.total) || 0),1);
+    heatmap.style.setProperty('--an-weeks',stops);
+    months.style.gridTemplateColumns = 'repeat('+stops+',minmax(0,1fr))';
+    heatmap.replaceChildren();
+    months.replaceChildren();
+    let lastMonth, lastColumn = -1;
+    shown.forEach((row,index) => {
     const when = dateStamp(row.date);
     const value = normalizeMetric(row.total) || 0;
     const title = bucketTitle(view,row,hourly);
@@ -260,7 +277,7 @@ function activityPanel(view) {
     });
     tile.style.setProperty('--an-heat',value > 0 ? Math.max(20, 95*Math.sqrt(value/max))+'%' : '0%');
     if (mode === 'calendar') {
-      const idx = index + first;
+      const idx = index + (skipped ? 0 : first);
       const column = Math.floor(idx/7);
       tile.style.gridColumn = column + 1;
       tile.style.gridRow = idx%7 + 1;
@@ -274,8 +291,25 @@ function activityPanel(view) {
       const day = hourly ? hourFormat.format(when) : when.getDate();
       tile.append(e('span',{'aria-hidden':'true'},String(day)));
     }
-    heatmap.append(tile);
-  });
+      heatmap.append(tile);
+    });
+  }
+  if (mode === 'calendar' && view.ui.adaptiveActivity !== false) {
+    let resizeFrame;
+    const resize = new ResizeObserver(([entry]) => {
+      cancelAnimationFrame(resizeFrame);
+      const width = entry.contentRect.width;
+      resizeFrame = requestAnimationFrame(() => draw(width));
+    });
+    resize.observe(heatmap);
+    view.state.disposers.push(() => {
+      resize.disconnect();
+      cancelAnimationFrame(resizeFrame);
+    });
+    draw(heatmap.clientWidth || 450);
+  } else {
+    draw(0);
+  }
   const scale = e('footer',{class:'an-scale muted'},l('Less','少'),[0,25,50,75,100].map(value =>
     e('i',{'aria-hidden':'true',style:{background:'color-mix(in srgb, var(--accent) '+value+'%, var(--surface-raised))'}})),l('More','多'));
   return panel(view.section.dailyActivity, mode === 'calendar' && months, heatmap, scale);
@@ -364,14 +398,23 @@ function chartPanel(view) {
       c.fillText(view.value(maximum*y/4,true),left-7,pos);
     }
     if(hovered>=0){c.fillStyle=theme('--hover');c.fillRect(left+hovered*barWidth,top,barWidth,bottom-top);}
-    const gap = Math.min(4,barWidth*.22);
+    const gap = Math.min(8,barWidth*.27);
     amounts.forEach((row,index) => {
+      const width = barWidth-gap, height = heights[index]*(bottom-top)/maximum;
+      if (height <= 0 || width <= 0) return;
+      const x = left+index*barWidth+gap/2;
+      const radius = Math.min(5,width*.24,height);
+      c.save();
+      c.beginPath();
+      c.roundRect(x,bottom-height,width,height,[radius,radius,0,0]);
+      c.clip();
       let y = bottom;
       for(const id of visible){
         if(!row[id] || !chartSeries[id]) continue;
         const h=(bottom-top)*row[id]/maximum;
-        y-=h;c.fillStyle=chartSeries[id][2];c.fillRect(left+index*barWidth+gap/2,y,Math.max(1,barWidth-gap),h);
+        y-=h;c.fillStyle=chartSeries[id][2];c.fillRect(x,y,width,h);
       }
+      c.restore();
     });
     c.fillStyle=theme('--muted');c.textAlign='center';
     const step=Math.max(1,Math.ceil(rows.length/Math.max(2,Math.floor((right-left)/90))));
@@ -611,21 +654,23 @@ function modelDetails(view,usage) {
     e('div',{},e('dt',{},textFor(view.loc,columns[key])),e('dd',{},formatColumn(view,row,key)))));
 }
 
-function modelTable(view, rows, {customizable=true}={}) {
+function modelTable(view, rows, {customizable=true, fields, orderBy, changeSort}={}) {
   const selected = customizable
     ? unique((view.settings.modelUsageColumns || defaultColumns).filter(key=>columns[key]))
-    : ['name','tokens','cacheHitRate','cost'];
+    : fields || ['name','tokens','cacheHitRate','cost'];
   const visible=selected.length?selected:defaultColumns;
-  const sort=customizable?view.ui.modelSort:null;
+  const sort=customizable?view.ui.modelSort:orderBy;
   const list=sortedModels(rows,sort,view.loc);
   const order = visible.includes('name') ? ['name',...visible.filter(key=>key!=='name')] : visible;
-  const table=e('table',{class:'an-table'});
+  const table=e('table',{class:'an-table'+(changeSort?' an-overview-cost-table':'')});
   const head=e('thead',{},e('tr',{},order.map((key,index)=>{
     const direction=sort?.field===key?(sort.ascending?'ascending':'descending'):'none';
     const display=textFor(view.loc,columns[key]);
-    const next=()=>view.update({ui:{modelSort:direction==='ascending'?null:{field:key,ascending:direction==='descending'}}});
+    const canSort=customizable || changeSort && key !== 'name';
+    const next=()=>changeSort ? changeSort({field:key,ascending:direction==='descending'})
+      : view.update({ui:{modelSort:direction==='ascending'?null:{field:key,ascending:direction==='descending'}}});
     return e('th',{class:(index===0?'first ':'')+(key==='name'?'name':''),scope:'col','aria-sort':direction},
-      customizable?button(display+(direction==='none'?'':direction==='ascending'?' ↑':' ↓'),next,'an-sort'+(direction==='none'?'':' active')):display);
+      canSort?button(display+(direction==='none'?' ↕':direction==='ascending'?' ↑':' ↓'),next,'an-sort'+(direction==='none'?'':' active')):display);
   })));
   const body=e('tbody');
   table.append(head,body);
@@ -677,40 +722,76 @@ function modelPage(view) {
   ];
 }
 
+function pageSlice(rows, requested = 0) {
+  const size = 10;
+  const pages = Math.max(1, Math.ceil(rows.length / size));
+  const index = Math.min(pages - 1, Math.max(0, requested));
+  return { rows: rows.slice(index * size, (index + 1) * size), pages, index };
+}
+
+function pageButtons({l}, {pages,index}, goTo) {
+  if (pages <= 1) return null;
+  return e('div',{class:'an-pagination'},
+    button('‹',()=>goTo(index-1),'button quiet',{disabled:index===0,'aria-label':l('Previous page','上一页')}),
+    e('span',{class:'muted mono'},l('Page ' + (index+1) + ' of ' + pages,'第 ' + (index+1) + ' / ' + pages + ' 页')),
+    button('›',()=>goTo(index+1),'button quiet',{disabled:index===pages-1,'aria-label':l('Next page','下一页')}));
+}
+
 function costsPanel(view) {
   const {ui,l} = view;
   const key = view.filters.provider||'all';
   const expanded=(ui.expandedCosts||[]).includes(key);
-  const modelRows=sortedModels(view.data.models || [],{field:'recent',ascending:false},view.loc);
+  const sort=ui.overviewCostSort || {field:'recent',ascending:false};
+  const modelRows=sortedModels(view.data.models || [],sort,view.loc);
   if(!modelRows.length)return null;
+  const page=pageSlice(modelRows,ui.overviewCostPages?.[key]);
+  const savePage=index=>({...(ui.overviewCostPages||{}),[key]:index});
   const total=view.cost(view.data.summary?.cost);
   return panel(view.section.modelCosts,
     e('header',{class:'an-cost-header'},e('strong',{},total),e('span',{class:'muted'},l('Estimated cost of measured usage','已测用量的预估成本'))),
-    modelTable(view,modelRows.slice(0,expanded?modelRows.length:3),{customizable:false}),
-    modelRows.length>3 && button(expanded?l('Show fewer','收起'):l('Show all models','展开全部模型'),()=>{
-      const set=new Set(ui.expandedCosts || []);
-      if(expanded)set.delete(key);else set.add(key);
-      view.update({ui:{expandedCosts:[...set]}});
-    },'button an-show-more',{'aria-expanded':String(expanded)}));
+    modelTable(view,expanded?page.rows:modelRows.slice(0,3),{
+      customizable:false, fields:['name','recent','cost'], orderBy:sort,
+      changeSort:next=>view.update({ui:{overviewCostSort:next,overviewCostPages:savePage(0)}})
+    }),
+    modelRows.length>3 && e('div',{class:'an-pagination-row'},
+      button(expanded?l('Show fewer','收起'):l('Show more models','展开模型'),()=>{
+        const set=new Set(ui.expandedCosts || []);
+        if(expanded)set.delete(key);else set.add(key);
+        view.update({ui:{expandedCosts:[...set],overviewCostPages:savePage(0)}});
+      },'button an-show-more',{'aria-expanded':String(expanded)}),
+      expanded && pageButtons(view,page,index=>view.update({ui:{overviewCostPages:savePage(index)}}))));
 }
 
 function breakdownPanel(view, id, rows) {
   const {l} = view;
   if(!rows.length)return null;
+  const projects=id==='byProject';
   const expanded=(view.ui.breakdownOpen||[]).includes(id);
-  const list=[...rows].sort((a,b)=>(normalizeMetric(b.usage?.total)||0)-(normalizeMetric(a.usage?.total)||0));
-  return panel(view.section[id],
-    list.slice(0,expanded?list.length:5).map(row=>{
+  const sort=view.ui.overviewProjectSort || {field:'tokens',ascending:false};
+  const list=sortedModels(rows,projects?sort:{field:'tokens',ascending:false},view.loc);
+  const page=pageSlice(list,view.ui.overviewProjectPage);
+  return panel(null,
+    e('header',{class:'an-panel-heading'},e('h2',{},view.section[id]),
+      projects && select(l('Sort projects','排序项目'),sort.field,[
+        ['tokens',l('Total tokens','Token 总量')],['recent',l('Last used','最近使用')],
+        ['cost',l('Est. API cost','预估 API 成本')],['name',l('Project name','项目名称')]
+      ],field=>view.update({ui:{overviewProjectSort:{field,ascending:field==='name'},overviewProjectPage:0}})),
+      projects && button(sort.ascending?'↑':'↓',()=>view.update({ui:{overviewProjectSort:{...sort,ascending:!sort.ascending},overviewProjectPage:0}}),
+        'button quiet',{'aria-label':sort.ascending?l('Ascending','升序'):l('Descending','降序')})),
+    (projects?page.rows:list.slice(0,expanded?list.length:5)).map(row=>{
       const title=row.name || row.project || l('Unknown','未知');
       const contents=[e('span',{},e('strong',{},title),e('small',{class:'muted'},view.value(row.conversationCount ?? row.usage?.eventCount)+' '+l(row.conversationCount == null?'requests':'conversations',row.conversationCount == null?'个请求':'个对话'))),
-        e('strong',{class:'an-number'},view.value(row.usage?.total,true))];
-      if(id==='byProject' && row.project) return button(contents,()=>{
+        e('span',{class:'an-number'},e('strong',{},view.value(row.usage?.total,true)),
+          projects && sort.field==='cost' && e('small',{class:'muted'},view.cost(row.usage?.cost)),
+          projects && sort.field==='recent' && e('small',{class:'muted'},view.formatDate(row.latest,true)))];
+      if(projects && row.project) return button(contents,()=>{
         view.update({ui:{selectedProject:row.project,selectedConversation:null,conversationOffset:0,projectOffset:0}});
         view.choosePage('conversations');
       },'an-breakdown');
       return e('div',{class:'an-breakdown'},contents);
     }),
-    rows.length>5 && button(expanded?l('Show fewer','收起'):l('Show all','展开全部'),()=>{
+    projects && pageButtons(view,page,index=>view.update({ui:{overviewProjectPage:index}})),
+    !projects && rows.length>5 && button(expanded?l('Show fewer','收起'):l('Show all','展开全部'),()=>{
       const next=new Set(view.ui.breakdownOpen||[]);
       if(expanded)next.delete(id);else next.add(id);
       view.update({ui:{breakdownOpen:[...next]}});
@@ -764,36 +845,14 @@ function queryPage(view, extra={}) {
   return state.conversations.get(key);
 }
 
-function liveOutputPanel(view) {
-  const {l, filters, state} = view;
+function observeLiveOutput(view, draw, refreshRemote = false) {
+  const {filters, state} = view;
   const interval = (view.settings.liveSpeedSeconds || 15) * 1000;
   const query = {origin: filters.origin || 'all', provider: filters.provider || undefined,
-    project: filters.project, projectOrigin: filters.projectOrigin};
+    project: filters.project, projectOrigin: filters.projectOrigin, refreshRemote};
   const key = JSON.stringify([query, interval]);
   if (state.liveOutput?.key !== key) state.liveOutput = {key, due: 0};
   const reading = state.liveOutput;
-  const target = e('div',{class:'stack'});
-  const value = new Intl.NumberFormat(view.loc, {maximumFractionDigits:2});
-  const rate = count => value.format(count) + l(' tokens/s',' Token/秒');
-  const draw = () => {
-    if (!reading.result?.sessions.length) {
-      target.replaceChildren(e('p', {class:'muted'}, reading.error
-        ? l('Could not read recent CLI usage.','无法读取近期 CLI 用量。')
-        : l('Waiting for a CLI to report output…','等待 CLI 报告输出…')));
-      return;
-    }
-    const {windowSeconds: seconds, sessions} = reading.result;
-    const total = sessions.reduce((sum, row) => sum + row.output, 0);
-    target.replaceChildren(
-      e('div',{class:'row'},e('strong',{class:'mono'},rate(total / seconds)),
-        e('small',{class:'muted'},l(`Average over the last ${seconds} s`,`近 ${seconds} 秒平均`))),
-      ...sessions.slice(0,12).map(row => e('div',{class:'row'},
-        providerMark(row.provider, {monochrome: view.settings.logoStyle === 'monochrome'}),
-        e('div',{class:'stack'},
-          e('strong',{},[view.providerName(row.provider),row.model].filter(Boolean).join(' · ')),
-          e('small',{class:'muted'},[row.title || row.conversationID,row.origin].filter(Boolean).join(' · '))),
-        e('span',{class:'mono'},rate(row.output / seconds)))));
-  };
   let timer, running = true;
   async function sample() {
     if (!running) return;
@@ -811,16 +870,48 @@ function liveOutputPanel(view) {
         });
       }
       await reading.pending;
-      if (running) draw();
+      if (running) draw(reading);
     }
     if (running) timer = setTimeout(sample, Math.max(1000, reading.due - Date.now(), document.hidden ? interval : 0));
   }
-  draw();
+  draw(reading);
   timer = setTimeout(sample, Math.max(0, reading.due - Date.now()));
   state.disposers.push(() => { running = false; clearTimeout(timer); });
-  return panel(l('Live CLI output','CLI 实时输出'), e('p',{class:'muted'},
-    l('Some CLIs report tokens at the end of a turn. SSH sessions update with their usage sync.',
-      '部分 CLI 会在一轮结束时报告 Token。SSH 会话随远程用量同步更新。')), target);
+}
+
+function liveOutputPanel(view) {
+  const {l} = view;
+  const origin = view.ui.outputSpeedOrigin || view.filters.origin || 'all';
+  const hosts = [['all', l('All devices', '所有设备')], ['local', l('This computer', '当前设备')],
+    ...remoteHostChoices(view.data, origin)];
+  const scope = e('select',{ 'aria-label': l('Devices','设备范围'), onchange: event => {
+    view.update({ui:{outputSpeedOrigin:event.currentTarget.value}});
+  }}, hosts.map(([value, label]) => e('option',{value, selected:value===origin}, label)));
+  const target = e('div',{class:'stack'});
+  const value = new Intl.NumberFormat(view.loc, {maximumFractionDigits:2});
+  const rate = count => value.format(count) + l(' tokens/s',' Token/秒');
+  observeLiveOutput({...view,filters:{...view.filters,origin}}, reading => {
+    if (!reading.result?.sessions.length) {
+      target.replaceChildren(e('p', {class:'muted'}, reading.error
+        ? l('Could not read recent CLI usage.','无法读取近期 CLI 用量。')
+        : l('Waiting for a CLI to report output…','等待 CLI 报告输出…')));
+      return;
+    }
+    const {windowSeconds: seconds, sessions} = reading.result;
+    const total = sessions.reduce((sum, row) => sum + row.output, 0);
+    target.replaceChildren(
+      e('div',{class:'row'},e('strong',{class:'mono'},rate(total / seconds)),
+        e('small',{class:'muted'},l(`Average over the last ${seconds} s`,`近 ${seconds} 秒平均`))),
+      ...sessions.slice(0,12).map(row => e('div',{class:'row'},
+        providerMark(row.provider, {monochrome: view.settings.logoStyle === 'monochrome'}),
+        e('div',{class:'stack'},
+          e('strong',{},[view.providerName(row.provider),row.model].filter(Boolean).join(' · ')),
+          e('small',{class:'muted'},[row.title || l('Untitled conversation', '未命名对话'),row.origin].filter(Boolean).join(' · '))),
+        e('span',{class:'mono'},rate(row.output / seconds)))));
+  }, origin !== 'local');
+  return panel(l('Live CLI output','CLI 实时输出'), scope, e('p',{class:'muted'},
+    l('All devices includes configured SSH hosts. Some CLIs report tokens at the end of a turn.',
+      '所有设备包含已配置的 SSH 主机。部分 CLI 会在一轮结束时报告 Token。')), target);
 }
 
 function outputSpeedPage(view) {
@@ -859,17 +950,23 @@ function recentConversations(view) {
   if(found.error)return panel(view.section.recentConversations,e('p',{class:'an-empty muted'},found.error));
   const rows=found.response?.rows || [];
   if(!rows.length)return panel(view.section.recentConversations,empty(view));
+  const metrics = [
+    [l('Events','事件'),row=>view.value(row.usage?.eventCount)],
+    ...['input','output','total'].map((key,index)=>[
+      [l('Input','输入'),l('Output','输出'),l('Total','总计')][index],row=>view.value(row.usage?.[key],true)
+    ])
+  ];
   return panel(view.section.recentConversations,
     e('div',{class:'an-table-scroll'},e('table',{class:'an-table an-recent'},
       e('thead',{},e('tr',{},[l('Last activity','最后活跃'),l('Project','项目'),l('Conversation','对话'),
-        l('Model','模型'),l('Events','事件'),l('Input','输入'),l('Output','输出'),l('Total','总计')].map(column=>e('th',{scope:'col'},column)))),
+        l('Model','模型'),...metrics.map(([label])=>label)].map(column=>e('th',{scope:'col'},column)))),
       e('tbody',{},rows.map(row=>e('tr',{},
         e('td',{},view.formatDate(row.latest,true)),
         e('td',{title:row.project},row.project?.split(/[\\/]/).filter(Boolean).at(-1)||'—'),
         e('td',{},button(row.name||row.conversationID,()=>openConversation(view,row),'an-inline-link',{title:row.name})),
         e('td',{},sessionModelName(view,row) || '—'),
-        e('td',{class:'an-number'},view.value(row.usage?.eventCount)),
-        ...['input','output','total'].map(key=>e('td',{class:'an-number'},view.value(row.usage?.[key],true)))))))));
+        ...metrics.map(([label,value])=>e('td',{class:'an-number'},
+          e('small',{class:'an-recent-metric-label'},label),value(row)))))))));
 }
 function sessionModelName(view,row) {
   const models = row.modelNames || row.models?.map(model=>model.name) || [];
@@ -901,15 +998,33 @@ function overview(view) {
     byProject:()=>breakdownPanel(view,'byProject',data.projects||[]), modelCosts:()=>costsPanel(view),
     cursorAccount:()=>cursorPanel(view), recentConversations:()=>recentConversations(view),
   };
-  const grid=e('div',{class:'an-overview an-grid-'+(layout.columns||'automatic')+(layout.density==='compact'?' an-compact':'')});
+  const compact=layout.density==='compact';
+  const grid=e('div',{class:'an-overview'+(compact?' an-compact':'')});
   const displayed = new Set();
   for (const key of sections) {
     const module=elements[key]();
     if(!module)continue;
-    if(fullWidth.has(key))module.classList.add('an-wide');
+    const automatic = fullWidth.has(key) ? 'full' : 'automaticHalf';
+    const savedWidth = stored.sectionWidths?.[key];
+    module.dataset.span = savedWidth || automatic;
     module.setAttribute('data-sort-id', key);
-    module.prepend(e('button', {type:'button', class:'an-module-grip', draggable:'true', 'data-drag':'true',
-      title:l('Drag to reorder', '拖动以排序'), 'aria-label':l('Drag to reorder', '拖动以排序')}, '≡'));
+    const label = l('Resize '+view.section[key], '调整'+view.section[key]+'宽度');
+    const width = select(label,savedWidth || 'automatic',sectionWidthChoices(l),next=>{
+      module.dataset.span = next === 'automatic' ? automatic : next;
+      view.perform(async ()=>{
+        try {
+          return await view.patch({dashboardOptions:{[scope]:{sectionWidths:{[key]: next === 'automatic' ? null : next}}}});
+        } catch (error) {
+          module.dataset.span = savedWidth || automatic;
+          width.value = savedWidth || 'automatic';
+          throw error;
+        }
+      });
+    });
+    width.className = 'an-module-width';
+    module.prepend(e('div',{class:'an-module-controls'},width,
+      e('button', {type:'button', class:'an-module-grip', draggable:'true', 'data-drag':'true',
+        title:l('Drag to reorder', '拖动以排序'), 'aria-label':l('Drag to reorder', '拖动以排序')}, '≡')));
     grid.append(module);
     displayed.add(key);
   }
@@ -918,7 +1033,55 @@ function overview(view) {
     const next = sectionOrder.map(key => displayed.has(key) ? order[index++] : key);
     view.perform(() => view.patch({ dashboardOptions: { [scope]: { sectionOrder: next } } }));
   });
+  arrangeOverview(grid,layout.columns,compact?10:16,view.state);
   return [toolbar(view,title),grid];
+}
+
+function arrangeOverview(grid, columns, gap, state) {
+  let scheduled;
+  function arrange() {
+    scheduled = undefined;
+    const width = grid.clientWidth;
+    if (!width) return;
+    const cards = [...grid.children];
+    const columnWidth = (width-gap)/2;
+    const fitsTwo = columns !== 'single' && columnWidth >= (columns === 'double' ? 340 : 365);
+    const isHalf = cards.map((card,index)=>{
+      const span = card.dataset.span;
+      const adjacent = cards[index-1]?.dataset.span !== undefined && cards[index-1].dataset.span !== 'full'
+        || cards[index+1]?.dataset.span !== undefined && cards[index+1].dataset.span !== 'full';
+      return fitsTwo && (span === 'half' || span === 'automaticHalf' && adjacent);
+    });
+    grid.classList.add('an-positioned');
+    cards.forEach((card,index)=>{ card.style.width = (isHalf[index] ? columnWidth : width)+'px'; });
+    const heights = cards.map(card=>card.offsetHeight);
+    let left=0, right=0;
+    cards.forEach((card,index)=>{
+      const half = isHalf[index];
+      const onRight = half && right < left;
+      const top = half ? Math.min(left,right) : Math.max(left,right);
+      card.style.top = top+'px';
+      card.style.left = (onRight ? columnWidth+gap : 0)+'px';
+      if (!half || !onRight) left = top+heights[index]+gap;
+      if (!half || onRight) right = top+heights[index]+gap;
+    });
+    grid.style.height = Math.max(0,Math.max(left,right)-gap)+'px';
+  }
+  const schedule = ()=>{ if (scheduled === undefined) scheduled = requestAnimationFrame(arrange); };
+  const resize = new ResizeObserver(schedule);
+  const moved = new MutationObserver(schedule);
+  resize.observe(grid);
+  moved.observe(grid,{childList:true});
+  for (const card of grid.children) {
+    resize.observe(card);
+    moved.observe(card,{attributes:true,attributeFilter:['data-span']});
+  }
+  schedule();
+  state.disposers.push(()=>{
+    resize.disconnect();
+    moved.disconnect();
+    cancelAnimationFrame(scheduled);
+  });
 }
 
 function conversationPage(view) {
@@ -927,6 +1090,44 @@ function conversationPage(view) {
   const pageSize=60;
   const selected=ui.selectedConversation;
   const selectedProject=ui.selectedProject;
+  const defaultClosed=ui.historyCollapsed===true;
+  const threadsExpanded=ui.historyThreadsExpanded===true;
+  const exceptions=new Set(ui.historyProjectExceptions||[]);
+  const groupedClosed=new Set(ui.historyGroupedClosed||[]);
+  const threadExceptions=new Set(ui.historyThreadExceptions||[]);
+  const folders=ui.historyFolders||[];
+  const projectSort=ui.historyProjectSort||'recent';
+  const folderFor=project=>folders.find(folder=>folder.projects.includes(project));
+  const projectLabel=project=>project?.split(/[\\/]/).filter(Boolean).at(-1)||l('No project','无项目');
+  const organization = order => view.update({ui:order});
+  async function nameFolder(folder) {
+    const field=e('input',{value:folder?.name||'','aria-label':l('Project group name','项目分组名称'),required:'true'});
+    const name=await view.form(l('Project group name','项目分组名称'),field,()=>field.value.trim());
+    if(!name) return;
+    const updated=folder ? folders.map(item=>item.id===folder.id?{...item,name}:item)
+      : [...folders,{id:crypto.randomUUID(),name,projects:[],collapsed:false}];
+    organization({historyFolders:updated});
+  }
+  const moveToFolder=(source,target)=>folders.map(folder=>({...folder,projects:
+    target===folder.id ? [...folder.projects.filter(id=>id!==source),source] : folder.projects.filter(id=>id!==source)}));
+  function acceptProjectDrop(node, handler) {
+    node.addEventListener('dragover',event=>{
+      if(!event.dataTransfer.types.includes('application/x-atu-project'))return;
+      event.preventDefault();
+      event.dataTransfer.dropEffect='move';
+      node.classList.add('an-project-drop-target');
+    });
+    node.addEventListener('dragleave',event=>{
+      if(!node.contains(event.relatedTarget))node.classList.remove('an-project-drop-target');
+    });
+    node.addEventListener('drop',event=>{
+      if(!event.dataTransfer.types.includes('application/x-atu-project'))return;
+      event.preventDefault();
+      node.classList.remove('an-project-drop-target');
+      const source=event.dataTransfer.getData('application/x-atu-project');
+      if(source)handler(source,event);
+    });
+  }
   const result=queryPage(view,{offset,limit:pageSize,...(search?{search}:{})});
   const left=e('aside',{class:'an-history-left'});
   const input=e('input',{type:'search',id:'an-history-search',placeholder:l('Search conversations','搜索对话'),
@@ -936,9 +1137,45 @@ function conversationPage(view) {
     const value=input.value;
     view.state.searchTask=setTimeout(()=>view.update({ui:{conversationSearch:value,conversationOffset:0}}),190);
   });
-  left.append(input);
+  const disclosure=e('div',{class:'an-history-disclosures'});
+  disclosure.append(select(l('Sort projects','排序项目'),projectSort,[
+    ['recent',l('Recent','最近使用')],['alphabetical',l('A–Z','按字母')],['custom',l('Custom','自定义')]
+  ],sort=>organization({historyProjectSort:sort})),
+  button(l('New group','新建分组'),()=>nameFolder(null),'button quiet'));
+  for(const collapse of [false,true]) {
+    const label=collapse?l('Collapse all','全部折叠'):l('Expand all','全部展开');
+    disclosure.append(button(label,()=>view.update({ui:{
+      historyCollapsed:collapse,historyThreadsExpanded:!collapse,historyProjectExceptions:[],historyThreadExceptions:[]
+    }}),'button quiet'));
+  }
+  left.append(input,disclosure);
   const list=e('div',{class:'an-history-list'});
   left.append(list);
+  const live=e('div',{class:'an-running-history',hidden:true});
+  list.append(live);
+  observeLiveOutput(view, reading=>{
+    const sessions=reading.result?.activeSessions||reading.result?.sessions||[];
+    const query=search.trim().toLocaleLowerCase(view.loc);
+    const unique=new Map();
+    for(const row of sessions) {
+      if(query && ![row.title,row.model,row.conversationID,row.project,view.providerName(row.provider)]
+        .some(value=>value?.toLocaleLowerCase(view.loc).includes(query)))continue;
+      unique.set(JSON.stringify([row.origin||null,row.provider,row.conversationID]),row);
+    }
+    live.hidden=unique.size===0;
+    const running=[...unique.values()];
+    const label=running.some(row=>row.running)?l('Active conversations','活动对话'):l('Recent CLI output','近期 CLI 输出');
+    live.replaceChildren(e('small',{class:'an-running-heading'},label),
+      ...running.slice(0,12).map(row=>{
+        const choice={id:row.conversationID,provider:row.provider,origin:row.origin||null};
+        return button([providerMark(row.provider,{monochrome:view.settings.logoStyle==='monochrome'}),
+          e('span',{},e('strong',{},row.title||row.conversationID),
+            e('small',{class:'muted an-running-meta'},
+              e('span',{},[view.providerName(row.provider),row.model,row.origin].filter(Boolean).join(' · ')),
+              row.project && e('span',{title:row.project},projectLabel(row.project))))],
+          ()=>view.update({ui:{selectedConversation:choice,selectedProject:null}}),'an-history-row');
+      }));
+  }, view.filters.origin !== 'local');
   const right=e('article',{class:'an-history-right'});
   const heading=toolbar(view,l('Agent conversations','代理对话历史'),
     l('Browse projects and inspect measured tokens for each conversation and child thread.','按项目浏览并查看每个对话和子 Agent 的实测 Token 用量。'));
@@ -954,18 +1191,46 @@ function conversationPage(view) {
       grouped.get(project).push(row);
     });
     list.append(e('div',{class:'an-history-count muted'},view.value(total)+' '+l('conversations','个对话')));
-    for(const [project, rows] of grouped) {
-      const closed=(ui.collapsedProjects||[]).includes(project);
-      const label=project ? project.split(/[\\/]/).filter(Boolean).at(-1)||project : l('No project','无项目');
+    const projectOrder=unique([...(ui.historyProjectOrder||[]),...grouped.keys()]);
+    const currentOrder=projectSort==='custom' ? projectOrder : [...grouped.keys()];
+    if(projectSort==='alphabetical')currentOrder.sort((a,b)=>projectLabel(a).localeCompare(projectLabel(b),view.loc,{numeric:true}));
+    function renderProject(project, inFolder) {
+      const rows=grouped.get(project);
+      if(!rows)return;
+      const closed=inFolder ? groupedClosed.has(project) : defaultClosed!==exceptions.has(project);
+      const label=projectLabel(project);
       const toggle=button(closed?'›':'⌄',()=>{
-        const set=new Set(ui.collapsedProjects||[]);
-        if(closed)set.delete(project);else set.add(project);
-        view.update({ui:{collapsedProjects:[...set]}});
+        const changed=inFolder ? groupedClosed : exceptions;
+        if(changed.has(project))changed.delete(project);else changed.add(project);
+        organization(inFolder ? {historyGroupedClosed:[...changed]} : {historyProjectExceptions:[...changed]});
       },'an-project-toggle',{'aria-expanded':String(!closed),'aria-label':l(closed?'Expand ':'Collapse ',closed?'展开 ':'折叠 ')+label});
-      const title=button(label,()=>view.update({ui:{selectedConversation:null,selectedProject:selectedProject===project?null:project,projectOffset:0}}),
+      const title=button(label,()=>organization({selectedConversation:null,selectedProject:selectedProject===project?null:project,projectOffset:0}),
         'an-project-select'+(selectedProject===project?' selected':''),{title:project,'aria-pressed':String(selectedProject===project)});
-      list.append(e('div',{class:'an-project-header'},toggle,title,e('span',{class:'an-count-pill'},String(rows.length))));
-      if(closed)continue;
+      const grip=project && button('≡',()=>{},'an-reorder',{
+        draggable:'true',title:l('Drag to reorder or group','拖动排序或分组'),'aria-label':l('Drag project','拖动项目')
+      });
+      if(grip)grip.addEventListener('dragstart',event=>{
+        event.dataTransfer.setData('application/x-atu-project',project);
+        event.dataTransfer.effectAllowed='move';
+      });
+      const header=e('div',{class:'an-project-header'},toggle,title,e('span',{class:'an-count-pill'},String(rows.length)),grip);
+      if(project)acceptProjectDrop(header,(source,event)=>{
+        if(source===project||!grouped.has(source)) return;
+        const bounds=header.getBoundingClientRect();
+        const position=(event.clientY-bounds.top)/bounds.height;
+        const target=folderFor(project);
+        if(position>.25 && position<.75) {
+          const updated=moveToFolder(source,target?.id);
+          if(!target)updated.push({id:crypto.randomUUID(),name:label,projects:[project,source],collapsed:false});
+          organization({historyFolders:updated});
+        } else {
+          const order=projectOrder.filter(item=>item!==source);
+          order.splice(order.indexOf(project)+(position>=.75?1:0),0,source);
+          organization({historyProjectSort:'custom',historyProjectOrder:order,historyFolders:moveToFolder(source,target?.id)});
+        }
+      });
+      list.append(header);
+      if(closed)return;
       rows.forEach(row=>{
         const choose={id:row.conversationID,provider:row.provider,origin:row.origin||null};
         const active=selected?.id===choose.id&&selected?.provider===choose.provider&&selected?.origin===choose.origin;
@@ -976,6 +1241,22 @@ function conversationPage(view) {
           ()=>view.update({ui:{selectedConversation:active?null:choose,selectedProject:null}}),'an-history-row'+(active?' selected':''),{'aria-pressed':String(active)}));
       });
     }
+    for(const folder of folders) {
+      const members=currentOrder.filter(project=>folder.projects.includes(project)&&grouped.has(project));
+      const header=e('div',{class:'an-project-header an-history-group'},
+        button(folder.collapsed?'›':'⌄',()=>organization({historyFolders:folders.map(item=>
+          item.id===folder.id?{...item,collapsed:!item.collapsed}:item)}),'an-project-toggle',
+        {'aria-expanded':String(!folder.collapsed),'aria-label':folder.name}),
+        e('strong',{},folder.name),
+        button(l('Rename','重命名'),()=>nameFolder(folder),'button quiet'),
+        button(l('Ungroup','取消分组'),()=>organization({historyFolders:folders.filter(item=>item.id!==folder.id)}),'button quiet'));
+      acceptProjectDrop(header,source=>{
+        if(grouped.has(source))organization({historyFolders:moveToFolder(source,folder.id)});
+      });
+      list.append(header);
+      if(!folder.collapsed)members.forEach(project=>renderProject(project,true));
+    }
+    currentOrder.filter(project=>!folderFor(project)).forEach(project=>renderProject(project,false));
     if (!values.length) list.append(empty(view,l('No measured conversations match.','没有符合条件的对话用量。')));
     if(total>pageSize)left.append(e('footer',{class:'an-pagination'},
       button(l('Previous','上一页'),()=>view.update({ui:{conversationOffset:Math.max(0,offset-pageSize)}}),'button',{disabled:offset===0}),
@@ -999,7 +1280,15 @@ function conversationPage(view) {
         right.append(panel(l('Parent and child threads','主会话和子 Agent'),
           (row.members||known.map(thread=>thread.id||thread.agentID||thread.conversationID)).map(id=>{
             const thread=index.get(id);
-            return e('details',{class:'an-thread'},e('summary',{},e('strong',{},thread?.name||thread?.title||(id===row.conversationID?l('Parent conversation','主会话'):l('Child thread','子 Agent')))),e('p',{class:'an-session-id muted'},id),
+            const key=JSON.stringify([row.origin,row.provider,row.conversationID,id]);
+            const open=threadsExpanded!==threadExceptions.has(key);
+            return e('details',{class:'an-thread',open,ontoggle:event=>{
+              if(!event.currentTarget.isConnected)return;
+              const changed=event.currentTarget.open!==threadsExpanded;
+              if(changed===threadExceptions.has(key))return;
+              if(changed)threadExceptions.add(key);else threadExceptions.delete(key);
+              view.update({ui:{historyThreadExceptions:[...threadExceptions]}},false);
+            }},e('summary',{},e('strong',{},thread?.name||thread?.title||(id===row.conversationID?l('Parent conversation','主会话'):l('Child thread','子 Agent')))),e('p',{class:'an-session-id muted'},id),
               thread?.usage ? modelDetails(view,thread.usage) : null,
               thread?.models?.length ? modelTable(view,thread.models,{customizable:false}) : null);
           })));

@@ -433,9 +433,19 @@ def scan(name, home, environment, override=None):
     if name == "dsh":
         paths = latest_dsh_paths(paths)
     sessions = pi_session_aliases(paths) if name in PI_SOURCES and len(paths) > 1 else {}
-    for path in paths:
+    def batches():
+        for at in range(0, len(paths), 32):
+            files = paths[at:at + 32]
+            yield from zip(files, agent.rust_transcripts(name, files) or [None] * len(files))
+
+    for path, native in batches():
         try:
-            if name in CODEX_FORKS or name in CLAUDE_FORKS:
+            if native is not None:
+                entries = native["records"]
+                for row in entries:
+                    if (parent := sessions.get(row.pop("parentLog", None))) and parent != row["conversationID"]:
+                        row["parentConversationID"] = parent
+            elif name in CODEX_FORKS or name in CLAUDE_FORKS:
                 entries = read_fork(name, path)
             elif name in PI_SOURCES:
                 entries = read_pi(name, path, sessions)

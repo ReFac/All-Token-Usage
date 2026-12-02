@@ -44,6 +44,18 @@ public enum SourceCatalog {
         .codex, .claude, .antigravity, .grok, .cursor, .opencode, .zcode, .kimi, .devin, .minimax, .qoder, .qoderCN,
     ]
 
+    public static func statusQuotaName(for provider: Provider) -> String {
+        switch provider {
+        case .codex: "Codex"
+        case .antigravity: "agy"
+        case .cursor: "cursor-agent"
+        case .minimax: "mmx"
+        case .qoder: "qodercli"
+        case .qoderCN: "qodercn"
+        default: provider.rawValue
+        }
+    }
+
     private static func normalized(_ value: String) -> String {
         String(value.lowercased().filter { $0.isLetter || $0.isNumber })
     }

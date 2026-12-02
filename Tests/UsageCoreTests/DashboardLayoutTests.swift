@@ -11,6 +11,7 @@ import Testing
     #expect(!settings.dashboardDisplay.enabled)
     #expect(settings.appIconStyle == .light)
     #expect(settings.activityCalendarMonths == 5)
+    #expect(settings.menuActivityCalendarMonths == 5)
     #expect(settings.dashboardDisplay.layout(for: .overall).visibleSections(in: .overall) == [
         .activitySummary, .usageSummary, .subscriptionQuota, .dailyActivity, .tokenDistribution, .providers,
         .dailyUsage, .byProject, .modelCosts, .recentConversations,
@@ -22,14 +23,20 @@ import Testing
 }
 
 @Test func activityCalendarSpanPersistsAndRejectsUnsupportedLengths() throws {
-    var settings = AppSettings()
+    let legacy = Data(#"{"language":"english","showMenuBar":true,"showDock":true,"refreshPricesAutomatically":true,"calendarMonths":8,"polling":{},"remoteHosts":[]}"#.utf8)
+    var settings = try JSONDecoder().decode(AppSettings.self, from: legacy)
+    #expect(settings.activityCalendarMonths == 8 && settings.menuActivityCalendarMonths == 8)
     settings.activityCalendarMonths = 3
     settings.activityCalendarMonths = 2
     #expect(settings.activityCalendarMonths == 3)
     settings.activityCalendarMonths = 12
     settings.activityCalendarMonths = 13
+    #expect(settings.menuActivityCalendarMonths == 8)
+    settings.menuActivityCalendarMonths = 6
+    settings.menuActivityCalendarMonths = 2
     let restored = try JSONDecoder().decode(AppSettings.self, from: JSONEncoder().encode(settings))
     #expect(restored.activityCalendarMonths == 12)
+    #expect(restored.menuActivityCalendarMonths == 6)
 }
 
 @Test func dashboardCustomizationPreservesIndependentLayoutsWhenDisabled() throws {
@@ -59,6 +66,23 @@ import Testing
     restored.dashboardDisplay.setLayout(DashboardLayoutPreferences(), for: .overall)
     #expect(restored.dashboardDisplay.layout(for: .overall) == DashboardLayoutPreferences())
     #expect(restored.dashboardDisplay.layout(for: .provider) == provider)
+}
+
+@Test func dashboardSectionWidthsRoundTripAndCanBeResetIndependently() throws {
+    let legacy = Data(#"{"sectionOrder":[],"hiddenSections":[],"density":"compact","columns":"double"}"#.utf8)
+    var layout = try JSONDecoder().decode(DashboardLayoutPreferences.self, from: legacy)
+    #expect(layout.width(for: .activitySummary) == nil)
+    #expect(DashboardSectionID.activitySummary.defaultWidth == .full)
+    layout.setWidth(.half, for: .activitySummary)
+    layout.setWidth(.full, for: .dailyActivity)
+    let encoded = try JSONEncoder().encode(layout)
+    let options = try #require(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+    #expect(options["sectionWidths"] as? [String: String] == ["activitySummary": "half", "dailyActivity": "full"])
+    var restored = try JSONDecoder().decode(DashboardLayoutPreferences.self, from: encoded)
+    restored.setWidth(nil, for: .activitySummary)
+    #expect(restored.width(for: .activitySummary) == nil)
+    #expect(restored.width(for: .dailyActivity) == .full)
+    #expect(restored.columns == .double && restored.density == .compact)
 }
 
 @Test func appIconStylePersistsAndDefaultsToCeramicGlass() throws {

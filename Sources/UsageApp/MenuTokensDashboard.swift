@@ -28,7 +28,7 @@ struct MenuTokensDashboard: View {
         let calendar = Calendar.current
         let enabled = shown.cards || shown.heatmap || shown.trend || shown.models
         let key = BuildKey(revision: model.tokenMenuRevision, day: calendar.startOfDay(for: now),
-                           origin: origin, activityMonths: model.settings.activityCalendarMonths,
+                           origin: origin, activityMonths: model.settings.menuActivityCalendarMonths,
                            excluded: excluded, enabled: enabled)
         Group {
             if !enabled {

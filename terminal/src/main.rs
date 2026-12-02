@@ -1,9 +1,20 @@
 mod backend;
+mod claude;
+mod codex;
+mod desktop_rpc;
+mod extended;
+mod kimi;
+mod lmstudio;
+mod merge;
 mod pricing;
 mod providers;
 mod report;
+mod skills;
+mod source_database;
 mod speed;
+mod state;
 mod store;
+mod transcript;
 
 use backend::Backend;
 use chrono::{DateTime, Days, Duration, Local, NaiveDate, TimeZone, Utc};
@@ -43,6 +54,46 @@ fn run() -> Result<i32> {
         .first()
         .and_then(|arg| arg.to_str())
         .unwrap_or("overview");
+    if first == "__codex-file" {
+        let path = args
+            .get(1)
+            .filter(|_| args.len() == 2)
+            .ok_or("Supply the path to one Codex rollout.")?;
+        write_json(io::stdout().lock(), &codex::read(Path::new(path))?)?;
+        return Ok(0);
+    }
+    if first == "__read-transcripts" {
+        let provider = args
+            .get(1)
+            .and_then(|name| name.to_str())
+            .ok_or("Supply the transcript format.")?;
+        let paths: Vec<PathBuf> = serde_json::from_reader(io::BufReader::new(io::stdin().lock()))?;
+        write_json(io::stdout().lock(), &transcript::batch(provider, &paths))?;
+        return Ok(0);
+    }
+    if first == "__desktop-rpc" {
+        desktop_rpc::serve(&store::directory()?)?;
+        return Ok(0);
+    }
+    if first == "__skills" {
+        use std::io::Read;
+        let reply = serde_json::from_reader(io::stdin().lock().take(256_000))
+            .map_err(|error| error.into())
+            .and_then(|request| skills::request(&store::directory()?, request));
+        let reply = match reply {
+            Ok(result) => serde_json::json!({"result": result}),
+            Err(error) => serde_json::json!({"error": report::safe(&error.to_string())}),
+        };
+        write_json(io::stdout().lock(), &reply)?;
+        return Ok(0);
+    }
+    if first == "__merge-usage" {
+        let native = args.get(1).is_some_and(|mode| mode == "native");
+        let records = serde_json::from_reader(io::BufReader::new(io::stdin().lock()))?;
+        let updated = merge::records(&store::directory()?, records, native)?;
+        write_json(io::stdout().lock(), &updated)?;
+        return Ok(0);
+    }
     if matches!(first, "--version" | "version" | "-V") {
         println!("token-usage {}", env!("CARGO_PKG_VERSION"));
         return Ok(0);

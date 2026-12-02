@@ -1,19 +1,31 @@
 import Foundation
 
+struct CodexTurn: Decodable, Sendable {
+    let conversationID: String
+    let parentConversationID: String?
+    let project: String?
+    let model: String?
+    let timestamp: Date
+    let running: Bool
+
+    var key: ConversationKey { ConversationKey(provider: .codex, conversationID: conversationID, origin: nil) }
+}
+
 enum CodexAdapter {
     static func scan(_ context: ScanContext) -> SourceScan {
         let root = context.directory(".codex", environment: "CODEX_HOME")
         let recent = context.recentFrom != nil
-        let names = recent ? [:] : titles(at: root.appending(path: "session_index.jsonl"))
         let files = (recent ? ["sessions"] : ["sessions", "archived_sessions"]).flatMap {
             context.files(in: root.appending(path: $0)) {
                 $0.lastPathComponent.hasPrefix("rollout-")
                     && ["jsonl", "zst"].contains($0.pathExtension)
             }
         }
-        var scan = context.collect(files) { try parse($0, titles: names) }
-        if recent { return scan }
-        let index = CodexHistoryIndex(home: root, titles: names)
+        var scan = context.collectScans(files, transcriptFormat: "codex") { file in
+            SourceScan(records: try parse(file))
+        }
+        guard !scan.records.isEmpty else { return scan }
+        let index = context.codexHistory(at: root)
         for i in scan.records.indices {
             let record = scan.records[i]
             let parent = index.root(of: index.parents[record.conversationID] ?? record.parentConversationID)
@@ -145,16 +157,6 @@ enum CodexAdapter {
         }
     }
 
-    private static func titles(at url: URL) -> [String: String] {
-        var result: [String: String] = [:]
-        try? JSONLines.read(url) { record in
-            if let id = record["id"] as? String, let name = record["thread_name"] as? String {
-                result[id] = name
-            }
-        }
-        return result
-    }
-
     private static func decode(_ value: Any?) -> TokenCounts? {
         guard let object = value as? JSONObject else { return nil }
         let tokens = TokenCounts(
@@ -183,26 +185,38 @@ enum CodexAdapter {
     }
 }
 
-private struct CodexHistoryIndex {
-    var titles: [String: String]
+struct CodexHistoryIndex {
+    var titles: [String: String] = [:]
     var parents: [String: String] = [:]
 
-    init(home: URL, titles: [String: String]) {
-        self.titles = titles
+    static func database(in home: URL) -> URL? {
         let files = (try? FileManager.default.contentsOfDirectory(atPath: home.path)) ?? []
         let versions = files.compactMap { name -> (Int, String)? in
             guard name.hasPrefix("state_"), name.hasSuffix(".sqlite"),
                   let version = Int(name.dropFirst(6).dropLast(7)) else { return nil }
             return (version, name)
         }
-        guard let latest = versions.max(by: { $0.0 < $1.0 }),
-              let db = try? UsageSourceDatabase(home.appending(path: latest.1)) else { return }
+        return versions.max(by: { $0.0 < $1.0 }).map { home.appending(path: $0.1) }
+    }
+
+    init(titleFile: URL, database: URL?) {
+        try? JSONLines.read(titleFile) { record in
+            if let id = record["id"] as? String, let name = (record["thread_name"] as? String)?.nilIfEmpty {
+                titles[id] = name
+            }
+        }
+        guard let database, let db = try? UsageSourceDatabase(database) else { return }
         var columns = Set<String>()
         try? db.rows("PRAGMA table_info(threads)") { if let name = $0.text(1) { columns.insert(name) } }
         let title = columns.contains("name") ? "coalesce(nullif(name,''),title)" : "title"
         try? db.rows("SELECT id, substr(\(title),1,180) FROM threads") { row in
-            if let id = row.text(0), let name = row.text(1), self.titles[id] == nil {
+            if let id = row.text(0), let name = row.text(1)?.nilIfEmpty, self.titles[id] == nil {
                 self.titles[id] = name
+            }
+        }
+        if columns.contains("attached_thread_parent_id") {
+            try? db.rows("SELECT attached_thread_parent_id, id FROM threads WHERE attached_thread_parent_id IS NOT NULL") { row in
+                if let parent = row.text(0)?.nilIfEmpty, let child = row.text(1), parent != child { parents[child] = parent }
             }
         }
         try? db.rows("SELECT parent_thread_id, child_thread_id FROM thread_spawn_edges") { row in
@@ -221,9 +235,12 @@ private struct CodexHistoryIndex {
 enum ClaudeAdapter {
     static func scan(_ context: ScanContext) -> SourceScan {
         let home = context.directory(".claude", environment: "CLAUDE_CONFIG_DIR")
-        return context.collect(context.files(in: home.appending(path: "projects")) {
+        let files = context.files(in: home.appending(path: "projects")) {
             $0.pathExtension == "jsonl"
-        }, parse: parse)
+        }
+        return context.collectScans(files, transcriptFormat: "claude") {
+            SourceScan(records: try parse($0))
+        }
     }
 
     static func parse(_ url: URL) throws -> [UsageRecord] {

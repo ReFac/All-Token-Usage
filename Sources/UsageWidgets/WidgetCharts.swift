@@ -19,13 +19,15 @@ struct WidgetTrend: View {
             switch style {
             case .bars:
                 let stride = size.width / CGFloat(points.count)
-                let width = max(1, stride * 0.72)
+                let width = stride * 0.72
                 for (index, point) in points.enumerated() {
                     guard let total = point.total, total > 0 else { continue }
                     let height = max(1, bottom * Double(total) / maximum)
                     let rect = CGRect(x: (CGFloat(index) + 0.5) * stride - width / 2,
                                       y: bottom - height, width: width, height: height)
-                    context.fill(Path(roundedRect: rect, cornerRadius: min(width / 2, 2)),
+                    let radius = min(width / 2, height, 2)
+                    let outline = UnevenRoundedRectangle(topLeadingRadius: radius, topTrailingRadius: radius)
+                    context.fill(outline.path(in: rect),
                                  with: .color(palette.accent.opacity(index == points.count - 1 ? 1 : 0.73)))
                 }
             case .line:

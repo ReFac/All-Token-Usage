@@ -38,6 +38,7 @@ enum ExtendedCollector {
     static func invoke(_ payload: Data, paths: AppPaths, traeCredentials: [String: String] = [:]) throws -> ProcessCapture.Result {
         let fileManager = FileManager.default
         var subprocessEnvironment = ProcessInfo.processInfo.environment.filter { !localTraeKeys.contains($0.key) }
+        if let executable = RustCollector.executableURL { subprocessEnvironment["TOKEN_USAGE_FRONTEND"] = executable.path }
         for (key, value) in traeCredentials where localTraeKeys.contains(key) { subprocessEnvironment[key] = value }
         let executable = URL(fileURLWithPath: CommandLine.arguments[0]).standardizedFileURL.resolvingSymlinksInPath()
         let companions = [executable.deletingLastPathComponent().appending(path: "RemoteAgent"), Bundle.main.resourceURL?.appending(path: "RemoteAgent"), paths.dataDirectory.appending(path: "RemoteAgent")]

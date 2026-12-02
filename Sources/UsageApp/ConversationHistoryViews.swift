@@ -1,7 +1,7 @@
 import SwiftUI
 import UsageCore
 
-struct HistoryProjectKey: Codable, Hashable {
+struct HistoryProjectKey: Codable, Hashable, Sendable {
     let path: String?
     let origin: String?
 
