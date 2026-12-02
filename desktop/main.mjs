@@ -1,17 +1,18 @@
 import { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, nativeTheme, net, protocol, screen, session, shell, Tray } from 'electron'
 import { spawn } from 'node:child_process'
-import { mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rename, rm, symlink, writeFile } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
 import { isAbsolute, join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { CollectorWorker, terminalCommand } from './worker.mjs'
-import { checkNotice, checkRelease, installRelease, launchDetached, stageRelease } from './updates.mjs'
+import { installRelease, launchDetached, releaseClient } from './updates.mjs'
 
 const title = 'All Token Usage'
 const entryPoint = 'all-token://app/index.html'
 const directory = fileURLToPath(new URL('.', import.meta.url))
 const workspace = fileURLToPath(new URL('..', import.meta.url))
 const packaged = app.isPackaged
+const { checkNotice, checkRelease, stageRelease } = releaseClient(packaged)
 const smoke = process.argv.includes('--desktop-smoke')
 const terminalFlag = process.argv.indexOf('--terminal')
 const logoDirectory = packaged ? join(process.resourcesPath, 'ProviderLogos') : join(workspace, 'Sources', 'UsageApp', 'ProviderLogos')
@@ -212,11 +213,7 @@ function applyPreferences(settings, snapshot) {
     }
   }
   if (snapshot) {
-    const label = settings.menuBarOptions?.label
-    const value = snapshot.summary
-    trayLabel = snapshot.trayLabel && label !== 'iconOnly' ? snapshot.trayLabel
-      : label === 'spendTotal' && value?.cost?.pricedEvents
-        ? Intl.NumberFormat('en', { style: 'currency', currency: 'USD' }).format(value.cost.estimatedUSD) : ''
+    trayLabel = settings.menuBarOptions?.label === 'iconOnly' ? '' : (snapshot.trayLabel || '')
   }
   updateTraySpeed(settings)
   renderTrayTooltip()
@@ -253,10 +250,9 @@ function updateTraySpeed(settings) {
     if (traySpeedConfig !== config) return
     let display = ''
     try {
-      const { sessions, windowSeconds } = await collector.request('liveSpeed', { origin, tray: true, refreshRemote: origin !== 'local' })
+      const { sessions, tokensPerSecond } = await collector.request('liveSpeed', { origin, tray: true, refreshRemote: origin !== 'local' })
       if (sessions.length) {
-        const amount = sessions.reduce((sum, row) => sum + row.output, 0) / windowSeconds
-        display = number.format(amount) + '/s'
+        display = number.format(tokensPerSecond) + '/s'
       }
     } catch {
       // Leave the tooltip free of a stale rate when local usage cannot be read.
@@ -362,14 +358,12 @@ async function installTerminal() {
     throw error
   })
   if (previous !== null && !previous.includes(launcher)) return { path, existing: true }
-  const runtime = join(process.resourcesPath, 'remote')
   const command = terminalCommand(true)
   const text = windows
-    ? '@echo off\r\nrem ' + launcher + '\r\nset "TOKEN_USAGE_RUNTIME_DIR=' + runtime.replaceAll('%', '%%') +
-      '"\r\n"' + command.entry.replaceAll('%', '%%') + '" %*\r\n'
+    ? '@echo off\r\nrem ' + launcher + '\r\n"' + command.entry.replaceAll('%', '%%') + '" %*\r\n'
     : '#!/bin/sh\n# ' + launcher + '\n' + (process.env.APPIMAGE
       ? 'exec ' + posixLiteral(process.env.APPIMAGE) + ' --terminal "$@"\n'
-      : 'export TOKEN_USAGE_RUNTIME_DIR=' + posixLiteral(runtime) + '\nexec ' + posixLiteral(command.entry) + ' "$@"\n')
+      : 'exec ' + posixLiteral(command.entry) + ' "$@"\n')
   if (previous !== text) {
     await mkdir(target, { recursive: true })
     const staging = await mkdtemp(join(target, '.all-token-launcher-'))
@@ -428,7 +422,7 @@ function installHandlers() {
     }
     if (method === 'refresh') return refresh(params)
     if (method === 'skills') {
-      const longOperation = params?.action === 'syncAll' || params?.action === 'undo'
+      const longOperation = Boolean(params?.host) || ['syncAll', 'undo', 'bulkInstall', 'bulkUninstall'].includes(params?.action)
       try { return await skillsWorker.request(method, params, longOperation ? 300_000 : 115_000) }
       finally { skillsWorker.closeWhenIdle() }
     }
@@ -537,6 +531,7 @@ async function smokeCheck() {
       }.toString() + ")()")
     }
     if (passed) passed = await smokeOverviewWidths()
+    if (passed) passed = await smokeChartPeriods()
     if (passed) {
       for (const page of ['models', 'conversations', 'outputSpeed', 'sources', 'accounts', 'remote', 'pricing', 'miniApps', 'settings']) {
         const exists = await dashboard.webContents.executeJavaScript(
@@ -611,6 +606,34 @@ async function smokeCheck() {
   }
 }
 
+async function smokeChartPeriods() {
+  return dashboard.webContents.executeJavaScript('(' + async function () {
+    const segment = index => document.querySelectorAll('[data-sort-id="dailyUsage"] .an-grouping button')[index]
+    const selected = index => segment(index)?.getAttribute('aria-pressed') === 'true'
+    const switchTo = async period => {
+      const picker = document.querySelector('select[aria-label="Period"]')
+      picker.value = period
+      picker.dispatchEvent(new Event('change', { bubbles: true }))
+      const deadline = Date.now() + 5000
+      while (Date.now() < deadline) {
+        if (!picker.isConnected && document.querySelector('select[aria-label="Period"]')?.value === period) return true
+        await new Promise(resolve => setTimeout(resolve, 25))
+      }
+      return false
+    }
+    for (const preferred of [0, 1]) {
+      segment(preferred).click()
+      for (const period of ['today', 'last24h']) {
+        if (!await switchTo(period) || !segment(0)?.disabled || !selected(1)) return false
+        segment(0).click()
+        if (!selected(1)) return false
+        if (!await switchTo('week') || segment(0)?.disabled || !selected(preferred)) return false
+      }
+    }
+    return switchTo('all')
+  }.toString() + ')()')
+}
+
 async function smokeOverviewWidths() {
   const read = () => dashboard.webContents.executeJavaScript("(" + function () {
     const content = document.querySelector('#content')
@@ -663,7 +686,8 @@ async function smokeSkillsManager() {
     const target = (name, skill) => row(skill)?.querySelector('[aria-label^="' + name + ' · "]')
     const action = title => [...document.querySelectorAll('.skill-page button')].find(button => button.textContent === title)
     const tool = name => [...document.querySelectorAll('dialog fieldset label')]
-      .find(label => label.textContent.startsWith(name))?.querySelector('input')
+      .find(label => label.querySelector('input')?.getAttribute('aria-label') === name ||
+        label.textContent.startsWith(name))?.querySelector('input')
     const commit = () => document.querySelector('dialog button[value="confirm"]').click()
     const tab = title => [...document.querySelectorAll('.skill-tab')].find(button => button.textContent === title)
     if (document.querySelector('nav[aria-label="Mini Apps"] [data-navigation="miniApps"]')?.textContent !== 'Skills Manager' ||
@@ -673,11 +697,17 @@ async function smokeSkillsManager() {
 
     if (!await waitFor(row) || row().querySelectorAll('.skill-target').length !== 8 ||
         row().querySelector('.skill-description')?.textContent !== 'Local example for the desktop Skills Manager.') return false
-    if (target('Claude Code')?.dataset.status !== 'local' || target('Claude Code').disabled) return false
+    if (target('Claude Code')?.dataset.status !== 'local' || target('Claude Code').disabled ||
+        !target('Claude Code').querySelector('.skill-check') || target('Claude Code').querySelector('.skill-lock')) return false
+    const linked = target('Codex', 'atu-smoke-protected')
+    if (!linked?.querySelector('.skill-check') || !linked.querySelector('.skill-lock') ||
+        !row('atu-smoke-protected').querySelector('.skill-quick-remove')?.disabled) return false
+    const host = document.querySelector('[aria-label="Skill host"]')
+    if ([...host.options].map(option => option.value).sort().join(',') !== ',fixture-linux.invalid,fixture-windows.invalid') return false
     target('Claude Code').click()
-    if (!await waitFor(() => tool('Claude Code')?.checked && tool('Claude Code').disabled)) return false
-    document.querySelector('dialog button[type="button"]').click()
-    if (!await waitFor(() => !document.querySelector('dialog[open]'))) return false
+    if (!await waitFor(() => !tab('History').disabled && target('Claude Code')?.dataset.status !== 'local')) return false
+    action('Undo')?.click()
+    if (!await waitFor(() => target('Claude Code')?.dataset.status === 'local')) return false
     if (target('Codex')?.dataset.status !== 'off') return false
     target('Codex').click()
     if (!await waitFor(() => document.querySelector('dialog[open]'))) return false
@@ -694,16 +724,39 @@ async function smokeSkillsManager() {
     for (const label of document.querySelectorAll('dialog fieldset label')) {
       if (!['Claude Code', 'Codex'].includes(label.textContent)) label.querySelector('input').click()
     }
+    const keep = document.querySelector('dialog [aria-label="Keep history"]')
+    if (keep?.value !== '24') return false
+    keep.value = '168'
     commit()
     if (!await waitFor(() => row()?.querySelectorAll('.skill-target').length === 2)) return false
-    action('Sync all skills')?.click()
+    const selected = name => row(name)?.querySelector('input[data-entry]')
+    if (!action('Install selected')?.disabled || !action('Uninstall selected')?.disabled) return false
+    selected('atu-smoke-extra').click()
+    action('Install selected').click()
+    if (!await waitFor(() => tool('Codex')?.checked)) return false
+    commit()
     if (!await waitFor(() => target('Codex', 'atu-smoke-extra')?.dataset.status === 'synced')) return false
-    if (target('Codex')?.dataset.status !== 'synced') return false
-    action('Undo')?.click()
+    if (!target('Codex', 'atu-smoke-extra').querySelector('.skill-check') ||
+        target('Codex', 'atu-smoke-extra').querySelector('.skill-lock')) return false
+    selected('atu-smoke-extra').click()
+    action('Uninstall selected').click()
+    if (!await waitFor(() => tool('Codex')?.checked && tool('Claude Code')?.checked)) return false
+    tool('Claude Code').click()
+    commit()
+    if (!await waitFor(() => target('Codex', 'atu-smoke-extra')?.dataset.status === 'off')) return false
+    if (target('Codex')?.dataset.status !== 'synced' || target('Claude Code', 'atu-smoke-extra')?.dataset.status !== 'local') return false
+    tab('History').click()
+    if (!await waitFor(() => action('Roll back') && !action('Roll back').disabled)) return false
+    action('Roll back').click()
+    if (!await waitFor(() => tab('My Skills') && !tab('My Skills').disabled)) return false
+    tab('My Skills').click()
+    if (!await waitFor(() => target('Codex', 'atu-smoke-extra')?.dataset.status === 'synced')) return false
+    row('atu-smoke-extra').querySelector('.skill-quick-remove').click()
     if (!await waitFor(() => target('Codex', 'atu-smoke-extra')?.dataset.status === 'off')) return false
     if (target('Codex')?.dataset.status !== 'synced') return false
     action('CLI settings')?.click()
-    if (!await waitFor(() => tool('Codex')?.checked && !tool('Gemini CLI')?.checked)) return false
+    if (!await waitFor(() => tool('Codex')?.checked && !tool('Gemini CLI')?.checked) ||
+        document.querySelector('dialog [aria-label="Keep history"]')?.value !== '168') return false
     const showAll = [...document.querySelectorAll('dialog button')].find(button => button.textContent === 'Select all')
     showAll?.click()
     commit()
@@ -742,19 +795,35 @@ async function smokeSkillsManager() {
 }
 
 async function smokeLiveOutput() {
+  // Start the live turn when this test begins. Earlier UI checks can outlast its 30-second window.
+  const usagePath = join(process.env.TOKEN_USAGE_DATA_DIR, 'usage.json')
+  const records = JSON.parse(await readFile(usagePath, 'utf8'))
+  const childTurn = records['test-1']
+  childTurn.timestamp = new Date().toISOString()
+  childTurn.tokens.output += 1
+  await writeFile(usagePath + '.tmp', JSON.stringify(records))
+  await rename(usagePath + '.tmp', usagePath)
   return dashboard.webContents.executeJavaScript('(' + (async function () {
     const scope = document.querySelector('select[aria-label="Devices"]')
     const values = [...(scope?.options || [])].map(option => option.value)
     if (values.join(',') !== 'all,local,remote:fixture-linux.invalid,remote:fixture-windows.invalid' || scope.value !== 'all') return false
-    scope.value = 'local'
-    scope.dispatchEvent(new Event('change'))
     // The smoke window runs hidden. Exercise the live observer without making SSH requests.
     Object.defineProperty(document, 'hidden', { configurable: true, value: false })
     try {
+      scope.value = 'local'
+      scope.dispatchEvent(new Event('change'))
       const until = Date.now() + 8000
       while (Date.now() < until) {
-        const detail = document.querySelector('main')?.textContent
-        if (detail?.includes('Parent conversation title')) return !detail.includes('Child conversation title')
+        const family = [...document.querySelectorAll('[data-speed-family]')].find(row => row.textContent.includes('Parent conversation title'))
+        if (family) {
+          if (family.getAttribute('aria-expanded') !== 'false' || family.parentElement.textContent.includes('Child conversation title')) return false
+          family.click()
+          const child = family.parentElement.querySelector('.an-speed-member')
+          if (family.getAttribute('aria-expanded') !== 'true' || !child?.textContent.includes('Child conversation title')
+              || child.querySelector('.mono')?.textContent !== family.querySelector('.mono')?.textContent) return false
+          family.click()
+          return family.getAttribute('aria-expanded') === 'false' && !family.parentElement.textContent.includes('Child conversation title')
+        }
         await new Promise(resolve => setTimeout(resolve, 75))
       }
       return false
@@ -781,11 +850,16 @@ async function start() {
     process.env[homeVariable] = join(smokeRoot, 'home')
     const fixtures = join(process.env.CLAUDE_CONFIG_DIR, 'skills', 'atu-smoke-skill')
     const extraSkill = join(process.env.CLAUDE_CONFIG_DIR, 'skills', 'atu-smoke-extra')
+    const protectedSkill = join(smokeRoot, 'third-party', 'atu-smoke-protected')
+    const codexSkills = join(process.env.CODEX_HOME, 'skills')
     const skillData = join(process.env.TOKEN_USAGE_DATA_DIR, 'mini-apps', 'skills')
     await Promise.all([mkdir(join(smokeRoot, 'electron')), mkdir(fixtures, { recursive: true }),
-      mkdir(extraSkill, { recursive: true }), mkdir(skillData, { recursive: true })])
+      mkdir(extraSkill, { recursive: true }), mkdir(protectedSkill, { recursive: true }),
+      mkdir(codexSkills, { recursive: true }), mkdir(skillData, { recursive: true })])
     await Promise.all([
       writeFile(join(fixtures, 'SKILL.md'), '---\nname: atu-smoke-skill\ndescription: >-\n  Local example for the\n  desktop Skills Manager.\n---\n'),
+      writeFile(join(protectedSkill, 'SKILL.md'), '---\nname: atu-smoke-protected\n---\n'),
+      symlink(protectedSkill, join(codexSkills, 'atu-smoke-protected'), process.platform === 'win32' ? 'junction' : 'dir'),
       writeFile(join(extraSkill, 'SKILL.md'), '---\nname: atu-smoke-extra\ndescription: A second local skill.\n---\n'),
       writeFile(join(skillData, 'public-catalog.json'), JSON.stringify([
         { id: 'atu-smoke-catalog', slug: 'atu-smoke-catalog', name: 'atu-smoke-catalog', description: 'Catalog example.' }

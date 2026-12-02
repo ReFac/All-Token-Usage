@@ -11,7 +11,7 @@ import Testing
     defer { try? FileManager.default.removeItem(at: url) }
     try frame.write(to: url)
 
-    let records = try CodexAdapter.parse(url)
+    let records = try RustCollector.transcript(url, format: "codex")
     #expect(records.count == 1)
     let record = try #require(records.first)
     #expect(record.conversationID == "compressed-session")

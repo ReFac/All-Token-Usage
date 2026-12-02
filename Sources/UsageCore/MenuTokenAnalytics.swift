@@ -37,6 +37,9 @@ public struct MenuTokenAnalytics: Sendable {
         let nextDay = calendar.date(byAdding: .day, value: 1, to: day) ?? now
         let timeGrouping = UsageTimeGrouping(timestamps: [], end: now, calendar: calendar)
 
+        let rolling = UsageTimeGrouping(rollingDayEnding: now, calendar: calendar)
+        var rollingHours: [Date: MeasuredCount] = [:]
+        var rollingRecords: [UsageRecord] = []
         var daily: [Date: MeasuredCount] = [:]
         var hourly: [Date: MeasuredCount] = [:]
         var byRange: [MenuTokenTrendRange: [String?: MeasuredCount]] = [:]
@@ -51,6 +54,11 @@ public struct MenuTokenAnalytics: Sendable {
             guard let time = row.timestamp, time <= now else { continue }
             let localDay = calendar.startOfDay(for: time)
             daily[localDay, default: MeasuredCount()].append(tokens)
+            if let hour = rolling.interval(containing: time, granularity: .hour) {
+                rollingHours[hour.start, default: MeasuredCount()].append(tokens)
+                rollingRecords.append(row)
+                byRange[.last24h, default: [:]][row.model, default: MeasuredCount()].append(tokens)
+            }
             if time >= month {
                 monthlyRecords.append(row)
                 byRange[.month, default: [:]][row.model, default: MeasuredCount()].append(tokens)
@@ -69,6 +77,7 @@ public struct MenuTokenAnalytics: Sendable {
         }
 
         cards = [
+            .last24h: UsageSummary(rollingRecords, pricing: snapshot.pricing),
             .day: UsageSummary(dailyRecords, pricing: snapshot.pricing),
             .week: UsageSummary(weeklyRecords, pricing: snapshot.pricing),
             .month: UsageSummary(monthlyRecords, pricing: snapshot.pricing),
@@ -76,6 +85,7 @@ public struct MenuTokenAnalytics: Sendable {
         models = byRange.mapValues(Self.rank)
         activity = Self.buckets(from: calendarStart, until: nextDay, component: .day, calendar: calendar, counts: daily)
         trends = [
+            .last24h: rolling.hoursOfSingleDay.map { Self.point($0.start, count: rollingHours[$0.start]) },
             .day: timeGrouping.hoursOfSingleDay.map { Self.point($0.start, count: hourly[$0.start]) },
             .week: Self.buckets(from: week, until: nextDay, component: .day, calendar: calendar, counts: daily),
             .month: Self.buckets(from: month, until: nextDay, component: .day, calendar: calendar, counts: daily),

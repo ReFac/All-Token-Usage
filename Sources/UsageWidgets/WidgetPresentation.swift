@@ -7,11 +7,20 @@ struct WidgetPeriodSummary {
     let costIsPartial: Bool
 
     init(_ values: [UsageWidgetDay]) {
-        total = widgetTokenSum(values.compactMap(\.total))
-        totalIsPartial = values.contains { $0.totalEvents < $0.events }
-        let costs = values.compactMap(\.cost)
-        cost = costs.isEmpty ? nil : costs.reduce(0, +)
-        costIsPartial = values.contains { $0.pricedEvents < $0.events }
+        self.init(values, total: \.total, cost: \.cost, events: \.events, measured: \.totalEvents, priced: \.pricedEvents)
+    }
+
+    init(_ values: [UsageWidgetModelDay]) {
+        self.init(values, total: \.total, cost: \.cost, events: \.events, measured: \.totalEvents, priced: \.pricedEvents)
+    }
+
+    private init<Row>(_ rows: [Row], total: KeyPath<Row, Int64?>, cost: KeyPath<Row, Double?>,
+                      events: KeyPath<Row, Int>, measured: KeyPath<Row, Int>, priced: KeyPath<Row, Int>) {
+        self.total = widgetTokenSum(rows.compactMap { $0[keyPath: total] })
+        totalIsPartial = rows.contains { $0[keyPath: measured] < $0[keyPath: events] }
+        let amounts = rows.compactMap { $0[keyPath: cost] }
+        self.cost = amounts.isEmpty ? nil : amounts.reduce(0, +)
+        costIsPartial = rows.contains { $0[keyPath: priced] < $0[keyPath: events] }
     }
 }
 
@@ -32,10 +41,18 @@ struct WidgetDataView {
     let entry: UsageWidgetEntry
     let calendar = Calendar.current
     let data: UsageWidgetSnapshot?
+    let hourly: [UsageWidgetModelDay]
 
     init(entry: UsageWidgetEntry) {
         self.entry = entry
-        data = entry.isPlaceholder ? WidgetFixture.sample(ending: entry.date) : entry.data
+        let snapshot = entry.isPlaceholder ? WidgetFixture.sample(ending: entry.date) : entry.data
+        data = snapshot
+        if let interval = entry.period.hourlyInterval(ending: entry.date) {
+            hourly = snapshot?.hourlyModels(in: interval,
+                                            host: entry.host.id, provider: entry.provider) ?? []
+        } else {
+            hourly = []
+        }
     }
 
     var accounts: [UsageWidgetAccount] {
@@ -43,11 +60,21 @@ struct WidgetDataView {
     }
 
     func summary(for period: WidgetPeriod) -> WidgetPeriodSummary {
-        WidgetPeriodSummary(days(in: period.range(ending: entry.date, calendar: calendar)))
+        if period == .last24h { return WidgetPeriodSummary(hourly) }
+        return WidgetPeriodSummary(days(in: period.range(ending: entry.date, calendar: calendar)))
     }
 
     func points(for period: WidgetPeriod) -> [WidgetDayPoint] {
         let range = period.range(ending: entry.date, calendar: calendar)
+        if let interval = period.hourlyInterval(ending: entry.date, calendar: calendar) {
+            let buckets = Dictionary(grouping: hourly, by: \.day)
+            return (0..<Int(ceil(interval.duration / 3600))).map { hour in
+                let date = interval.start.addingTimeInterval(Double(hour) * 3600)
+                let values = buckets[date] ?? []
+                return WidgetDayPoint(date: date, total: widgetTokenSum(values.compactMap(\.total)),
+                                      events: values.reduce(0) { $0 + $1.events })
+            }
+        }
         let grouped = Dictionary(grouping: days(in: range)) { calendar.startOfDay(for: $0.day) }
         var date = range.lowerBound
         var result: [WidgetDayPoint] = []
@@ -63,7 +90,7 @@ struct WidgetDataView {
 
     func ranks(for period: WidgetPeriod, language: WidgetLanguage) -> [WidgetRankedModel] {
         let range = period.range(ending: entry.date, calendar: calendar)
-        let values = data?.models.filter {
+        let values = period == .last24h ? hourly : data?.models.filter {
             range.contains(calendar.startOfDay(for: $0.day)) && (entry.provider == nil || $0.provider == entry.provider)
                 && UsageWidgetSnapshot.includes($0.origin, in: entry.host.id)
         } ?? []
@@ -118,7 +145,14 @@ enum WidgetFixture {
                                           remainingAmount: nil, limitAmount: nil, unit: nil)
             return UsageWidgetAccount(provider: provider, planName: nil, windows: [quota], checkedAt: date)
         }
-        return UsageWidgetSnapshot(generatedAt: date, days: groups.map(\.0), models: groups.map(\.1), accounts: quotas)
+        let recent = groups.prefix(3).enumerated().map { index, pair in
+            WidgetSampleSeries(provider: pair.1.provider, origin: nil, model: pair.1.model, samples: (0..<3).map { offset in
+                WidgetUsageSample(date: date.addingTimeInterval(-Double(1 + index * 7 + offset) * 3600),
+                                  tokens: pair.1.total.map { $0 / 3 }, cost: pair.1.cost.map { $0 / 3 })
+            })
+        }
+        return UsageWidgetSnapshot(generatedAt: date, days: groups.map(\.0), models: groups.map(\.1), accounts: quotas,
+                                   recentUsage: recent)
     }
 }
 

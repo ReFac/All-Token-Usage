@@ -38,6 +38,8 @@ struct DashboardView: View {
     @Bindable var model: UsageAppModel
     @Environment(\.appPalette) private var palette
     @State private var editingRange = false
+    @Environment(\.dashboardWindowVisible) private var windowVisible
+    @State private var rollingEnd = Date()
     @State private var widgetQuotaOpen: UUID?
     @State private var widgetPeriodOverride = false
     @State private var widgetHostOverride: UsageOrigin?
@@ -81,12 +83,28 @@ struct DashboardView: View {
     private var filters: DashboardFilters { model.settings.dashboardFilters ?? DashboardFilters() }
     private var customRange: DateInterval? { filters.customRange }
     private var window: UsageWindow {
-        if widgetPeriodOverride || (filters.window == .custom && customRange == nil) { return .all }
+        if widgetPeriodOverride { return widgetProviderOverride?.period ?? .all }
+        if filters.window == .custom && customRange == nil { return .all }
         return filters.window
     }
     private var origin: UsageOrigin { widgetHostOverride ?? filters.origin }
-    private var from: Date? { window == .custom ? customRange?.start : window.since }
-    private var until: Date? { window == .custom ? customRange?.end : nil }
+    private var from: Date? {
+        switch window {
+        case .last24h: rollingEnd.addingTimeInterval(-86400)
+        case .custom: customRange?.start
+        default: window.since
+        }
+    }
+    private var until: Date? {
+        switch window {
+        case .last24h: rollingEnd
+        case .custom: customRange?.end
+        default: nil
+        }
+    }
+    private var updatesRollingRange: Bool {
+        windowVisible && window == .last24h && DashboardPage.usagePages.contains(model.page)
+    }
     private var chartEnd: Date { until.map { $0.addingTimeInterval(-0.001) } ?? Date() }
     private var customSingleDay: Bool {
         guard window == .custom, let customRange else { return false }
@@ -196,7 +214,7 @@ struct DashboardView: View {
                 case .sources:
                     SourcesView(model: model)
                 case .skills:
-                    SkillsManagerView(language: l)
+                    SkillsManagerView(language: l, remoteHosts: model.settings.remoteHosts)
                 case .settings:
                     PreferencesView(model: model)
                 }
@@ -267,6 +285,13 @@ struct DashboardView: View {
         .environment(\.providerLogoStyle, model.settings.providerLogoStyle)
         .tint(palette.accent)
         .frame(minWidth: 850, minHeight: 600)
+        .task(id: updatesRollingRange) {
+            guard updatesRollingRange else { return }
+            while !Task.isCancelled {
+                rollingEnd = Date()
+                try? await Task.sleep(for: .seconds(60))
+            }
+        }
         .sheet(isPresented: $editingRange) {
             DashboardDateRangeSheet(range: customRange, language: l) { selected in
                 widgetPeriodOverride = false
@@ -416,7 +441,7 @@ struct DashboardView: View {
     private func dailyUsage(_ report: DashboardOverviewReport) -> some View {
         if let chart = report.chart {
             ProviderDailyChart(buckets: chart, language: l, hourly: customSingleDay,
-                               preferences: $model.interface.dailyUsage, showsLastThirtyDays: window == .all)
+                               lockHourly: window.requiresHourlyChart, preferences: $model.interface.dailyUsage, showsLastThirtyDays: window == .all)
                 .id(window == .custom ? customRange : nil)
         }
     }
@@ -572,14 +597,14 @@ struct DashboardView: View {
 
     private func activityHeatmap(_ report: DashboardOverviewReport) -> some View {
         let layout: DailyHeatmap.Layout = switch window {
-        case .today: .hours
+        case .today, .last24h: .hours
         case .week: .week
         case .month: .month
         case .custom where customSingleDay: .hours
         case .all, .custom: .calendar
         }
         return DailyHeatmap(records: report.activityRecords, activity: report.activity, language: l, since: from,
-                            through: chartEnd, layout: layout, months: calendarMonths, adaptive: adaptiveCalendar, revision: report.revision)
+                            through: chartEnd, rollingEnd: window == .last24h ? rollingEnd : nil, layout: layout, months: calendarMonths, adaptive: adaptiveCalendar, revision: report.revision)
     }
 
     private func activitySummary(_ report: DashboardOverviewReport) -> some View {
@@ -613,7 +638,7 @@ struct DashboardView: View {
     }
 
     private var cursorAccountUsage: some View {
-        CursorAccountUsageView(model: model, since: window == .custom ? from : window.sinceUTC, until: until)
+        CursorAccountUsageView(model: model, since: window == .custom || window == .last24h ? from : window.sinceUTC, until: until)
     }
 
     private func providerMetrics(_ report: DashboardOverviewReport) -> some View {
@@ -1362,6 +1387,7 @@ extension UsageWindow {
         switch self {
         case .all, .custom: return nil
         case .today: return today
+        case .last24h: return Date().addingTimeInterval(-86400)
         case .week: return calendar.date(byAdding: .day, value: -6, to: today)
         case .month: return calendar.date(byAdding: .day, value: -29, to: today)
         }
@@ -1371,6 +1397,7 @@ extension UsageWindow {
         switch self {
         case .all: language.text("All time", "全部时间")
         case .today: language.text("Today", "今天")
+        case .last24h: language.text("Last 24 hours", "最近 24 小时")
         case .week: language.text("Last 7 days", "最近 7 天")
         case .month: language.text("Last 30 days", "最近 30 天")
         case .custom: language.text("Custom date range…", "自定义日期范围…")
@@ -1575,21 +1602,23 @@ private struct ProviderDailyChart: View {
     @State private var narrow = false
     private let preferences: Binding<DailyUsagePreferences>?
     private let initialHourly: Bool
+    private let lockHourly: Bool
     @Environment(\.compactDashboardSections) private var compact
 
     init(
         buckets: UsageChartBuckets, language: AppLanguage, hourly: Bool = false,
-        preferences: Binding<DailyUsagePreferences>? = nil, showsLastThirtyDays: Bool = false
+        lockHourly: Bool = false, preferences: Binding<DailyUsagePreferences>? = nil, showsLastThirtyDays: Bool = false
     ) {
         self.buckets = buckets
         self.language = language
         self.preferences = preferences
         self.showsLastThirtyDays = showsLastThirtyDays
         initialHourly = hourly
+        self.lockHourly = lockHourly
     }
 
     private var selection: Binding<DailyUsagePreferences> { preferences ?? $localPreferences }
-    private var hourly: Bool { selection.wrappedValue.hourly ?? initialHourly }
+    private var hourly: Bool { lockHourly || (selection.wrappedValue.hourly ?? initialHourly) }
     private var visible: Set<TokenSeries> { selection.wrappedValue.visible ?? Set(TokenSeries.allCases) }
 
     private struct Segment: Identifiable {
@@ -1673,7 +1702,7 @@ private struct ProviderDailyChart: View {
                         AxisMarks(values: hourTicks) {
                             AxisGridLine()
                             AxisTick()
-                            AxisValueLabel(format: .dateTime.hour().locale(language.locale))
+                            AxisValueLabel(format: .dateTime.hour().minute().locale(language.locale))
                         }
                     } else if !hourly && singleDay {
                         AxisMarks(values: [grouping.domain.start]) {
@@ -1728,11 +1757,11 @@ private struct ProviderDailyChart: View {
 
     private var groupingPicker: some View {
         Picker(language.text("Group by", "汇总粒度"), selection: Binding(
-            get: { hourly }, set: { selection.wrappedValue.hourly = $0 }
+            get: { hourly }, set: { if !lockHourly { selection.wrappedValue.hourly = $0 } }
         )) {
-            Text(language.text("Day", "天")).tag(false)
+            Text(language.text("Day", "天")).tag(false).disabled(lockHourly)
             Text(language.text("Hour", "小时")).tag(true)
-        }.pickerStyle(.segmented).labelsHidden().fixedSize()
+        }.pickerStyle(.segmented).labelsHidden().fixedSize().disabled(lockHourly)
     }
 
     private func drawStack(_ stack: [Segment], interval: DateInterval, proxy: ChartProxy, in context: GraphicsContext) {
@@ -1794,6 +1823,7 @@ private struct DailyHeatmap: View {
     let language: AppLanguage
     let since: Date?
     let through: Date
+    let rollingEnd: Date?
     let layout: Layout
     let months: Int
     let adaptive: Bool
@@ -1810,7 +1840,8 @@ private struct DailyHeatmap: View {
         let today = calendar.startOfDay(for: through)
         let calendarStart = UsageTimeGrouping.activityCalendarStart(months: months, through: through, calendar: calendar)
         let earliest = min(today, max(calendarStart, since.map { calendar.startOfDay(for: $0) } ?? calendarStart))
-        let grouping = UsageTimeGrouping(timestamps: [], start: earliest, end: through, calendar: calendar)
+        let grouping = rollingEnd.map { UsageTimeGrouping(rollingDayEnding: $0, calendar: calendar) }
+            ?? UsageTimeGrouping(timestamps: [], start: earliest, end: through, calendar: calendar)
         let latest = layout == .calendar && adaptive
             ? ActivityCalendarSpan.firstVisibleDay(width: calendarWidth, earliest: earliest, today: today, calendar: calendar)
             : earliest

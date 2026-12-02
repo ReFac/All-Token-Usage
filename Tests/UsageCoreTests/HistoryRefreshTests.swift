@@ -64,17 +64,6 @@ import Testing
     #expect(try #require(automatic?.lastSyncedAt) > #require(collected.lastSyncedAt))
 }
 
-@Test func streamedJSONLinesHandlesLongRecordsAndUnterminatedTail() throws {
-    let url = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
-    defer { try? FileManager.default.removeItem(at: url) }
-    let longText = String(repeating: "x", count: 860_000)
-    try Data("{\"value\":1}\n{\"value\":2,\"text\":\"\(longText)\"}\n\n{\"value\":3}".utf8)
-        .write(to: url)
-    var values: [Int] = []
-    try JSONLines.read(url) { if let number = $0["value"] as? Int { values.append(number) } }
-    #expect(values == [1, 2, 3])
-}
-
 @Test func historyGroupsOnlyRelatedAgentsWithinTheirProviderAndHost() throws {
     func event(_ id: String, _ parent: String? = nil, agent: String? = nil, host: String? = nil, review: Bool = false) -> UsageRecord {
         UsageRecord(provider: .codex, conversationID: id, eventID: agent ?? id, model: "model",
@@ -179,7 +168,7 @@ import Testing
         header + #""type":"token_usage_record","payload":{"response_id":"two","usage":{"input_tokens":3,"output_tokens":7}}}"#,
     ]
     try Data(log.joined(separator: "\n").utf8).write(to: file)
-    let rows = try CodexAdapter.parse(file)
+    let rows = try RustCollector.transcript(file, format: "codex")
     #expect(rows.map(\.eventID) == ["response:one", "response:two"])
     #expect(rows.map(\.tokens.resolvedTotal) == [13, 10])
 }
@@ -215,4 +204,40 @@ import Testing
     #expect(try await b.load().records.count == 3)
     let saved = try store.read("usage.json", default: [String: UsageRecord]())
     #expect(saved.keys.contains("5:codex6:会话0:5:first"))
+}
+
+@Test func macSettingsKeepOtherClientsFieldsAndSerializeConcurrentEdits() async throws {
+    let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    let paths = AppPaths(home: root, dataDirectory: root)
+    let store = AppSettingsStore(paths: paths)
+    let file = root.appending(path: "settings.json")
+    let initial = Data(#"{"futureOption":"keep","menuBarOptions":{"otherClient":123},"remoteHosts":[{"destination":"old","transport":"saved"}]}"#.utf8)
+    try initial.write(to: file)
+    #expect(try store.read().remoteHosts.count == 1)
+    _ = try store.update { _ in }
+    #expect(try Data(contentsOf: file) == initial)
+    #expect(throws: UsageError.self) {
+        _ = try store.update { $0.liveSpeedSeconds = -1 }
+    }
+    #expect(try Data(contentsOf: file) == initial)
+
+    try await withThrowingTaskGroup(of: Void.self) { tasks in
+        for index in 0..<6 {
+            tasks.addTask {
+                _ = try store.update { settings in
+                    settings.remoteHosts.append(try RemoteHost(destination: "fixture-\(index)"))
+                    settings.menuBar.density = .detailed
+                }
+            }
+        }
+        try await tasks.waitForAll()
+    }
+    let json = try #require(JSONSerialization.jsonObject(with: Data(contentsOf: file)) as? [String: Any])
+    #expect(json["futureOption"] as? String == "keep")
+    let menu = try #require(json["menuBarOptions"] as? [String: Any])
+    #expect(menu["otherClient"] as? Int == 123 && menu["density"] as? String == "detailed")
+    let hosts = try #require(json["remoteHosts"] as? [[String: String]])
+    #expect(hosts.count == 7 && hosts.first?["transport"] == "saved")
 }

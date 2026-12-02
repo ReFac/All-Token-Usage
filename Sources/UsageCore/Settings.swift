@@ -91,7 +91,7 @@ public enum MenuBarTab: String, CaseIterable, Codable, Sendable, Identifiable {
 }
 
 public enum MenuTokenTrendRange: String, CaseIterable, Codable, Sendable, Identifiable {
-    case day, week, month, total
+    case day, last24h, week, month, total
     public var id: String { rawValue }
 }
 
@@ -228,7 +228,9 @@ public struct RemoteHost: Codable, Hashable, Identifiable, Sendable {
 }
 
 public enum UsageWindow: String, CaseIterable, Codable, Identifiable, Sendable {
-    case all, today, week, month, custom
+    case all, today, last24h, week, month, custom
+
+    public var requiresHourlyChart: Bool { self == .today || self == .last24h }
 
     public var id: Self { self }
 }

@@ -9,9 +9,8 @@ let package = Package(
         .executable(name: "token-usage-native", targets: ["UsageCLI"]),
     ],
     targets: [
-        .target(name: "CZstd", exclude: ["LICENSE", "UPSTREAM.md"]),
         .target(name: "WidgetData"),
-        .target(name: "UsageCore", dependencies: ["CZstd", "WidgetData"]),
+        .target(name: "UsageCore", dependencies: ["WidgetData"]),
         .executableTarget(name: "UsageApp", dependencies: ["UsageCore", "WidgetData"], resources: [.copy("ProviderLogos"), .copy("AppIcons")]),
         .executableTarget(name: "UsageCLI", dependencies: ["UsageCore"]),
         .testTarget(name: "UsageCoreTests", dependencies: ["UsageCore"]),

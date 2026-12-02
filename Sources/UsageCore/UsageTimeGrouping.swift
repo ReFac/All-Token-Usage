@@ -6,6 +6,14 @@ public struct UsageTimeGrouping: Sendable {
     public let domain: DateInterval
     private let calendar: Calendar
 
+    private var rolling = false
+
+    public init(rollingDayEnding end: Date, calendar: Calendar = .current) {
+        self.calendar = calendar
+        domain = DateInterval(start: end.addingTimeInterval(-86400), end: end)
+        rolling = true
+    }
+
     public static func activityCalendarStart(months: Int, through end: Date, calendar: Calendar = .current) -> Date {
         let lastDay = calendar.startOfDay(for: end)
         guard let earlier = calendar.date(byAdding: .month, value: -months, to: lastDay) else { return lastDay }
@@ -27,6 +35,10 @@ public struct UsageTimeGrouping: Sendable {
 
     public func interval(containing date: Date, granularity: Granularity) -> DateInterval? {
         guard date >= domain.start, date < domain.end else { return nil }
+        if rolling && granularity == .hour {
+            let hour = floor(date.timeIntervalSince(domain.start) / 3600)
+            return DateInterval(start: domain.start.addingTimeInterval(hour * 3600), duration: 3600)
+        }
         guard let result = calendar.dateInterval(of: granularity == .hour ? .hour : .day, for: date) else { return nil }
         guard granularity == .hour else { return result }
         let zone = calendar.timeZone
@@ -54,7 +66,7 @@ public struct UsageTimeGrouping: Sendable {
     }
 
     public var hoursOfSingleDay: [DateInterval] {
-        guard domain.end == calendar.dateInterval(of: .day, for: domain.start)?.end else { return [] }
+        guard rolling || domain.end == calendar.dateInterval(of: .day, for: domain.start)?.end else { return [] }
         var cursor = domain.start
         var hours: [DateInterval] = []
         while let hour = interval(containing: cursor, granularity: .hour), hour.end > cursor {

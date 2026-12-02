@@ -26,7 +26,7 @@ import Testing
               '{"model":{"id":"claude-test","providerID":"anthropic"},"tokens":{"input":9,"output":2,"reasoning":0,"cache":{"read":1,"write":0}}}');
             """
         #expect(sqlite3_exec(db, sql, nil, nil, nil) == SQLITE_OK)
-        let result = OpenCodeAdapter.scan(ScanContext(home: root, environment: [:]))
+        let result = try fixtureScan(.opencode, ScanContext(home: root, environment: [:]))
         #expect(result.failures == 0)
         #expect(result.records.count == 3)
         let first = try #require(result.records.first { $0.eventID == "m1" })
@@ -68,7 +68,7 @@ import Testing
             {"timestamp":1800000001.5,"message":{"type":"StatusUpdate","payload":{"token_usage":{"input_other":4,"output":2},"message_id":"child-call"}}}
             """, at: root.appending(path: ".kimi/sessions/workspace/legacy/subagents/worker/wire.jsonl"))
 
-        let result = KimiAdapter.scan(ScanContext(home: root, environment: [:]))
+        let result = try fixtureScan(.kimi, ScanContext(home: root, environment: [:]))
         #expect(result.failures == 0)
         #expect(result.records.count == 6)
         let current = result.records.filter { $0.conversationID == "current" }
@@ -95,13 +95,13 @@ import Testing
         try writeFixture(#"{"message":{"type":"StatusUpdate","payload":{"token_usage":{"input_other":9,"output":5}}}}"#, at: legacy)
         try FileManager.default.createSymbolicLink(at: custom.appending(path: "sessions"),
                                                     withDestinationURL: custom.appending(path: ".kimi-code/sessions"))
-        let both = KimiAdapter.scan(ScanContext(home: root, environment: ["TOKEN_USAGE_KIMI_SOURCE_PATH": custom.path]))
+        let both = try fixtureScan(.kimi, ScanContext(home: root, environment: ["TOKEN_USAGE_KIMI_SOURCE_PATH": custom.path]))
         #expect(both.files == 2)
         #expect(both.failures == 0)
         #expect(Set(both.records.map(\.conversationID)) == ["modern", "legacy"])
         #expect(Set(both.records.compactMap { $0.tokens.resolvedTotal }) == [7, 14])
 
-        let exact = KimiAdapter.scan(ScanContext(home: root, environment: ["TOKEN_USAGE_KIMI_SOURCE_PATH": current.path]))
+        let exact = try fixtureScan(.kimi, ScanContext(home: root, environment: ["TOKEN_USAGE_KIMI_SOURCE_PATH": current.path]))
         #expect(exact.records.count == 1)
         #expect(exact.records.first?.id == both.records.first { $0.conversationID == "modern" }?.id)
     }
@@ -128,7 +128,7 @@ import Testing
         try writeFixture(body, at: base.appending(path: "storage/message/export-child/export-message.json"))
         try writeFixture(body, at: base.appending(path: "storage/message/fork/fork-message.json"))
 
-        let result = OpenCodeAdapter.scan(ScanContext(home: root, environment: [:]))
+        let result = try fixtureScan(.opencode, ScanContext(home: root, environment: [:]))
         #expect(result.failures == 0)
         #expect(result.records.count == 3)
         for session in ["child", "export-child"] {
@@ -172,7 +172,7 @@ private func writeFixture(_ text: String, at url: URL) throws {
             """
         #expect(sqlite3_exec(db, sql, nil, nil, nil) == SQLITE_OK)
         try writeFixture(message, at: base.appending(path: "storage/message/s1/old-m1.json"))
-        let result = OpenCodeAdapter.scan(ScanContext(home: root, environment: [:]))
+        let result = try fixtureScan(.opencode, ScanContext(home: root, environment: [:]))
         #expect(result.failures == 0)
         #expect(result.records.count == 1)
         let usage = try #require(result.records.first)

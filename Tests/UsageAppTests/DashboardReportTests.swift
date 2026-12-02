@@ -160,3 +160,36 @@ import UsageCore
         #expect(start.duration(to: clock.now) < .seconds(4))
     }
 }
+
+@Test func rollingOverviewMatchesActivityAndChartAcrossLocalMidnight() throws {
+    let end = try #require(ISO8601DateFormatter().date(from: "2026-11-01T19:12:30Z"))
+    var calendar = Calendar(identifier: .gregorian)
+    calendar.timeZone = try #require(TimeZone(identifier: "America/Los_Angeles"))
+    let start = end.addingTimeInterval(-86400)
+    var data = UsageSnapshot()
+    data.records = [-1, 0, 3600, 86_399, 86_400].map { offset in
+        UsageRecord(provider: .codex, conversationID: "root", eventID: String(offset), model: "fixture",
+                    timestamp: start.addingTimeInterval(Double(offset)), tokens: TokenCounts(input: 1, output: 2))
+    }
+    let scope = DashboardScope(provider: nil, origin: .all, window: .last24h, from: start, until: end,
+                               day: calendar.startOfDay(for: end), calendar: calendar,
+                               excluded: UsageSourceExclusions(snapshot: data, settings: data.settings))
+    let report = try DashboardOverviewReport(scope: .init(selection: scope, sections: [.dailyUsage, .dailyActivity, .usageSummary],
+                                                         months: 5, language: .english), snapshot: data)
+    let chart = try #require(report.chart)
+    #expect(chart.grouping.hoursOfSingleDay.count == 24)
+    #expect(Set(report.activity.keys) == Set(chart.hourly.map(\.interval.start)))
+    #expect(report.summary.total.sum == 9)
+    #expect(chart.hourly.count == 3 && chart.hourly.allSatisfy { $0.amounts[.output] == 2 })
+}
+
+@MainActor
+@Test func hourlyWidgetLinkOpensItsScope() throws {
+    let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let model = UsageAppModel(paths: AppPaths(home: directory, dataDirectory: directory))
+    let url = try #require(URL(string: "clis-token-usage://dashboard?host=remote:builder&period=last24h"))
+    #expect(model.openWidgetURL(url))
+    #expect(model.widgetDestination?.period == .last24h)
+    #expect(model.widgetDestination?.origin == .remote("builder"))
+}

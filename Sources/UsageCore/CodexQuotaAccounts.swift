@@ -73,6 +73,7 @@ public enum CodexResetOutcome: String, Codable, Sendable {
 
 struct PendingCodexReset: Sendable {
     let review: CodexResetReview
+    let session: RustResetSession
     var confirmed = false
 
     var expiresAt: Date { review.expiresAt }

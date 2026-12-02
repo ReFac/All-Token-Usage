@@ -167,14 +167,16 @@ struct DashboardOverviewReport: Sendable {
         if sections.contains(.dailyActivity) {
             let start = UsageTimeGrouping.activityCalendarStart(months: scope.months, through: day, calendar: calendar)
             let earliest = min(day, max(start, selection.from.map { calendar.startOfDay(for: $0) } ?? start))
-            let grouping = UsageTimeGrouping(timestamps: [], start: earliest, end: day, calendar: calendar)
-            let hours = selection.window == .today || (selection.window == .custom && selection.from.map { calendar.isDate($0, inSameDayAs: day) } == true)
+            let rollingEnd = selection.window == .last24h ? selection.until : nil
+            let grouping = rollingEnd.map { UsageTimeGrouping(rollingDayEnding: $0, calendar: calendar) }
+                ?? UsageTimeGrouping(timestamps: [], start: earliest, end: day, calendar: calendar)
+            let hours = selection.window.requiresHourlyChart || (selection.window == .custom && selection.from.map { calendar.isDate($0, inSameDayAs: day) } == true)
             activity = grouping.activity(in: records, granularity: hours ? .hour : .day)
             activityRecords = records
         }
         if sections.contains(.dailyUsage) {
             let start = selection.window == .all ? UsageTimeGrouping.recentDayStart(dayCount: 30, through: day, calendar: calendar) : selection.from
-            chart = try UsageChartBuckets(records: records, start: start, end: day, calendar: calendar)
+            chart = try UsageChartBuckets(records: records, start: start, end: day, calendar: calendar, rollingEnd: selection.window == .last24h ? selection.until : nil)
         }
     }
 }
@@ -190,8 +192,9 @@ struct UsageChartBuckets: Sendable {
     let daily: [Bucket]
     let hourly: [Bucket]
 
-    init(records: [UsageRecord], start: Date?, end: Date, calendar: Calendar = .current) throws {
-        let grouping = UsageTimeGrouping(timestamps: [], start: start, end: end, calendar: calendar)
+    init(records: [UsageRecord], start: Date?, end: Date, calendar: Calendar = .current, rollingEnd: Date? = nil) throws {
+        let grouping = rollingEnd.map { UsageTimeGrouping(rollingDayEnding: $0, calendar: calendar) }
+            ?? UsageTimeGrouping(timestamps: [], start: start, end: end, calendar: calendar)
         self.grouping = grouping
         var days: [DateInterval: [TokenSeries: Double]] = [:]
         var hours: [DateInterval: [TokenSeries: Double]] = [:]

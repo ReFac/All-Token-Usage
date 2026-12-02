@@ -1,0 +1,14 @@
+// Managed by clis-token-usage
+import { spawn } from 'node:child_process';
+const [executable, ...args] = __ARGUMENTS__;
+let lastSignal = 0;
+function signal() {
+  const now = Date.now();
+  if (now - lastSignal < 2500) return;
+  lastSignal = now;
+  try {
+    const process = spawn(executable, args, { stdio: 'ignore', windowsHide: true__DETACH_OPTION__ });
+    process.on('error', () => {});
+    process.unref();
+  } catch {}
+}

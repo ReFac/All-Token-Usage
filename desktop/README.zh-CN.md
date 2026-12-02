@@ -22,11 +22,9 @@ ARM64 设备可下载[便携终端与 SSH 版](https://github.com/ReFac/All-Toke
 
 ## 本地构建
 
-在目标 Windows 或 Ubuntu 机器上安装与架构（x64 或 ARM64）一致的 Node.js 22.12 及以上版本、Python 3.14 和 Rust 稳定版，然后在仓库根目录执行以下命令。
+在目标 Windows 或 Ubuntu 机器上安装与架构（x64 或 ARM64）一致的 Node.js 22.12 及以上版本 和 Rust 稳定版，然后在仓库根目录执行以下命令。
 
 ```sh
-python -m pip install pyinstaller==6.22.3
-python desktop/scripts/freeze.py
 cd desktop
 npm ci
 npm run dist

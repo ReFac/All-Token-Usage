@@ -1,14 +1,30 @@
+pub(crate) mod analytics;
+mod calendar;
+pub(crate) mod hosts;
+mod identity;
+pub(crate) use identity::{
+    CursorSession, cursor_fingerprint, native_accounts, selected_cursor_session,
+};
+mod metadata;
+pub(crate) use metadata::{
+    executable as provider_executable, local_host_metadata, profiles as profile_view,
+};
+pub(crate) mod quotas;
+mod sources;
+pub(crate) use sources::preference as source_preference;
+
 use crate::{date_bound, providers, report, state};
+pub(crate) use metadata::codex_rows as codex_view;
+pub(crate) use quotas::stamp as stored_stamp;
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
 use serde_json::{Value, json};
 use std::collections::HashSet;
-use std::io::{self, BufRead, BufReader, BufWriter, Write};
+use std::io::{self, BufRead, BufWriter, Write};
 use std::path::Path;
-use std::process::{Child, Command, Stdio};
 
 const LIMIT: usize = 256_000;
-const PROVIDER_QUOTA: &[&str] = &[
+pub(crate) const PROVIDER_QUOTA: &[&str] = &[
     "codex",
     "claude",
     "antigravity",
@@ -23,7 +39,7 @@ const PROVIDER_QUOTA: &[&str] = &[
     "qoder-cn",
 ];
 const THEME: &[&str] = &["dark", "light", "system"];
-const PERIOD: &[&str] = &["today", "week", "month", "all", "custom"];
+const PERIOD: &[&str] = &["today", "last24h", "week", "month", "all", "custom"];
 const SECTIONS: &[&str] = &[
     "activitySummary",
     "usageSummary",
@@ -42,9 +58,13 @@ const SECTIONS: &[&str] = &[
 type Validation<T> = Result<T, String>;
 
 pub fn serve(root: &Path) -> io::Result<()> {
+    crate::agent::enable_cache();
     let mut stdin = io::stdin().lock();
     let mut stdout = BufWriter::new(io::stdout().lock());
-    let mut adapter = Adapter::default();
+    let mut data = analytics::Data::default();
+    let mut live = crate::live::Monitor::default();
+    let mut reviews = crate::codex_account::Reviews::default();
+    let mut scheduler = crate::scheduler::Scheduler::default();
     let mut buffer = Vec::new();
     while read_line(&mut stdin, &mut buffer, LIMIT)? {
         let request = serde_json::from_slice::<Value>(&buffer);
@@ -64,6 +84,14 @@ pub fn serve(root: &Path) -> io::Result<()> {
             let params = request.get("params").and_then(Value::as_object);
             if request.get("params").is_some() && params.is_none() {
                 json!({"id": id, "error": "parameters must be an object."})
+            } else if request["method"] == "refresh" {
+                let result=scheduler.tick(root,&request["params"],false).and_then(|state|{
+                    Ok(json!({"scannedAt":quotas::date(&state["scannedAt"]),"remoteStatus":state.get("remoteStatus").cloned().unwrap_or_else(||json!({})), "revision":analytics::file_revisions(root)?}))
+                });
+                match result {
+                    Ok(v) => json!({"id":id,"result":v}),
+                    Err(err) => json!({"id":id,"error":report::safe(&err)}),
+                }
             } else if request["method"] == "settings" {
                 let response = if let Some(patch) = params.and_then(|value| value.get("patch")) {
                     object(patch, "settings patch")
@@ -75,6 +103,41 @@ pub fn serve(root: &Path) -> io::Result<()> {
                     Ok(result) => json!({"id": id, "result": result}),
                     Err(error) => json!({"id": id, "error": report::safe(&error)}),
                 }
+            } else if request["method"] == "accounts"
+                && matches!(
+                    request["params"]["action"].as_str(),
+                    Some("planStatus" | "planConfigure")
+                )
+            {
+                match crate::plans::request(root, &request["params"], false) {
+                    Ok(result) => json!({"id":id,"result":result}),
+                    Err(error) => json!({"id":id,"error":report::safe(&error.to_string())}),
+                }
+            } else if request["method"] == "accounts"
+                && matches!(
+                    request["params"]["action"].as_str(),
+                    None | Some("add" | "remove" | "list" | "use" | "alias")
+                )
+            {
+                match crate::profiles::desktop(root, &request["params"]) {
+                    Ok(result) => json!({"id":id,"result":result}),
+                    Err(error) => json!({"id":id,"error":report::safe(&error.to_string())}),
+                }
+            } else if request["method"] == "accounts" && request["params"]["action"] == "login" {
+                match crate::profiles::desktop_login(root, &request["params"]) {
+                    Ok(result) => json!({"id":id,"result":result}),
+                    Err(error) => json!({"id":id,"error":report::safe(&error.to_string())}),
+                }
+            } else if request["method"] == "reset" {
+                match reviews.handle(root, &request["params"], false) {
+                    Ok(result) => json!({"id":id,"result":result}),
+                    Err(error) => json!({"id":id,"error":report::safe(&error.to_string())}),
+                }
+            } else if request["method"] == "liveSpeed" {
+                match live.read(root, &mut data, &request["params"]) {
+                    Ok(result) => json!({"id":id,"result":result}),
+                    Err(error) => json!({"id":id,"error":report::safe(&error.to_string())}),
+                }
             } else if request["method"] == "skills" {
                 let result = serde_json::from_value(request["params"].clone())
                     .map_err(|error| -> Box<dyn std::error::Error> { error.into() })
@@ -83,11 +146,33 @@ pub fn serve(root: &Path) -> io::Result<()> {
                     Ok(result) => json!({"id": id, "result": result}),
                     Err(error) => json!({"id": id, "error": report::safe(&error.to_string())}),
                 }
-            } else {
-                match adapter.request(&buffer) {
-                    Ok(reply) => reply,
-                    Err(error) => json!({"id": id, "error": report::safe(&error.to_string())}),
+            } else if matches!(
+                request["method"].as_str(),
+                Some(
+                    "conversations"
+                        | "tray"
+                        | "snapshot"
+                        | "trayStatus"
+                        | "sources"
+                        | "hostSettings"
+                        | "remotePolling"
+                        | "ssh"
+                        | "cursor"
+                        | "accounts"
+                        | "quota"
+                        | "transfer"
+                        | "pricing"
+                )
+            ) {
+                let params =
+                    params.map_or_else(|| json!({}), |fields| Value::Object(fields.clone()));
+                let result = read_desktop(root, &mut data, &mut scheduler, request, &params);
+                match result {
+                    Ok(value) => json!({"id":id, "result":value}),
+                    Err(error) => json!({"id":id, "error":report::safe(&error)}),
                 }
+            } else {
+                json!({"id":id, "error":"Unknown desktop operation."})
             }
         } else {
             json!({"id": null, "error": "Invalid desktop request identity."})
@@ -97,6 +182,284 @@ pub fn serve(root: &Path) -> io::Result<()> {
         stdout.flush()?;
     }
     Ok(())
+}
+
+pub(crate) fn store_revision(root: &Path) -> Validation<Value> {
+    analytics::file_revisions(root)
+}
+pub(crate) fn cli_sources(root: &Path) -> Validation<Value> {
+    let mut data = analytics::Data::default();
+    data.update(root)?;
+    sources::list(root, &data)
+}
+
+pub(crate) fn cached_quotas(
+    root: &Path,
+    config: &Value,
+    provider: Option<&str>,
+) -> Validation<Value> {
+    let settings: crate::store::Settings =
+        serde_json::from_value(config.clone()).map_err(|e| e.to_string())?;
+    let order = settings.provider_order().collect::<Vec<_>>();
+    metadata::snapshot(
+        root,
+        config,
+        &json!({"provider":provider}),
+        metadata::SourceView {
+            counts: &analytics::Counts::new(),
+            sources: json!([]),
+            order: &order,
+            revision: "",
+        },
+        metadata::View::Quota,
+    )
+}
+
+fn read_desktop(
+    root: &Path,
+    data: &mut analytics::Data,
+    scheduler: &mut crate::scheduler::Scheduler,
+    request: &Value,
+    params: &Value,
+) -> Validation<Value> {
+    match request["method"].as_str() {
+        Some("accounts") => return Err("Invalid account action.".into()),
+        Some("quota") => {
+            if let Some(id) = params.get("provider").filter(|v| !v.is_null()) {
+                choice(id, PROVIDER_QUOTA, "quota provider")?;
+            }
+            if params
+                .get("refresh")
+                .map(|v| boolean(v, "quota refresh"))
+                .transpose()?
+                .unwrap_or(false)
+            {
+                scheduler.tick(root,&json!({"provider":params["provider"],"kind":"quota","origin":"local","force":true}),false)?;
+            }
+            let config = state::settings(root).map_err(|e| e.to_string())?;
+            let settings: crate::store::Settings =
+                serde_json::from_value(config.clone()).map_err(|e| e.to_string())?;
+            let order = settings.provider_order().collect::<Vec<_>>();
+            return metadata::snapshot(
+                root,
+                &config,
+                params,
+                metadata::SourceView {
+                    counts: &analytics::Counts::new(),
+                    sources: json!([]),
+                    order: &order,
+                    revision: "",
+                },
+                metadata::View::Quota,
+            );
+        }
+        Some(action @ ("hostSettings" | "remotePolling")) => {
+            return hosts::fetch(root, params, action == "remotePolling");
+        }
+        Some("sources") => match params
+            .get("action")
+            .and_then(Value::as_str)
+            .unwrap_or("list")
+        {
+            "list" => {
+                data.update(root)?;
+                return sources::list(root, data);
+            }
+            "cursorHook" => {
+                if params["provider"] != "cursor" {
+                    return Err("This hook is available for Cursor.".into());
+                }
+                let enabled =
+                    crate::extended::cursor_setting(params["value"].as_str().unwrap_or("status"))
+                        .map_err(|e| e.to_string())?;
+                return Ok(json!({"enabled":enabled}));
+            }
+            "hook" => {
+                let provider = params["provider"]
+                    .as_str()
+                    .filter(|id| providers::ALL.iter().any(|(item, _)| item == id))
+                    .ok_or("Invalid provider.")?;
+                let action = params
+                    .get("value")
+                    .map(|v| choice(v, &["status", "enable", "disable"], "hook action"))
+                    .transpose()?
+                    .unwrap_or("status");
+                return crate::source_hooks::local(root, provider, action);
+            }
+            action => {
+                let path = params
+                    .get("path")
+                    .or_else(|| params.get("value"))
+                    .filter(|v| !v.is_null())
+                    .map(|v| v.as_str().ok_or("Invalid source path."))
+                    .transpose()?;
+                return Ok(
+                    json!({"settings":source_preference(root,params["provider"].as_str().ok_or("Invalid provider.")?,action,path)?}),
+                );
+            }
+        },
+        Some("cursor") => {
+            let action = params
+                .get("action")
+                .map(|v| choice(v, &["list", "refresh"], "Cursor usage action"))
+                .transpose()?
+                .unwrap_or("list");
+            let imported = params
+                .get("imported")
+                .map(|v| boolean(v, "Cursor export"))
+                .transpose()?
+                .unwrap_or(false);
+            return crate::cursor_billing::report_for(root, action == "list", imported, None);
+        }
+        Some("ssh") => {
+            if params["action"] == "scan" && params["host"].is_null() {
+                let state = scheduler.tick(
+                    root,
+                    &json!({"kind":"usage","provider":params["provider"],"pricing":false}),
+                    false,
+                )?;
+                return Ok(
+                    json!({"scannedAt":quotas::date(&state["scannedAt"]),"remoteStatus":state.get("remoteStatus").cloned().unwrap_or_else(||json!({})), "revision":analytics::file_revisions(root)?}),
+                );
+            }
+            return crate::ssh::desktop(root, params);
+        }
+        Some("transfer") => {
+            if params["action"] == "export" {
+                data.update(root)?;
+                return data.export(params);
+            }
+            if params["action"] != "import" {
+                return Err("Invalid transfer action.".into());
+            }
+            let path =
+                sources::absolute_path(params["path"].as_str().ok_or("Choose an import file.")?)?;
+            let provider = params
+                .get("provider")
+                .filter(|v| !v.is_null())
+                .map(|v| v.as_str().ok_or("Invalid provider."))
+                .transpose()?;
+            return crate::import::file(root, &path, provider, false)
+                .map_err(|err| err.to_string());
+        }
+        Some("pricing") => {
+            let action = params
+                .get("action")
+                .map(|v| choice(v, &["list", "refresh"], "pricing action"))
+                .transpose()?
+                .unwrap_or("list");
+            return crate::price_catalog::catalog(root, action == "refresh")
+                .map_err(|e| e.to_string());
+        }
+        _ => {}
+    }
+    if request["method"] == "trayStatus" {
+        let settings = state::settings(root).map_err(|error| error.to_string())?;
+        let label = settings["menuBarOptions"]["label"].as_str();
+        let value = if settings["showMenuBar"] == false || label == Some("iconOnly") {
+            Value::Null
+        } else if matches!(label, Some("tokensToday" | "spendToday" | "spendTotal")) {
+            data.update(root)?;
+            data.read("trayLabel", &Value::Null)?
+        } else {
+            let remote = settings["hostViewOrigins"]["menuPlans"]
+                .as_str()
+                .is_some_and(|s| s != "local");
+            let sources = if remote {
+                data.update(root)?;
+                sources::list(root, data)?
+            } else {
+                json!([])
+            };
+            return metadata::snapshot(
+                root,
+                &settings,
+                params,
+                metadata::SourceView {
+                    counts: data.counts(),
+                    sources,
+                    order: &[],
+                    revision: "",
+                },
+                metadata::View::Tray,
+            );
+        };
+        return Ok(json!({"settings":settings,"trayLabel":value}));
+    }
+    data.update(root)?;
+    match request["method"].as_str() {
+        Some("conversations") => data.read("conversations", params),
+        Some("tray") => data.read("tray", params),
+        _ => {
+            let content = params
+                .get("content")
+                .map(|value| {
+                    choice(
+                        value,
+                        &["analytics", "speed", "management"],
+                        "snapshot content",
+                    )
+                })
+                .transpose()?
+                .unwrap_or("analytics");
+            let mut fields = if content == "management" {
+                json!({})
+            } else {
+                data.read(
+                    if content == "speed" {
+                        "speed"
+                    } else {
+                        "analytics"
+                    },
+                    params,
+                )?
+            };
+            let order: Vec<_> = data.settings().provider_order().collect();
+            let mut metadata = metadata::snapshot(
+                root,
+                data.config(),
+                params,
+                metadata::SourceView {
+                    counts: data.counts(),
+                    sources: sources::list(root, data)?,
+                    order: &order,
+                    revision: &data.revision(),
+                },
+                metadata::View::Dashboard,
+            )?;
+            let fields = fields
+                .as_object_mut()
+                .ok_or("Invalid analytics response.")?;
+            if let Some(Value::Array(values)) = fields.remove("providerUsage") {
+                let mut usage: std::collections::HashMap<_, _> = values
+                    .into_iter()
+                    .filter_map(|mut row| {
+                        Some((row["provider"].as_str()?.to_owned(), row["usage"].take()))
+                    })
+                    .collect();
+                if let Some(providers) = metadata["providers"].as_array_mut() {
+                    for provider in providers {
+                        if let Some(value) =
+                            provider["id"].as_str().and_then(|name| usage.remove(name))
+                        {
+                            provider["usage"] = value;
+                        }
+                    }
+                }
+            }
+            if matches!(
+                data.config()["menuBarOptions"]["label"].as_str(),
+                Some("tokensToday" | "spendToday" | "spendTotal")
+            ) {
+                metadata["trayLabel"] = data.read("trayLabel", &Value::Null)?;
+            }
+            metadata
+                .as_object_mut()
+                .ok_or("Invalid provider metadata.")?
+                .append(fields);
+            Ok(metadata)
+        }
+    }
 }
 
 fn read_line(reader: &mut impl BufRead, buffer: &mut Vec<u8>, limit: usize) -> io::Result<bool> {
@@ -116,83 +479,6 @@ fn read_line(reader: &mut impl BufRead, buffer: &mut Vec<u8>, limit: usize) -> i
         if end.is_some() {
             return Ok(true);
         }
-    }
-}
-
-#[derive(Default)]
-struct Adapter {
-    process: Option<Child>,
-    output: Option<BufReader<std::process::ChildStdout>>,
-}
-
-impl Adapter {
-    fn request(&mut self, request: &[u8]) -> io::Result<Value> {
-        if self.process.is_none() {
-            let mut command = if let Some(script) = std::env::var_os("TOKEN_USAGE_DESKTOP_ADAPTER")
-            {
-                let python =
-                    std::env::var_os("TOKEN_USAGE_PYTHON").unwrap_or_else(|| "python3".into());
-                let mut command = Command::new(python);
-                command.arg(script);
-                command
-            } else {
-                let binary = if cfg!(windows) {
-                    "token-usage-bridge.exe"
-                } else {
-                    "token-usage-bridge"
-                };
-                Command::new(std::env::current_exe()?.with_file_name(binary))
-            };
-            let mut child = command
-                .env("TOKEN_USAGE_FRONTEND", std::env::current_exe()?)
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null())
-                .spawn()?;
-            self.output = child.stdout.take().map(BufReader::new);
-            self.process = Some(child);
-        }
-        let result = self.exchange(request);
-        if result.is_err() {
-            self.stop();
-        }
-        result
-    }
-
-    fn exchange(&mut self, request: &[u8]) -> io::Result<Value> {
-        let input = self
-            .process
-            .as_mut()
-            .and_then(|child| child.stdin.as_mut())
-            .ok_or_else(|| io::Error::other("The provider adapter is unavailable."))?;
-        input.write_all(request)?;
-        if !request.ends_with(b"\n") {
-            input.write_all(b"\n")?;
-        }
-        input.flush()?;
-        let mut line = Vec::new();
-        let output = self
-            .output
-            .as_mut()
-            .ok_or_else(|| io::Error::other("The provider adapter is unavailable."))?;
-        if !read_line(output, &mut line, 32_000_000)? {
-            return Err(io::Error::other("The provider adapter stopped."));
-        }
-        serde_json::from_slice(&line).map_err(io::Error::other)
-    }
-
-    fn stop(&mut self) {
-        if let Some(mut process) = self.process.take() {
-            let _ = process.kill();
-            let _ = process.wait();
-        }
-        self.output = None;
-    }
-}
-
-impl Drop for Adapter {
-    fn drop(&mut self) {
-        self.stop();
     }
 }
 
@@ -242,7 +528,7 @@ fn id_list(value: &Value, choices: &[&str], name: &str) -> Validation<Value> {
     Ok(value.clone())
 }
 
-fn origin(value: &Value) -> Validation<&str> {
+pub(crate) fn origin(value: &Value) -> Validation<&str> {
     use std::sync::LazyLock;
     static HOST: LazyLock<regex::Regex> = LazyLock::new(|| {
         regex::Regex::new(
@@ -282,7 +568,7 @@ fn set_calendar(store: &mut state::Object, key: &str, value: &Value) -> Validati
     Ok(())
 }
 
-fn apply(store: &mut state::Object, patch: &state::Object) -> Validation<()> {
+pub(crate) fn apply(store: &mut state::Object, patch: &state::Object) -> Validation<()> {
     let providers: Vec<_> = providers::ALL.iter().map(|(id, _)| *id).collect();
     for (field, value) in patch {
         let edited = match field.as_str() {
@@ -387,7 +673,11 @@ fn menu(store: &state::Object, patch: &Value, providers: &[&str]) -> Validation<
                 field
             )?),
             "menuTab" => json!(choice(value, &["plans", "tokens"], field)?),
-            "tokenTrend" => json!(choice(value, &["day", "week", "month", "total"], field)?),
+            "tokenTrend" => json!(choice(
+                value,
+                &["day", "last24h", "week", "month", "total"],
+                field
+            )?),
             "textLayout" => json!(choice(value, &["single", "double"], field)?),
             "showPlanQuota" => {
                 let enabled = boolean(value, field)?;
@@ -436,18 +726,26 @@ fn seconds(value: &Value) -> Validation<Value> {
     if text == "default" {
         return Ok(json!(900));
     }
-    let seconds = if let Some((minutes, seconds)) = text.split_once('"') {
-        minutes
+    static QUOTED: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r#"^([0-9]+)\s*["'“”″＂‘’′＇]\s*([0-9]+)["'“”″＂‘’′＇]?$"#).unwrap()
+    });
+    static MINUTES: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"^(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)$").unwrap()
+    });
+    let seconds = if let Some(parts) = QUOTED.captures(&text) {
+        parts[1]
             .parse::<u64>()
             .ok()
-            .zip(seconds.parse::<u64>().ok())
+            .zip(parts[2].parse::<u64>().ok())
             .filter(|(_, seconds)| *seconds < 60)
             .and_then(|(minutes, seconds)| minutes.checked_mul(60)?.checked_add(seconds))
             .map(Decimal::from)
-    } else {
+    } else if MINUTES.is_match(&text) {
         Decimal::from_str_exact(&text)
             .ok()
             .and_then(|value| value.checked_mul(Decimal::from(60)))
+    } else {
+        None
     };
     seconds
         .filter(|seconds| (Decimal::from(15)..=Decimal::from(86_400)).contains(seconds))

@@ -60,7 +60,7 @@ struct UsageWidgetView: View {
             }
         }
         .environment(\.colorScheme, surfaceScheme)
-        .widgetURL(layout.deepLink(provider: entry.provider, host: entry.host))
+        .widgetURL(layout.deepLink(provider: entry.provider, host: entry.host, period: entry.period))
     }
 
     private var header: some View {
@@ -122,7 +122,7 @@ struct UsageWidgetView: View {
     private func totals(_ data: WidgetDataView) -> some View {
         let today = data.summary(for: .today)
         let selection = data.summary(for: entry.period)
-        let trend = data.points(for: entry.period == .today ? .week : entry.period)
+        let trend = data.points(for: entry.period)
         return VStack(alignment: .leading, spacing: 3) {
             if entry.period == .today {
                 metric(l.text("Today", "今天"), today, emphasized: true)
@@ -138,7 +138,7 @@ struct UsageWidgetView: View {
             if trend.contains(where: { $0.total != nil }) {
                 WidgetTrend(points: trend, style: .line, palette: palette)
                     .frame(minHeight: 20, maxHeight: expanded ? 87 : 49)
-                    .accessibilityLabel(l.text("Daily token trend", "每日 Token 趋势"))
+                    .accessibilityLabel(entry.period.hourly ? l.text("Hourly token trend", "每小时 Token 趋势") : l.text("Daily token trend", "每日 Token 趋势"))
             } else {
                 Spacer(minLength: 0)
                 Text(l.text("No measured trend", "暂无已测量的趋势"))
@@ -150,6 +150,8 @@ struct UsageWidgetView: View {
     private func activity(_ data: WidgetDataView) -> some View {
         let points = data.points(for: entry.period)
         let count = points.filter { $0.events > 0 }.count
+        let hourly = entry.period.hourly
+        let active = hourly ? l.text("\(count) active hours", "\(count) 个活跃小时") : l.text("\(count) active days", "\(count) 个活跃日")
         let summary = data.summary(for: entry.period)
         return VStack(alignment: .leading, spacing: 6) {
             HStack(alignment: .firstTextBaseline, spacing: 7) {
@@ -158,12 +160,12 @@ struct UsageWidgetView: View {
                     .monospacedDigit()
                 Text(l.text("tokens", "Token")).font(.caption).foregroundStyle(palette.secondary)
                 Spacer(minLength: 4)
-                Text(l.text("\(count) active days", "\(count) 个活跃日"))
+                Text(active)
                     .font(.caption).foregroundStyle(palette.secondary).lineLimit(1)
             }
-            WidgetCalendar(points: points, palette: palette, language: l)
+            WidgetCalendar(points: points, palette: palette, language: l, hourly: hourly)
                 .frame(minHeight: 70)
-                .accessibilityLabel(l.text("Daily activity calendar, \(count) active days", "每日活动日历，\(count) 个活跃日"))
+                .accessibilityLabel(active)
             if expanded {
                 HStack {
                     Text(entry.period.title(l))
@@ -181,19 +183,19 @@ struct UsageWidgetView: View {
     }
 
     private func overview(_ data: WidgetDataView) -> some View {
-        let plotPeriod: WidgetPeriod = entry.period == .today ? .week : entry.period
-        let points = data.points(for: plotPeriod)
+        let primary: WidgetPeriod = entry.period == .last24h ? .last24h : .today
+        let points = data.points(for: entry.period)
         let top = data.ranks(for: entry.period, language: l)
         return VStack(alignment: .leading, spacing: expanded ? 10 : 6) {
             HStack(spacing: 8) {
-                metric(l.text("Today", "今天"), data.summary(for: .today), emphasized: expanded)
+                metric(primary.title(l), data.summary(for: primary), emphasized: expanded)
                 metric(l.text("7 days", "7 天"), data.summary(for: .week), emphasized: expanded)
                 metric(l.text("30 days", "30 天"), data.summary(for: .month), emphasized: expanded)
             }
             if points.contains(where: { $0.total != nil }) {
                 WidgetTrend(points: points, style: .bars, palette: palette)
                     .frame(minHeight: expanded ? 37 : 22, maxHeight: expanded ? 118 : 43)
-                    .accessibilityLabel(l.text("Daily token bars", "每日 Token 柱状图"))
+                    .accessibilityLabel(entry.period.hourly ? l.text("Hourly token bars", "每小时 Token 柱状图") : l.text("Daily token bars", "每日 Token 柱状图"))
             }
             if expanded {
                 Group {

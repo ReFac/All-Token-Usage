@@ -10,7 +10,7 @@ import Testing
             {"type":"PLANNER_RESPONSE","step_index":3,"model":"gemini-4-hydrogen-high","created_at":"2026-11-28T08:00:00Z","input_tokens":10,"cache_read_tokens":5,"output_tokens":4}
             {"type":"PLANNER_RESPONSE","step_index":4,"model":"claude-test","created_at":"2026-11-28T08:00:01Z","input_tokens":8,"cache_read_tokens":0,"output_tokens":7,"thinking_tokens":2}
             """, at: root, surface: "antigravity-ide")
-        let result = AntigravityAdapter.scan(ScanContext(home: root, environment: [:]))
+        let result = try fixtureScan(.antigravity, ScanContext(home: root, environment: [:]))
         #expect(result.failures == 0)
         #expect(result.files == 1)
         #expect(result.records.count == 2)
@@ -46,7 +46,7 @@ import Testing
         try writeAntigravityTranscript(transcript, at: root, surface: "antigravity")
         try writeAntigravityTranscript(transcript, at: root, surface: "antigravity", name: "transcript_full.jsonl")
 
-        let result = AntigravityAdapter.scan(ScanContext(home: root, environment: [:]))
+        let result = try fixtureScan(.antigravity, ScanContext(home: root, environment: [:]))
         #expect(result.failures == 0)
         #expect(result.files == 3)
         #expect(result.records.count == 1)
@@ -64,7 +64,7 @@ import Testing
             {"type":"PLANNER_RESPONSE","step_index":2,"model":"gemini-test","input_tokens":10,"output_tokens":3}
             """, at: root, surface: "antigravity-ide")
         let context = ScanContext(home: root, environment: [:])
-        let original = try #require(AntigravityAdapter.scan(context).records.first)
+        let original = try #require(try fixtureScan(.antigravity, context).records.first)
         #expect(original.title == nil)
 
         let directory = root.appending(path: ".gemini/antigravity-cli")
@@ -81,7 +81,7 @@ import Testing
             """
         #expect(sqlite3_exec(db, sql, nil, nil, nil) == SQLITE_OK)
 
-        let result = AntigravityAdapter.scan(context)
+        let result = try fixtureScan(.antigravity, context)
         #expect(result.files == 1)
         #expect(result.failures == 0)
         let record = try #require(result.records.first)
@@ -109,7 +109,7 @@ import Testing
         try FileManager.default.createDirectory(at: alias.deletingLastPathComponent(), withIntermediateDirectories: true)
         try FileManager.default.createSymbolicLink(at: alias, withDestinationURL: t3)
 
-        let result = AntigravityAdapter.scan(ScanContext(home: root, environment: [:]))
+        let result = try fixtureScan(.antigravity, ScanContext(home: root, environment: [:]))
         #expect(result.files == 2)
         #expect(result.failures == 0)
         #expect(Set(result.records.map(\.conversationID)) == ["sample-conversation", "t3-conversation"])

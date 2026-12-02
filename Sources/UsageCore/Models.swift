@@ -202,7 +202,7 @@ public struct UsageRecord: Codable, Equatable, Identifiable, Sendable {
     }
     public var modelName: String { model ?? "Unknown model" }
 
-    func withMetadata(title: String? = nil, origin: String? = nil, parentID: String? = nil, parentTitle: String? = nil,
+    func withMetadata(title: String? = nil, project: String? = nil, origin: String? = nil, parentID: String? = nil, parentTitle: String? = nil,
                       agentID: String? = nil, automaticReview: Bool? = nil) -> Self {
         Self(
             provider: provider, conversationID: conversationID, eventID: eventID,
@@ -419,7 +419,7 @@ public struct UsageSummary: Codable, Sendable {
     public private(set) var cacheHitRateEvents = 0
 
     public init(_ records: [UsageRecord], pricing: PricingCatalog) {
-        var prices = RecordPricing(pricing)
+        let prices = RecordPricing(pricing, records: records)
         var eligibleInput = MeasuredCount()
         var eligibleHits = MeasuredCount()
         for record in records {

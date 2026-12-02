@@ -1,7 +1,7 @@
 {
   "name": "all-token-usage",
   "productName": "All Token Usage",
-  "version": "1.7.0",
+  "version": "1.8.0",
   "private": true,
   "description": "Track AI tool tokens, API costs, and account quotas on Windows and Ubuntu.",
   "author": {
@@ -34,8 +34,8 @@
       "package.json"
     ],
     "extraResources": [
-      { "from": "build/collector", "to": "collector" },
-      { "from": "../remote", "to": "remote", "filter": ["*.py"] },
+      { "from": "build/collector", "to": "collector", "filter": ["token-usage", "token-usage.exe", "bin/**/*"] },
+      { "from": "../Packaging/Licenses/Zstandard.txt", "to": "collector/Zstandard-LICENSE" },
       { "from": "../Sources/UsageApp/ProviderLogos", "to": "ProviderLogos" },
       { "from": "icons", "to": "icons", "filter": ["*.png"] }
     ],

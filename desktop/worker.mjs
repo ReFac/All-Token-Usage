@@ -3,26 +3,16 @@ import { createInterface } from 'node:readline'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-const sourceRuntime = fileURLToPath(new URL('../remote/', import.meta.url))
-
 export function collectorCommand(packaged, args = []) {
-  const command = terminalCommand(packaged, ['__desktop-rpc', ...args])
-  if (!packaged) command.env.TOKEN_USAGE_DESKTOP_ADAPTER = join(sourceRuntime, 'desktop_bridge.py')
-  return command
+  return terminalCommand(packaged, ['__desktop-rpc', ...args])
 }
 
 export function terminalCommand(packaged, args = []) {
   const name = process.platform === 'win32' ? 'token-usage.exe' : 'token-usage'
-  const runtime = packaged ? join(process.resourcesPath, 'remote') : sourceRuntime
   const entry = packaged
     ? join(process.resourcesPath, 'collector', name)
     : fileURLToPath(new URL('../terminal/target/release/' + name, import.meta.url))
-  const env = { ...process.env, PYTHONUTF8: '1', TOKEN_USAGE_RUNTIME_DIR: runtime }
-  if (!packaged) {
-    env.TOKEN_USAGE_CLI_BACKEND = join(runtime, 'token_usage.py')
-    env.TOKEN_USAGE_PYTHON = process.env.ALL_TOKEN_USAGE_PYTHON || (process.platform === 'win32' ? 'python' : 'python3')
-  }
-  return { entry, args, env }
+  return { entry, args, env: { ...process.env } }
 }
 
 export class CollectorWorker {

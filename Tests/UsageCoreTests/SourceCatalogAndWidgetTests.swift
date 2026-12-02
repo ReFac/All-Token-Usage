@@ -83,7 +83,6 @@ import WidgetData
     let now = Date().ISO8601Format()
     let summary = "[\(now)] {\"qoderUsage\":{\"userType\":\"Pro\",\"userQuota\":{\"used\":12,\"total\":30,\"remaining\":18}}}"
     let log = try write("qoder logs/main.log", Data(summary.utf8))
-    let paths = AppPaths(home: home)
     let context = ScanContext(home: home, environment: [
         "PATH": home.appending(path: "bin").path,
         "GEMINI_CLI_HOME": geminiRoot.path,
@@ -96,24 +95,26 @@ import WidgetData
     #expect(ExtendedCollector.environment(context)["OPENAI_API_KEY"] == nil)
     #expect(ExtendedCollector.environment(context)["TOKEN_USAGE_FUTURE_CREDENTIAL_PATH"] == nil)
 
-    var settings = AppSettings()
-    let metadata = ExtendedCollector.read([], discovering: [.kiro, .everyCode, .gemini], settings: settings, context: context, paths: paths)
-    #expect(metadata.status[.kiro]?.detected == true)
-    #expect(metadata.status[.everyCode]?.detected == false)
-    #expect(metadata.status[.gemini]?.detected == true)
-    #expect(metadata.status[.gemini]?.files == 0)
-    #expect(metadata.events.isEmpty)
+    let metadata = try fixtureRead(["kiro", Provider.everyCode.rawValue, "gemini"].map {
+        ["id": $0, "read": false, "installedOnly": true]
+    }, in: context)
+    #expect(metadata["kiro"]?.detected == true)
+    #expect(metadata[Provider.everyCode.rawValue]?.detected == false)
+    #expect(metadata["gemini"]?.detected == true)
+    #expect(metadata["gemini"]?.files == 0)
+    #expect(metadata.values.allSatisfy { $0.records.isEmpty })
 
-    try settings.setSource(.kiro, mode: .removed)
-    let reading = ExtendedCollector.read([.gemini], quotas: [.qoder], discovering: [.kiro], settings: settings, context: context, paths: paths)
-    #expect(reading.status[.kiro] == nil)
-    #expect(reading.status[.gemini]?.events == 1)
-    #expect(reading.events.first?.conversationID == "fixture-session")
-    #expect(reading.events.first?.tokens.total == 8)
-    #expect(reading.accounts.first?.windows.first?.remainingAmount == 18)
-    let checkedAt = try #require(reading.accounts.first?.checkedAt)
+    let reading = try fixtureRead([
+        ["id": "gemini", "read": true],
+        ["id": "qoder", "read": false, "quota": true],
+    ], in: context)
+    #expect(reading["kiro"] == nil)
+    #expect(reading["gemini"]?.records.count == 1)
+    #expect(reading["gemini"]?.records.first?.conversationID == "fixture-session")
+    #expect(reading["gemini"]?.records.first?.tokens.total == 8)
+    #expect(reading["qoder"]?.quota?.windows.first?.remainingAmount == 18)
+    let checkedAt = try #require(reading["qoder"]?.quota?.checkedAt)
     #expect(abs(checkedAt.timeIntervalSinceNow) < 120)
-    #expect(reading.status[.qoder] == nil)
 }
 
 @Test func widgetSnapshotKeepsHostScopedAggregatesAndTrackedQuota() throws {
@@ -326,4 +327,33 @@ import WidgetData
     let single = WidgetQuotaList(accounts: [accounts[1]], now: now, slots: 6, detailed: true)
     #expect(single.groups.first?.windows.map(\.name) == ["5h", "week", "old"])
     #expect(single.hiddenCount == 0)
+}
+
+@Test func rollingWidgetsScopeHourlyEventsAndExpireThemWhileTheAppIsClosed() throws {
+    let now = try #require(ISO8601DateFormatter().date(from: "2026-03-08T19:32:14Z"))
+    let start = now.addingTimeInterval(-86400)
+    var snapshot = UsageSnapshot()
+    for (index, offset) in [-1, 0, 17, 3601, 86399, 86400, 86401].enumerated() {
+        snapshot.records.append(UsageRecord(provider: .codex, conversationID: "c", eventID: String(index), model: "fixture",
+            timestamp: start.addingTimeInterval(Double(offset)), tokens: TokenCounts(total: 100),
+            origin: offset == 17 ? "builder" : nil, reportedCostUSD: 1))
+    }
+    var calendar = Calendar(identifier: .gregorian)
+    calendar.timeZone = try #require(TimeZone(identifier: "America/Los_Angeles"))
+    let widget = snapshot.widgetSnapshot(now: now, calendar: calendar)
+    let encoded = try JSONEncoder().encode(widget)
+    let saved = try JSONDecoder().decode(UsageWidgetSnapshot.self, from: encoded)
+    let interval = DateInterval(start: start, end: now)
+    let rows = saved.hourlyModels(in: interval, host: "local", provider: "codex")
+    #expect(rows.count == 3 && rows.allSatisfy { $0.total == 100 && $0.cost == 1 })
+    #expect(rows.map(\.day).sorted() == [start, start.addingTimeInterval(3600), start.addingTimeInterval(23 * 3600)])
+    #expect(saved.hourlyModels(in: interval, host: "remote:builder", provider: nil).map(\.total) == [100])
+    #expect(saved.hourlyModels(in: interval, host: "all", provider: nil).compactMap(\.total).reduce(0, +) == 400)
+    #expect(saved.hourlyModels(in: interval, host: "all", provider: "claude").isEmpty)
+    let later = DateInterval(start: start.addingTimeInterval(3602), duration: 86400)
+    #expect(saved.hourlyModels(in: later, host: "all", provider: nil).compactMap(\.total).reduce(0, +) == 200)
+    var legacy = try #require(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+    legacy.removeValue(forKey: "recentUsage")
+    let old = try JSONDecoder().decode(UsageWidgetSnapshot.self, from: JSONSerialization.data(withJSONObject: legacy))
+    #expect(old.recentUsage == nil && old.days == widget.days)
 }

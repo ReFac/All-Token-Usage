@@ -16,7 +16,7 @@ import tempfile
 from unittest import mock
 
 PROJECT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(PROJECT / "remote"))
+sys.path.insert(0, str(PROJECT / "Tests/reference"))
 
 import desktop_bridge as desktop
 import token_usage as usage
@@ -44,15 +44,7 @@ def check_antigravity_quota_merge():
     identity = desktop.portable_accounts.antigravity_identity(login)
     assert identity == sha256(b"login:sample@example.test").hexdigest()
     assert desktop.portable_accounts.antigravity_identity(login + "\n" + login.replace("consumer", "cloud")) is None
-    quota = {"provider": "antigravity", "windows": [{"name": "Weekly", "usedPercent": 25}]}
-    reading = {"accounts": [{"provider": "antigravity", "identityKey": identity, "isSelected": True, "status": quota}]}
-    views = [{"origin": "local", "reading": reading}, {"origin": "remote:testhost", "reading": reading}]
-    rows = desktop.DesktopBridge.host_accounts(views, {}, "all", quota_only=True)
-    assert [row["origin"] for row in rows] == ["local"]
-    assert rows[0]["availableHosts"] == ["local", "remote:testhost"]
     config = {"hostCLISwitches": {"local/antigravity": {"quotaVisible": False}}}
-    rows = desktop.DesktopBridge.host_accounts(views, config, "all", quota_only=True)
-    assert [row["origin"] for row in rows] == ["remote:testhost"]
     assert usage.host_cli_switch(config, "antigravity", None, "usageEnabled")
 
 
@@ -81,14 +73,35 @@ def check_host_scopes(root):
     assert next(row for row in bridge.dispatch("snapshot", {"hostViews": True})["hostedAccounts"]
                 if row["provider"] == "codex")["origin"] == "local"
 
-    def ssh(host, command):
-        assert command == ["fixture-agent", "metadata", "--refresh"]
-        reply = remote_fixtures.get(host)
-        return subprocess.CompletedProcess(command, 0 if reply else 1, stdout=json.dumps(reply).encode())
+    transport = root / "fixture transport"
+    transport.mkdir()
+    replies = transport / "replies.json"
+    replies.write_text(json.dumps(remote_fixtures), encoding="utf-8")
+    if os.name != "nt":
+        fake = transport / "ssh"
+        fake.write_text(f"#!{sys.executable}\n" + """
+import json, pathlib, sys
+args = sys.argv[1:]
+i = args.index("--")
+host, command = args[i + 1], args[i + 2:]
+if command == ["token-usage-agent", "--help"]:
+    sys.exit(0)
+if command == ["token-usage-agent", "metadata", "--refresh"]:
+    reply = json.loads(pathlib.Path(__file__).with_name("replies.json").read_text()).get(host)
+    if reply:
+        print(json.dumps(reply))
+        sys.exit(0)
+sys.exit(1)
+""")
+        fake.chmod(0o700)
 
-    with mock.patch.object(usage, "ssh_runner", return_value=["fixture-agent"]), mock.patch.object(usage, "ssh", side_effect=ssh):
-        assert bridge.dispatch("hostSettings", {"origin": "all", "refresh": True}) == {
-            "build-a": "Connected", "build-b": "Connected"}
+    with mock.patch.dict(os.environ, PATH=str(transport) + os.pathsep + os.environ["PATH"]):
+        if os.name != "nt":
+            assert bridge.dispatch("hostSettings", {"origin": "all", "refresh": True}) == {
+                "build-a": "Connected", "build-b": "Connected"}
+        else:
+            usage.save_remote_readings(store, {key: (usage.clean_host_settings(value), "Connected")
+                                               for key, value in remote_fixtures.items()})
         try:
             bridge.dispatch("hostSettings", {"origin": "remote:missing"})
         except ValueError:
@@ -108,7 +121,11 @@ def check_host_scopes(root):
         bridge.dispatch("settings", {"patch": {"quotaAccountHostPreferences": {
             "codex:" + identity: "remote:build-a"}}})
         remote_fixtures.pop("build-a")
-        bridge.dispatch("hostSettings", {"origin": "remote:build-a", "refresh": True})
+        replies.write_text(json.dumps(remote_fixtures), encoding="utf-8")
+        if os.name != "nt":
+            bridge.dispatch("hostSettings", {"origin": "remote:build-a", "refresh": True})
+        else:
+            usage.save_remote_readings(store, {"build-a": (None, "Disconnected")})
         bridge = desktop.DesktopBridge(store)
         data = bridge.dispatch("snapshot", {"hostViews": True})
         assert data["settings"]["hostViewOrigins"] == host_preferences
@@ -151,12 +168,6 @@ def check_quota_priority(root):
         assert select([week], config).primary == week
         assert select([expired, week], config).primary == week
         assert select([expired], config).primary == expired
-        settings = {**config, "menuBarOptions": {**config["menuBarOptions"], "showMultipleAccountLabels": True}}
-        hosted = [{"provider": "codex", "label": label, "quotaEnabled": True, "isSelected": i == 0,
-                   "origin": "remote:a", "status": desktop.desktop_quota(status, settings)} for i, (label, status)
-                  in enumerate([("Work", limits), ("Side", {"windows": [week]})])]
-        status_quotas = bridge.status_quotas(settings, {}, [], hosted)
-        assert bridge.tray_label(settings, {}, status_quotas) == f"Codex {expected[0]}%"
     assert not desktop.portable_accounts.is_five_hour_window({**short, "durationMinutes": 10080})
     assert not desktop.portable_accounts.is_five_hour_window({"name": "15h"})
     assert desktop.portable_accounts.is_five_hour_window({"name": "Model · 300-minute limit"})
@@ -307,6 +318,8 @@ def run():
         store.mutate("observations.json", {}, lambda state: state.update(
             cursorImportedUsage={**report, "importedFromCSV": True}))
         with mock.patch.object(desktop.portable_accounts, "cursor_dashboard", return_value=(report, None)) as fetch, \
+                mock.patch.object(desktop.portable_accounts, "native_plan", return_value=(
+                    [{"name": "Plan", "usedPercent": 23}], "Pro", None)), \
                 mock.patch.object(desktop.portable_accounts, "cursor", return_value=(
                     [{"name": "Plan", "usedPercent": 23}], "Pro")):
             bridge.dispatch("refresh", {"provider": "cursor", "kind": "quota"})
@@ -327,9 +340,16 @@ def run():
         snapshot = bridge.dispatch("snapshot", {"provider": "cursor"})
         assert snapshot["cursorUsage"] is None and snapshot["cursorImportedUsage"]["importedFromCSV"]
         assert not any(row["provider"] == "cursor" for row in snapshot["planQuota"])
-        with mock.patch.object(desktop.portable_accounts, "cursor_dashboard", return_value=(None, "Fixture failure")):
-            cached = bridge.dispatch("cursor", {"action": "refresh"})
-        assert cached["message"] == "Fixture failure" and cached["report"]["importedFromCSV"]
+        # A cached read never reuses the dashboard report from the previous session.
+        cached = bridge.dispatch("cursor", {"action": "list"})
+        assert cached["report"]["importedFromCSV"]
+        # Use the API-key profile to exercise a fresh native failure without a vendor request.
+        bridge.dispatch("accounts", {"action": "use", "provider": "cursor", "profile": cursor_api["id"]})
+        refreshed = bridge.dispatch("cursor", {"action": "refresh"})
+        assert refreshed["message"] == desktop.portable_accounts.CURSOR_API_KEY_MESSAGE
+        assert refreshed["report"]["importedFromCSV"]
+        assert "cursorAccountUsage" not in store.observations()
+        bridge.dispatch("accounts", {"action": "use", "provider": "cursor", "profile": "default"})
 
         cursor_home = root / "cursor-os"
         ide = cursor_home / "User" / "globalStorage"

@@ -140,6 +140,17 @@ impl Prices {
     }
 }
 
+pub(crate) fn individual_rate(
+    value: serde_json::Value,
+    row: Record,
+) -> crate::Result<Option<Decimal>> {
+    let rate: Rate = serde_json::from_value(value)?;
+    Ok(row
+        .tokens
+        .input
+        .and_then(|input| rate.estimate(&row, input)))
+}
+
 impl Rate {
     fn estimate(&self, row: &Record, input: u64) -> Option<Decimal> {
         let output = row.tokens.output?;
@@ -176,19 +187,11 @@ impl Rate {
     }
 }
 
-fn candidates(
-    model: &str,
-    vendor: Option<&str>,
-    desktop: bool,
-    native: bool,
-) -> Vec<(String, String)> {
+pub fn model_id(model: &str) -> String {
     static QUALIFIER: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"\s*\([^)]*(?:deprecated|retired|limited availability)[^)]*\).*").unwrap()
     });
     static SEPARATOR: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[^a-z0-9.\-]+").unwrap());
-    static SNAPSHOT: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"-(?:20\d{2}-\d{2}-\d{2}|20\d{6}|latest)$").unwrap());
-
     let raw = model
         .rsplit('/')
         .find(|component| !component.is_empty())
@@ -202,6 +205,19 @@ fn candidates(
     if name.starts_with("claude-") {
         name = name.replace('.', "-");
     }
+    name
+}
+
+fn candidates(
+    model: &str,
+    vendor: Option<&str>,
+    desktop: bool,
+    native: bool,
+) -> Vec<(String, String)> {
+    static SNAPSHOT: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"-(?:20\d{2}-\d{2}-\d{2}|20\d{6}|latest)$").unwrap());
+
+    let name = model_id(model);
     let base = SNAPSHOT.replace(&name, "");
     let prefixes = [
         ("claude-", "anthropic"),

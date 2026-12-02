@@ -12,6 +12,7 @@ public struct WidgetUsageCache: Sendable {
     fileprivate var key: Key?
     fileprivate var days: [UsageWidgetDay] = []
     fileprivate var models: [UsageWidgetModelDay] = []
+    fileprivate var recentUsage: [WidgetSampleSeries] = []
     fileprivate var measuredAt = Date.distantPast
     fileprivate var nextEvent = Date.distantFuture
 
@@ -38,6 +39,12 @@ private struct WidgetBucket {
 
 private extension MeasuredCount {
     var widgetAmount: Int64? { knownEvents > 0 && !overflowed ? sum : nil }
+}
+
+private struct WidgetSeriesKey: Hashable {
+    let provider: String
+    let origin: String?
+    let model: String?
 }
 
 private struct WidgetDayKey: Hashable {
@@ -79,8 +86,10 @@ public extension UsageSnapshot {
                 guard let date = row.timestamp else { return false }
                 return date >= first && date <= now && exclusions.includes(row)
             }
-            var prices = RecordPricing(pricing)
+            let prices = RecordPricing(pricing, records: records)
             var groups: [WidgetDayKey: WidgetDayBucket] = [:]
+            let recentStart = min(today, now.addingTimeInterval(-86400))
+            var recent: [WidgetSeriesKey: [WidgetUsageSample]] = [:]
             var nextEvent = Date.distantFuture
             // History is normally newest first. Reuse the civil day for its adjacent events.
             var dayInterval: DateInterval?
@@ -93,7 +102,14 @@ public extension UsageSnapshot {
                 let day = dayInterval?.start ?? calendar.startOfDay(for: date)
                 let bucket = WidgetDayKey(day: day, provider: row.provider, origin: row.origin)
                 let root = row.tokens.hasPositiveUsage ? hierarchy.root(for: row) : nil
-                groups[bucket, default: WidgetDayBucket()].add(row, amount: prices.estimate(row), root: root)
+                let amount = prices.estimate(row)
+                groups[bucket, default: WidgetDayBucket()].add(row, amount: amount, root: root)
+                if date >= recentStart {
+                    let series = WidgetSeriesKey(provider: row.provider.rawValue, origin: row.origin, model: row.model)
+                    let cost = amount.map { NSDecimalNumber(decimal: $0).doubleValue }
+                    recent[series, default: []].append(WidgetUsageSample(date: date, tokens: row.tokens.resolvedTotal,
+                                                                        cost: cost.flatMap { $0.isFinite ? $0 : nil }))
+                }
             }
             let ordered = groups.sorted { lhs, rhs in
                 if lhs.key.day != rhs.key.day { return lhs.key.day > rhs.key.day }
@@ -113,6 +129,9 @@ public extension UsageSnapshot {
                                         cost: group.dollars, pricedEvents: group.cost.pricedEvents, origin: key.origin)
                 }
             }
+            cache.recentUsage = recent.map { key, values in
+                WidgetSampleSeries(provider: key.provider, origin: key.origin, model: key.model, samples: values)
+            }.sorted { ($0.provider, $0.origin ?? "", $0.model ?? "") < ($1.provider, $1.origin ?? "", $1.model ?? "") }
             cache.measuredAt = now
             cache.nextEvent = nextEvent
             cache.key = key
@@ -137,6 +156,6 @@ public extension UsageSnapshot {
                                    language: settings.language.locale.identifier,
                                    remoteHosts: hosts.isEmpty ? nil : hosts, quotaScopes: quotaScopes.isEmpty ? nil : quotaScopes,
                                    monochromeLogos: settings.providerLogoStyle == .monochrome ? true : nil,
-                                   clearGlass: settings.appearance(for: .widgets) == .clearGlass ? true : nil)
+                                   clearGlass: settings.appearance(for: .widgets) == .clearGlass ? true : nil, recentUsage: cache.recentUsage)
     }
 }

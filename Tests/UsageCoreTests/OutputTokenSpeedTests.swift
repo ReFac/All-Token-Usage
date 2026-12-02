@@ -66,6 +66,12 @@ import WidgetData
     let reading = observer.sample(records, at: now, interval: 15, inventory: inventory)
     #expect(reading.sessions.map(\.title) == ["Remote parent task", "Local task", nil])
     #expect(reading.sessions.first?.rootKey.conversationID == "root")
+    #expect(reading.families.count == 3)
+    #expect(reading.families.first?.title == "Remote parent task")
+    #expect(reading.families.first?.hasChildren == true)
+    #expect(reading.families.first?.tokensPerSecond == 3)
+    #expect(reading.families.first?.members.map(\.title) == ["Worker"])
+    #expect(reading.matching(origin: .local).families.allSatisfy { !$0.hasChildren })
     #expect(reading.tokensPerSecond == 6)
 }
 

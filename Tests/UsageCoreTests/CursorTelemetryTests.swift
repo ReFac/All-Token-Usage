@@ -124,7 +124,7 @@ import Testing
     let timestamp = try #require(JSONFields.date("2026-11-28T00:01:02Z"))
     let log = home.appending(path: "cursor.hooks.workspaceId-fixture.log")
     try Data("[2026-11-28T00:01:02.000Z] hook\n════\nstop\n════\n\nINPUT:\n\(payload)\n\nOUTPUT:\n{}\n".utf8).write(to: log)
-    let rows = try CursorHooks.parseLog(log)
+    let rows = try RustCollector.transcript(log, format: "cursor-hook-log")
     #expect(rows.map(\.eventID) == ["cursor-hook:turn-1"])
     #expect(rows.map(\.tokens.resolvedTotal) == [154])
     #expect(rows.map(\.model) == ["grok-4.7"])
@@ -206,8 +206,9 @@ import Testing
         }
         """.utf8).write(to: logs.appending(path: "cursor.hooks.workspaceId-fixture.log"))
 
-    let result = CursorIDEAdapter.scan(ScanContext(home: home, environment: [:]))
-    let inventory = Dictionary(uniqueKeysWithValues: result.inventory.map { ($0.conversationID, $0) })
+    let rows = try fixtureScan(.cursor, ScanContext(home: home, environment: [:]))
+    let inventoryRows = try fixtureCursorInventory(cursor.appending(path: "User/globalStorage"))
+    let inventory = Dictionary(uniqueKeysWithValues: inventoryRows.map { ($0.conversationID, $0) })
     #expect(Set(inventory.keys) == ["root", "legacy", "child", "nested", "root-fallback"])
     #expect(inventory["root"]?.title == "Primary project")
     #expect(inventory["root"]?.timestamp == Date(timeIntervalSince1970: 1_795_861_200))
@@ -215,60 +216,5 @@ import Testing
     #expect(inventory["child"]?.parentConversationID == "root")
     #expect(inventory["nested"]?.parentConversationID == "child")
     #expect(inventory["root-fallback"]?.parentConversationID == "root")
-    #expect(result.usage.records.map(\.parentConversationID) == ["child"])
-}
-
-@Test func cursorRemoteInventoryIsOptionalAndTagsItsConfiguredHost() async {
-    let runner = RemoteCommand(prefix: ["fixture-agent"])
-    let records = Data("""
-        [{"provider":"cursor","conversationID":"main","eventID":"counted","tokens":{"input":10}}]
-        """.utf8)
-    let inventory = Data("""
-        [{"provider":"cursor","source":"ide","conversationID":"main","title":"Primary"},
-         {"provider":"cursor","source":"ide","conversationID":"child","origin":"untrusted",
-          "parentConversationID":"main","timestamp":"2026-11-28T17:30:10.123Z"}]
-        """.utf8)
-    let modern = await RemoteUsage.reading(host: "fixture", provider: .cursor, runner: runner) { command in
-        ProcessCapture.Result(status: 0, output: command.contains("inventory") ? inventory : records)
-    }
-    #expect(modern.error == nil)
-    #expect(modern.records.map(\.origin) == ["fixture"])
-    #expect(modern.inventory?.map(\.origin) == ["fixture", "fixture"])
-    #expect(modern.inventory?.first?.parentConversationID == "main")
-    #expect(modern.inventory?.first?.timestamp == JSONFields.date("2026-11-28T17:30:10.123Z"))
-
-    let legacy = await RemoteUsage.reading(host: "fixture", provider: .cursor, runner: runner) { command in
-        ProcessCapture.Result(status: command.contains("inventory") ? 2 : 0, output: records)
-    }
-    #expect(legacy.error == nil)
-    #expect(legacy.records.count == 1)
-    #expect(legacy.inventory == nil)
-
-    let empty = await RemoteUsage.reading(host: "fixture", provider: .cursor, runner: runner) { command in
-        ProcessCapture.Result(status: 0, output: command.contains("inventory") ? Data("[]".utf8) : records)
-    }
-    #expect(empty.inventory?.isEmpty == true)
-}
-
-@Test func remoteBatchDecodesTypedRecordsAndIsolatesInvalidProviders() async throws {
-    let payload = Data("""
-    {
-      "codex":{"records":[{"provider":"codex","conversationID":"thread","eventID":"a","origin":"other",
-         "timestamp":"2026-11-29T07:04:03.111Z","tokens":{"input":4,"output":3}}],"failures":1},
-      "grok":{"records":[{"provider":"grok","conversationID":"bad","eventID":"a","tokens":{"input":-7}}]},
-      "kimi":{"records":"invalid"},
-      "claude":{"records":[]}
-    }
-    """.utf8)
-    let rows = await RemoteUsage.readings(host: "server", providers: [.codex, .grok, .kimi, .claude, .zcode],
-                                          runner: RemoteCommand(prefix: ["fixture"])) { _ in
-        ProcessCapture.Result(status: 0, output: payload)
-    }
-    let codex = try #require(rows.first)
-    #expect(codex.records.map(\.origin) == ["server"])
-    #expect(codex.records.first?.tokens.resolvedTotal == 7)
-    #expect(codex.records.first?.timestamp == JSONFields.date("2026-11-29T07:04:03.111Z"))
-    #expect(codex.error == "Some sources could not be read.")
-    #expect(rows.filter { $0.error == "Invalid remote source data." }.map(\.provider) == [.grok, .kimi, .zcode])
-    #expect(rows.first { $0.provider == .claude }?.error == nil)
+    #expect(rows.records.map(\.parentConversationID) == ["child"])
 }

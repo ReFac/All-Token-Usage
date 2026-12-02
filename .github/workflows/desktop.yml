@@ -63,22 +63,12 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y apparmor desktop-file-utils libasound2t64 libgbm1 libgtk-3-0t64 libnss3 libxss1 xauth xvfb
+      - name: Build the Rust desktop backend for integration tests
+        run: cargo build --locked --release --manifest-path terminal/Cargo.toml
       - name: Test desktop bridge against isolated usage fixtures
         run: python Tests/desktop_bridge_smoke.py
       - name: Test update manifest and archive verification
         run: node --test Tests/desktop_updates.test.mjs
-      - name: Freeze the native collector
-        run: |
-          python -m pip install --disable-pip-version-check pyinstaller==6.22.3
-          python desktop/scripts/freeze.py --arch "${{ matrix.arch }}"
-      - name: Verify the collector CLI version
-        shell: bash
-        run: |
-          expected="$(node --print "require('./desktop/package.json').version")"
-          worker=desktop/build/collector/token-usage-bridge
-          if [ "$RUNNER_OS" = Windows ]; then worker="$worker.exe"; fi
-          actual="$("$worker" --cli --version | tr -d '\r')"
-          test "$actual" = "token-usage $expected"
       - name: Install locked JavaScript dependencies
         working-directory: desktop
         env:
@@ -127,7 +117,7 @@ jobs:
           cd "$RUNNER_TEMP"
           "$image" --appimage-extract >/dev/null
           test -x squashfs-root/AppRun
-          test -x squashfs-root/resources/collector/token-usage-bridge
+          test ! -e squashfs-root/resources/collector/token-usage-bridge
           test -x squashfs-root/resources/collector/token-usage
       - name: Verify native renderer and collector
         env:

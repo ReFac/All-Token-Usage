@@ -145,29 +145,6 @@ enum CursorAccountLogin {
         return .active(Session(cookie: "\(sessionCookie)=\(encodedSubject)%3A%3A\(raw)", subject: subject, plan: plan))
     }
 
-    static func visibleSignIn(home: URL, environment: [String: String]) -> (signedIn: Bool, name: String?) {
-        if CodingPlanQuotaProbe.cookieHeader(environment["CURSOR_USAGE_COOKIE"], requiring: sessionCookie) != nil {
-            return (true, nil)
-        }
-        let context = ScanContext(home: home, environment: environment)
-        let configs = [context.directory(".cursor", environment: "CURSOR_CONFIG_DIR"),
-                       context.directory(".config", environment: "XDG_CONFIG_HOME").appending(path: "cursor")]
-        for config in configs {
-            if let data = try? Data(contentsOf: config.appending(path: "auth.json")),
-               let auth = try? JSONFields.object(data),
-               case .active = parseToken((auth["accessToken"] ?? auth["access_token"]) as? String, plan: nil) {
-                return (true, UsageAccountIdentity.safeName(auth["email"]))
-            }
-        }
-        let database = home.appending(path: "Library/Application Support/Cursor/User/globalStorage/state.vscdb")
-        let desktop = readDesktopState(database)
-        if let token = desktop.storedToken {
-            if token.hasPrefix(safeStoragePrefix) { return (true, desktop.email) }
-            if case .active = parseToken(token, plan: desktop.plan) { return (true, desktop.email) }
-        }
-        return (false, nil)
-    }
-
     private static func readDesktopState(_ url: URL) -> DesktopState {
         var state = DesktopState()
         guard FileManager.default.fileExists(atPath: url.path) else { return state }

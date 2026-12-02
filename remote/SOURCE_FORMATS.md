@@ -1,8 +1,8 @@
 # Usage sources · 用量来源
 
-The macOS app and Terminal edition discover supported local tools and usage files. The Terminal edition also runs on Linux and Windows with Python 3.9 or later. An SSH worker reads usage under the account that runs it and returns normalized records to the client.
+The macOS app and Terminal edition discover supported local tools and usage files. The same Rust worker runs on macOS, Linux, and Windows. An SSH worker reads usage under the account that runs it and returns normalized records to the client.
 
-macOS 应用和终端版会发现受支持的本机工具及用量文件。终端版还支持装有 Python 3.9 或更高版本的 Linux 和 Windows。SSH 采集器读取其运行账户下的用量文件，并将统一格式的记录返回给客户端。
+macOS 应用和终端版会发现受支持的本机工具及用量文件。同一套 Rust 采集器可运行在 macOS、Linux 和 Windows 上。SSH 采集器读取其运行账户下的用量文件，并将统一格式的记录返回给客户端。
 
 ## Discover and configure · 发现与配置
 
@@ -32,7 +32,7 @@ Each entry below gives a CLI source ID and the usage files it reads. Paths start
 
 ### Session logs · 会话日志
 
-- **Codex (`codex`), AStudio (`acode`), Every Code (`every-code`)** read measured turn usage in rollout JSONL under `~/.codex`, `~/.acode`, or `~/.code`. Codex compressed archives need Python 3.14 or `zstd` in the Terminal edition. ／ 从这些目录的 rollout JSONL 读取每轮实测用量。终端版读取 Codex 压缩归档需 Python 3.14 或 `zstd`。
+- **Codex (`codex`), AStudio (`acode`), Every Code (`every-code`)** read measured turn usage in rollout JSONL under `~/.codex`, `~/.acode`, or `~/.code`. The worker includes Zstandard support for compressed Codex archives. ／ 从这些目录的 rollout JSONL 读取每轮实测用量。终端版内置 Zstandard，可直接读取 Codex 压缩归档。
 - **Claude Code (`claude`), CodeBuddy (`codebuddy`), WorkBuddy (`workbuddy`), WorkBuddy AI (`workbuddy-ai`)** read assistant usage in each tool's `projects/**/*.jsonl` history under `~/.claude`, `~/.codebuddy`, `~/.workbuddy`, or `~/.workbuddy-ai`. ／ 读取各自目录下 `projects/**/*.jsonl` 历史中的助手用量。
 - **Grok Build (`grok`)** uses `usage.json`, `updates.jsonl`, and captured telemetry with token measurements. **Gemini CLI (`gemini`)** reads per-message tokens from `~/.gemini/tmp/*/chats/session-*.json` or matching JSONL. ／ Grok Build 读取用量账本、会话更新和带 Token 用量的采集记录；Gemini CLI 读取本地会话文件中的逐条消息用量。
 - **OpenClaw (`openclaw`), pi (`pi`), Dots (`dots`), oh-my-pi (`omp`), OmO (`omo`), Prime Agent (`prime-agent`), DeepAI Code (`deepai`), MiniMax Code (`minimax-code`)** read JSONL with measured assistant-message usage. OpenClaw uses `~/.openclaw/agents/*/sessions`. pi and Dots share `~/.pi/agent/sessions`; Dots is identified by its provider marker. oh-my-pi and OmO use `~/.omp/agent/sessions` and `~/.omo/agent/sessions`. Prime Agent uses `~/.prime/agent/sessions`. DeepAI Code and MiniMax Code use their own agent session trees under `~/.deepai-code/userdata` and `~/.minimax`. ／ 从各自的 JSONL 会话读取助手消息的实测用量。pi 和 Dots 共用目录，并通过供应商标记区分。

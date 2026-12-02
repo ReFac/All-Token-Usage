@@ -62,17 +62,20 @@ struct WidgetCalendar: View {
     let points: [WidgetDayPoint]
     let palette: WidgetPalette
     let language: WidgetLanguage
+    var hourly = false
 
     var body: some View {
         Canvas { context, size in
             guard let first = points.first, size.width > 0, size.height > 12 else { return }
             let calendar = Calendar.current
             let weekday = calendar.component(.weekday, from: first.date)
-            let padding = (weekday - calendar.firstWeekday + 7) % 7
-            let columns = max(1, (points.count + padding + 6) / 7)
+            let padding = hourly ? 0 : (weekday - calendar.firstWeekday + 7) % 7
+            let rows = hourly ? 4 : 7
+            let columns = max(1, (points.count + padding + rows - 1) / rows)
             let gap: CGFloat = 2
-            let cell = min(16, (size.width - CGFloat(columns - 1) * gap) / CGFloat(columns),
-                           (size.height - 12 - CGFloat(6) * gap) / 7)
+            let cellHeight = min(hourly ? 28 : 16, (size.height - 12 - CGFloat(rows - 1) * gap) / CGFloat(rows))
+            let columnWidth = (size.width - CGFloat(columns - 1) * gap) / CGFloat(columns)
+            let cell = min(cellHeight, columnWidth)
             guard cell >= 1 else { return }
             let stride = cell + gap
             let maximum = Double(max(1, points.compactMap(\.total).max() ?? 1))
@@ -80,18 +83,19 @@ struct WidgetCalendar: View {
             var lastLabel: CGFloat = -32
             for (index, day) in points.enumerated() {
                 let ordinal = index + padding
-                let x = CGFloat(ordinal / 7) * stride
-                let y = 12 + CGFloat(ordinal % 7) * stride
+                let x = CGFloat(ordinal / rows) * (hourly ? columnWidth + gap : stride)
+                let y = 12 + CGFloat(ordinal % rows) * stride
                 let dayMonth = calendar.component(.month, from: day.date)
-                if dayMonth != month, x - lastLabel >= 30 {
-                    let monthText = day.date.formatted(.dateTime.month(.abbreviated).locale(language.locale))
+                if (hourly ? ordinal % rows == 0 : dayMonth != month), x - lastLabel >= 30 {
+                    let monthText = hourly ? day.date.formatted(.dateTime.hour().locale(language.locale))
+                        : day.date.formatted(.dateTime.month(.abbreviated).locale(language.locale))
                     context.draw(Text(monthText).font(.system(size: 8, weight: .medium)).foregroundStyle(palette.secondary),
                                  at: CGPoint(x: x, y: 0), anchor: .topLeading)
                     lastLabel = x
                     month = dayMonth
                 }
 
-                let rect = CGRect(x: x, y: y, width: cell, height: cell)
+                let rect = CGRect(x: x, y: y, width: hourly ? columnWidth : cell, height: cell)
                 let color: Color
                 if day.events == 0 { color = palette.track }
                 else {

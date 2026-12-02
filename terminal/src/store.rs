@@ -142,6 +142,10 @@ impl Settings {
                             .starts_with("zh_cn"))
     }
 
+    pub fn hosts(&self) -> impl Iterator<Item = &str> {
+        self.remote_hosts.iter().map(|h| h.destination.as_str())
+    }
+
     pub fn has_host(&self, host: &str) -> bool {
         self.remote_hosts
             .iter()

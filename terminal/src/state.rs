@@ -102,7 +102,7 @@ pub fn update(
         Ok(file)
     }
 
-    // Swift and Python also lock this file before replacing a shared JSON document.
+    // All writers of the shared JSON store use this lock before replacing a document.
     let _lock = lock(root).map_err(|error| error.to_string())?;
     if root.join(name).is_file() {
         fallback = crate::store::read(root, name).map_err(|error| error.to_string())?;
@@ -111,4 +111,105 @@ pub fn update(
         write(root, name, &fallback).map_err(|error| error.to_string())?;
     }
     Ok(fallback)
+}
+
+/// Swift's Codable projection intentionally omits fields added by other clients.
+fn mac_settings(fields: &Object) -> Object {
+    let mut result = defaults();
+    result.remove("appIcon");
+    result.extend(fields.clone());
+    if fields.get("menuBarOptions").is_some_and(Value::is_object) {
+        let options = merged(fields, "menuBarOptions", menu_defaults());
+        result.insert("menuBarOptions".into(), Value::Object(options));
+    }
+    result
+}
+
+pub fn macos_read(root: &Path) -> io::Result<Object> {
+    Ok(mac_settings(&crate::store::read(root, "settings.json")?))
+}
+
+fn apply_projection(fields: &mut Object, before: &Object, after: &Object) {
+    for key in before
+        .keys()
+        .chain(after.keys().filter(|key| !before.contains_key(*key)))
+    {
+        let old = before.get(key);
+        let new = after.get(key);
+        if old == new {
+            continue;
+        }
+        if matches!(
+            (old, new),
+            (Some(Value::Object(_)), None | Some(Value::Object(_)))
+                | (None, Some(Value::Object(_)))
+        ) {
+            let empty = Object::new();
+            let mut child = match fields.remove(key) {
+                Some(Value::Object(existing)) => existing,
+                _ => Object::new(),
+            };
+            apply_projection(
+                &mut child,
+                old.and_then(Value::as_object).unwrap_or(&empty),
+                new.and_then(Value::as_object).unwrap_or(&empty),
+            );
+            if new.is_some() || !child.is_empty() {
+                fields.insert(key.clone(), Value::Object(child));
+            }
+            continue;
+        }
+        match new {
+            Some(Value::Array(hosts)) if key == "remoteHosts" => {
+                // Existing SSH entries may also carry configuration unknown to this GUI.
+                let existing: std::collections::HashMap<&str, &Value> = fields
+                    .get(key)
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|v| Some((v["destination"].as_str()?, v)))
+                    .collect();
+                let hosts = hosts
+                    .iter()
+                    .map(|v| {
+                        v["destination"]
+                            .as_str()
+                            .and_then(|name| existing.get(name).copied())
+                            .unwrap_or(v)
+                            .clone()
+                    })
+                    .collect();
+                fields.insert(key.clone(), Value::Array(hosts));
+            }
+            Some(value) => {
+                fields.insert(key.clone(), value.clone());
+            }
+            None => {
+                fields.remove(key);
+            }
+        }
+    }
+}
+
+pub fn macos_edit(root: &Path) -> Result<(), String> {
+    update(root, "settings.json", Object::new(), |fields| {
+        let snapshot = mac_settings(fields);
+        {
+            let mut out = io::stdout().lock();
+            serde_json::to_writer(&mut out, &snapshot).map_err(|e| e.to_string())?;
+            out.write_all(b"\n")
+                .and_then(|_| out.flush())
+                .map_err(|e| e.to_string())?;
+        }
+        // EOF without a complete pair aborts the transaction, including on GUI exit.
+        let [before, after]: [Object; 2] =
+            serde_json::from_reader(io::stdin().lock()).map_err(|e| e.to_string())?;
+        if before == after {
+            return Ok(false);
+        }
+        *fields = snapshot;
+        apply_projection(fields, &before, &after);
+        Ok(true)
+    })?;
+    Ok(())
 }

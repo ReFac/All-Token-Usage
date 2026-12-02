@@ -1,0 +1,57 @@
+[
+  {
+    "id": "openai",
+    "name": "OpenAI",
+    "url": "https://developers.openai.com/api/docs/pricing"
+  },
+  {
+    "id": "anthropic",
+    "name": "Anthropic",
+    "url": "https://platform.claude.com/docs/en/about-claude/pricing.md"
+  },
+  {
+    "id": "xai",
+    "name": "xAI",
+    "url": "https://docs.x.ai/developers/pricing"
+  },
+  {
+    "id": "google",
+    "name": "Google Gemini",
+    "url": "https://aistudio.google.com/docs/pricing.md"
+  },
+  {
+    "id": "cursor",
+    "name": "Grok Build",
+    "url": "https://docs.grok.com/build/agents-window/models-and-pricing"
+  },
+  {
+    "id": "zai",
+    "name": "GLM · Z.ai",
+    "url": "https://docs.z.ai/guides/overview/pricing"
+  },
+  {
+    "id": "minimax",
+    "name": "MiniMax",
+    "url": "https://platform.minimax.io/docs/pricing/overview.md"
+  },
+  {
+    "id": "moonshot",
+    "name": "Kimi · Moonshot AI",
+    "url": "https://platform.kimi.ai/docs/pricing/chat"
+  },
+  {
+    "id": "deepseek",
+    "name": "DeepSeek",
+    "url": "https://api-docs.deepseek.com/quick_start/pricing/"
+  },
+  {
+    "id": "mimo",
+    "name": "Xiaomi MiMo",
+    "url": "https://mimo.mi.com/docs/en-US/price/pay-as-you-go"
+  },
+  {
+    "id": "muse",
+    "name": "Muse · Meta",
+    "url": "https://dev.meta.ai/docs/pricing-rate-limits"
+  }
+]

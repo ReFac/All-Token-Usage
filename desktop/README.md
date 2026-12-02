@@ -1,6 +1,6 @@
 # Windows and Ubuntu desktop editions
 
-The Windows and Ubuntu editions share one Electron application. The bundled Python collector uses the same history, settings, pricing and SSH records as the portable `token-usage` command on that computer.
+The Windows and Ubuntu editions share one Electron application. The bundled Rust collector uses the same history, settings, pricing and SSH records as the portable `token-usage` command on that computer.
 
 ## Install
 
@@ -12,15 +12,13 @@ Prebuilt desktop installers are available for 64-bit Intel and AMD computers (x6
 
 On ARM64, install the [portable Terminal and SSH edition](https://github.com/ReFac/All-Token-Usage/releases/latest/download/All-Token-Usage-server.zip) or follow the [desktop build instructions](#build).
 
-The installer bundles the collector and its Python runtime. The application uses Windows OpenSSH or Ubuntu's `openssh-client` to collect from saved SSH hosts.
+The installer bundles the Rust Terminal executable. The application uses Windows OpenSSH or Ubuntu's `openssh-client` to collect from saved SSH hosts.
 
 ## Build
 
-Build on Windows or Ubuntu using the target architecture (x64 or ARM64). Install Node.js 22.12 or later, Python 3.14, and stable Rust for that architecture, then run these commands from the repository root.
+Build on Windows or Ubuntu using the target architecture (x64 or ARM64). Install Node.js 22.12 or later and stable Rust for that architecture, then run these commands from the repository root.
 
 ```sh
-python -m pip install pyinstaller==6.22.3
-python desktop/scripts/freeze.py
 cd desktop
 npm ci
 npm run dist

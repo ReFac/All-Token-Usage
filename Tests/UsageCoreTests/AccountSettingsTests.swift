@@ -79,12 +79,16 @@ import Testing
     #expect(cursor.loginMethod == .apiKey)
     let base = ["CURSOR_API_KEY": "ambient-fixture", "CURSOR_USAGE_COOKIE": "cookie-fixture"]
     #expect(try AccountProfiles.environment(for: cursor, paths: paths, base: base)["CURSOR_API_KEY"] == nil)
-    let store = try PlanCredentials.securedStore(paths)
-    _ = try store.mutate("profile-api-keys.json", default: [String: String]()) { $0[cursor.id] = "saved-fixture" }
+    _ = try PlanCredentials.securedStore(paths)
+    let keys = paths.dataDirectory.appending(path: "Credentials/profile-api-keys.json")
+    try JSONEncoder().encode([cursor.id: "saved-fixture"]).write(to: keys)
     let scoped = try AccountProfiles.environment(for: cursor, paths: paths, base: base)
     #expect(scoped["CURSOR_API_KEY"] == "saved-fixture")
     #expect(scoped["CURSOR_CONFIG_DIR"]?.contains(cursor.id) == true)
-    let quota = await AccountProbe.scan(provider: .cursor, home: root, environment: scoped)
+    try AccountProfiles.select(cursor.id, provider: .cursor, paths: paths)
+    let engine = UsageEngine(paths: paths, environment: base)
+    let refreshed = try await engine.tick(force: true, provider: .cursor, fetch: .quota, checkPricing: false, origin: .local)
+    let quota = try #require(refreshed.accounts.first { $0.provider == .cursor })
     #expect(quota.windows.isEmpty)
     #expect(quota.message == "Account subscription quota is unavailable for this API or cloud credential.")
     #expect(throws: UsageError.self) { try AccountProfiles.add(.devin, name: "Work", method: .apiKey, paths: paths) }

@@ -10,6 +10,7 @@ struct LiveOutputSpeedPanel: View {
     let project: HistoryProjectKey?
     @State private var reading: LiveOutputSpeed?
     @State private var failed = false
+    @State private var expanded: Set<ConversationKey> = []
 
     private struct Selection: Equatable {
         let provider: Provider?
@@ -66,18 +67,34 @@ struct LiveOutputSpeedPanel: View {
                         Text(l.text("Average over the last \(seconds) s", "近 \(seconds) 秒平均"))
                             .font(.caption).foregroundStyle(.secondary)
                     }
-                    ForEach(reading.sessions.prefix(12)) { session in
-                        HStack(spacing: 8) {
-                            ProviderMark(provider: session.provider)
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text([session.provider.name, session.model].compactMap { $0 }.joined(separator: " · "))
-                                    .font(.subheadline.weight(.medium))
-                                Text([session.title ?? l.text("Untitled conversation", "未命名对话"), session.origin]
-                                    .compactMap { $0 }.joined(separator: " · "))
-                                    .font(.caption).foregroundStyle(.secondary).lineLimit(1)
-                            }
-                            Spacer()
-                            Text(rate(session.output / Double(seconds))).monospacedDigit()
+                    ForEach(reading.families) { family in
+                        if family.hasChildren {
+                            DisclosureGroup(isExpanded: Binding(
+                                get: { expanded.contains(family.id) },
+                                set: { open in
+                                    if open { expanded.insert(family.id) } else { expanded.remove(family.id) }
+                                }
+                            )) {
+                                ForEach(family.members) { member in
+                                    HStack {
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            Text(member.conversationID == family.conversationID
+                                                 ? l.text("Main conversation only", "主对话自身")
+                                                 : (member.title ?? l.text("Untitled subconversation", "未命名子对话")))
+                                                .lineLimit(2)
+                                            if !member.models.isEmpty {
+                                                Text(member.models.joined(separator: " · "))
+                                                    .font(.caption).foregroundStyle(.secondary).lineLimit(2)
+                                            }
+                                        }
+                                        Spacer(minLength: 8)
+                                        Text(rate(member.tokensPerSecond)).monospacedDigit()
+                                    }
+                                    .font(.subheadline)
+                                }
+                            } label: { familyLabel(family) }
+                        } else {
+                            familyLabel(family)
                         }
                     }
                 }
@@ -90,6 +107,22 @@ struct LiveOutputSpeedPanel: View {
         .onDisappear { Task { await model.releaseLiveOutputCache() } }
     }
 
+    private func familyLabel(_ family: LiveOutputSpeed.Family) -> some View {
+        HStack(spacing: 8) {
+            ProviderMark(provider: family.provider)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(family.title ?? l.text("Untitled conversation", "未命名对话"))
+                    .font(.subheadline.weight(.medium)).lineLimit(2)
+                let models = family.models.count > 1 ? l.text("Multiple models", "多个模型") : family.models.first
+                Text([family.provider.name, models, family.origin].compactMap { $0 }.joined(separator: " · "))
+                    .font(.caption).foregroundStyle(.secondary).lineLimit(2)
+                    .help(family.models.joined(separator: " · "))
+            }
+            Spacer(minLength: 8)
+            Text(rate(family.tokensPerSecond)).monospacedDigit()
+        }
+    }
+
     private func rate(_ value: Double) -> String {
         value.formatted(.number.precision(.fractionLength(0...2)).locale(l.locale))
             + l.text(" tokens/s", " Token/秒")
@@ -98,6 +131,7 @@ struct LiveOutputSpeedPanel: View {
     private func observe(_ selection: Selection) async {
         reading = nil
         failed = false
+        expanded.removeAll()
         var observer = LiveOutputSpeed.Observer()
         while !Task.isCancelled {
             do {
@@ -108,6 +142,7 @@ struct LiveOutputSpeedPanel: View {
                 }
                 reading = observer.sample(rows, at: .now, interval: selection.interval,
                                           inventory: model.snapshot.conversationInventory)
+                if let reading { expanded.formIntersection(reading.families.map(\.id)) }
                 failed = false
             } catch is CancellationError {
                 return

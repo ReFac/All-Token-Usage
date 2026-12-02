@@ -41,17 +41,22 @@ jobs:
           MACOSX_DEPLOYMENT_TARGET: '26.0'
       - run: cargo +stable test --locked --release --manifest-path terminal/Cargo.toml
       - run: python Tests/rust_backend_smoke.py terminal/target/release/token-usage${{ runner.os == 'Windows' && '.exe' || '' }}
+      - run: python Tests/rust_ssh_smoke.py terminal/target/release/token-usage${{ runner.os == 'Windows' && '.exe' || '' }}
+      - run: python Tests/rust_desktop_reads.py terminal/target/release/token-usage${{ runner.os == 'Windows' && '.exe' || '' }}
+      - run: python Tests/rust_live_accounts.py terminal/target/release/token-usage${{ runner.os == 'Windows' && '.exe' || '' }}
       - run: python Tests/portable_smoke.py
         env:
           TOKEN_USAGE_CHECK_ARCH: ${{ matrix.arch }}
           TOKEN_USAGE_RUST_BINARY: terminal/target/release/token-usage${{ runner.os == 'Windows' && '.exe' || '' }}
-      - run: python Tests/extended_sqlite_smoke.py
+      - run: python Tests/extended_sqlite_smoke.py terminal/target/release/token-usage${{ runner.os == 'Windows' && '.exe' || '' }}
         env:
           TOKEN_USAGE_FRONTEND: ${{ github.workspace }}/terminal/target/release/token-usage${{ runner.os == 'Windows' && '.exe' || '' }}
       - run: python Tests/extended_logs_smoke.py
         env:
           TOKEN_USAGE_FRONTEND: ${{ github.workspace }}/terminal/target/release/token-usage${{ runner.os == 'Windows' && '.exe' || '' }}
       - run: python Tests/extended_hooks_smoke.py
+        env:
+          TOKEN_USAGE_FRONTEND: ${{ github.workspace }}/terminal/target/release/token-usage${{ runner.os == 'Windows' && '.exe' || '' }}
       - run: python Tests/portable_codex_accounts_smoke.py
       - name: Package the Rust Terminal edition
         if: runner.os != 'macOS'
@@ -61,7 +66,7 @@ jobs:
           executable=token-usage
           if [ "$RUNNER_OS" = Windows ]; then platform=windows; executable=token-usage.exe; fi
           variant="$platform-${{ matrix.arch }}"
-          python Scripts/package-terminal.py --binary "$variant=terminal/target/release/$executable" \
+          cargo +stable run --quiet --locked --release --manifest-path terminal/Cargo.toml --example package-terminal -- --binary "$variant=terminal/target/release/$executable" \
             --output "dist/All-Token-Usage-terminal-$variant.zip"
       - uses: actions/upload-artifact@v7
         if: runner.os != 'macOS'
@@ -76,7 +81,11 @@ jobs:
     timeout-minutes: 12
     steps:
       - uses: actions/checkout@v7
+      - run: rustup update stable
+      - run: cargo +stable build --locked --manifest-path terminal/Cargo.toml
       - run: swift test
+        env:
+          TOKEN_USAGE_FRONTEND: ${{ github.workspace }}/terminal/target/debug/token-usage
       - name: Compile the WidgetKit extension and configuration intents
         run: |
           fixture="$(mktemp -d)"

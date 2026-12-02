@@ -16,7 +16,7 @@ const validPages = new Set([...analytics, ...management, 'miniApps'])
 const storageKey = 'all-token-usage-desktop-ui' + (tray ? '-tray' : '')
 const status = document.documentElement.dataset
 const state = {
-  page: 'overview', filters: { origin: 'all', period: 'all' }, ui: {}, system: { version: '1.7.0' },
+  page: 'overview', filters: { origin: 'all', period: 'all' }, ui: {}, system: { version: '1.8.0' },
   settings: {}, data: null, trayData: null, syncing: false, dark: false,
   workspaces: [], activeWorkspace: null
 }
@@ -32,7 +32,7 @@ function saved() {
       if (state.workspaces.some(item => item.id === value.activeWorkspace)) state.activeWorkspace = value.activeWorkspace
     }
     if (value.filters && typeof value.filters === 'object' &&
-        ['all', 'today', 'week', 'month', 'custom'].includes(value.filters.period) &&
+        ['all', 'today', 'last24h', 'week', 'month', 'custom'].includes(value.filters.period) &&
         (value.filters.period !== 'custom' ||
           (Number.isFinite(Date.parse(value.filters.from)) && Number.isFinite(Date.parse(value.filters.until))))) {
       state.filters = { ...state.filters, ...value.filters }
@@ -119,6 +119,7 @@ let disposeAnalytics
 let fetchRevision = 0
 let reloadTimer
 const hostReadAt = new Map()
+let rollingTimer
 let hostReadTimer
 let dialogWaiting = false
 function needsHostViews() { return tray || ['sources', 'accounts', 'settings'].includes(state.page) }
@@ -327,6 +328,10 @@ async function reload() {
   state.trayData = trayData
   render()
   readVisibleHosts()
+  clearTimeout(rollingTimer)
+  if (!document.hidden && (trayData || (state.filters.period === 'last24h' && analytics.has(state.page)))) {
+    rollingTimer = setTimeout(() => scheduleReload(0), 60_000)
+  }
 }
 
 function readVisibleHosts() {
@@ -373,6 +378,7 @@ async function start() {
   desktop.onNavigate(page => choosePage(page))
   document.addEventListener('visibilitychange', () => {
     if (document.hidden) {
+      clearTimeout(rollingTimer)
       clearTimeout(reloadTimer)
       clearTimeout(hostReadTimer)
     } else if (state.data) scheduleReload(0)

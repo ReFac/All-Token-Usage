@@ -1,0 +1,9 @@
+{
+  "id": "clis-token-usage",
+  "name": "CLI Token Usage",
+  "configSchema": {
+    "type": "object",
+    "properties": {},
+    "additionalProperties": false
+  }
+}

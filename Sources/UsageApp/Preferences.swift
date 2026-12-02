@@ -584,8 +584,8 @@ private struct RemoteSettings: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 13) {
             Text(l.text("SSH connections", "SSH 连接")).font(.headline)
-            Text(l.text("Install the collector on a Linux, Windows, or Mac host over SSH. The host needs Python 3.9 or later and key-based sign-in.",
-                        "通过 SSH 在 Linux、Windows 或 Mac 上安装采集器。主机需要 Python 3.9 或以上版本，并支持密钥登录。"))
+            Text(l.text("Install the native collector on a Linux, Windows, or Mac host over SSH. Connect once with SSH to verify the host and set up key-based sign-in.",
+                        "通过 SSH 在 Linux、Windows 或 Mac 上安装原生采集器。请先用 SSH 连接一次，确认主机并配置密钥登录。"))
                 .foregroundStyle(.secondary)
             HStack {
                 TextField("user@host", text: $destination).font(.system(.body, design: .monospaced)).onSubmit(add)
@@ -684,8 +684,8 @@ extension AppLanguage {
         switch message {
         case "SSH authentication or host verification failed (exit 255).": return "SSH 身份验证或主机校验失败（退出码 255）。"
         case "SSH connected, but the remote collector could not be installed.": return "SSH 已连接，但无法安装远程采集器。"
-        case "SSH connected, but Python 3.9 or later could not be found on the remote host.":
-            return "SSH 已连接，但远程主机上未找到 Python 3.9 或以上版本。"
+        case "SSH request timed out.": return "SSH 请求超时。"
+        case "OpenSSH client is not installed.": return "尚未安装 OpenSSH 客户端。"
         case "The bundled server collector is unavailable.": return "找不到应用内的服务端采集器。"
         case "TOKEN_USAGE_SSH_CONFIG must be an absolute path.": return "TOKEN_USAGE_SSH_CONFIG 必须是绝对路径。"
         case "Process timed out.": return "SSH 操作超时。"

@@ -1,5 +1,28 @@
+#[path = "cursor_hooks.rs"]
+mod cursor_hooks;
+#[path = "cursor_ide.rs"]
+mod cursor_ide;
+pub use cursor_hooks::{
+    command as cursor_command, local_setting as cursor_setting, record_stdin as record_cursor_hook,
+};
+pub use cursor_ide::inventory as cursor_inventory;
+#[path = "antigravity.rs"]
+mod antigravity;
+#[path = "session_metadata.rs"]
+mod session_metadata;
+pub use session_metadata::{CodexHistory, codex_history};
+#[path = "log_discovery.rs"]
+mod discovery;
+#[path = "grok_cursor.rs"]
+mod grok_cursor;
+pub use antigravity::{Summary, summaries as antigravity_summaries};
+#[path = "scan_logs.rs"]
+mod scan;
 use crate::store::{Tokens, wire_date};
 use crate::transcript::{Usage, count, lines, stamp, string, timestamp, token_sum, valid};
+pub use discovery::InstallationDiscovery;
+pub(crate) use scan::collect as collect_files;
+pub use scan::scan_logs;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::fs::File;
@@ -8,6 +31,19 @@ use std::path::Path;
 
 pub fn read(provider: &str, path: &Path) -> io::Result<Vec<Usage>> {
     match provider {
+        "cursor-hook-file" => cursor_hooks::captured(path),
+        "cursor-hook-log" => cursor_hooks::log(path),
+        "opencode-message" => session_metadata::opencode_message(path),
+        "antigravity" | "antigravity-native" => {
+            antigravity::read(path, provider.ends_with("-native"))
+        }
+        "grok-ledger"
+        | "grok-ledger-native"
+        | "grok-updates"
+        | "grok-updates-native"
+        | "grok-capture"
+        | "grok-capture-native" => grok_cursor::grok(path, provider),
+        "cursor" | "cursor-native" => grok_cursor::cursor(path, provider.ends_with("-native")),
         "acode" => codex_fork("acode", path),
         "every-code" => codex_fork("every-code", path),
         "codebuddy" => claude_fork("codebuddy", path),

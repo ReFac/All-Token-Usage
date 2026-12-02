@@ -36,7 +36,6 @@ import Testing
     source.rates = rates
     var catalog = PricingCatalog()
     catalog.apply([source], attempt: Date())
-    var pricing = RecordPricing(catalog)
 
     func request(_ input: Int64) -> UsageRecord {
         UsageRecord(provider: .codex, conversationID: "one", eventID: "request-\(input)", model: "gpt-6.2-sol",
@@ -44,6 +43,7 @@ import Testing
                     cacheWriteLong: 5_000)
     }
 
+    let pricing = RecordPricing(catalog, records: [request(272_000), request(272_001)])
     #expect(pricing.estimate(request(272_000)) == Decimal(string: "0.2015"))
     #expect(pricing.estimate(request(272_001)) == Decimal(string: "0.393004"))
 }

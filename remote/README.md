@@ -1,6 +1,6 @@
 # Portable Terminal and SSH collector
 
-The same Rust Terminal CLI runs on Linux x64 and ARM64, Windows x64 and ARM64, and Apple silicon macOS 26 or later. It reads the shared usage history and settings. Native collectors still handle provider discovery, authentication, and SSH. The standalone Linux and Windows installers require Python 3.9 or later for the collector. Codex Zstandard archives require Python 3.14 or the `zstd` command.
+The same Rust Terminal CLI runs on Linux x64 and ARM64, Windows x64 and ARM64, and Apple silicon macOS 26 or later. It reads the shared usage history and settings. The Rust worker discovers installed tools, reads their usage, decompresses Codex archives, and handles SSH collection. The binary installers run on systems without Python.
 
 ## Install
 
@@ -8,17 +8,17 @@ Choose a platform ZIP from Releases. On Linux, extract it and run `./install.sh`
 
 On Windows, run `.\install.ps1` in PowerShell. It installs `token-usage.exe` for the current user and adds its directory to the user's PATH. Open a new shell after installation.
 
-Each installation includes `token-usage` for reports, settings, accounts, coding plans, import/export, and SSH operations. It also includes `token-usage-agent` for older clients. Use `token-usage help`, `token-usage help account`, or `token-usage help plan configure` for command syntax. The portable update installer requires OpenSSL 3 on PATH to verify signatures for new public releases.
+Each installation includes `token-usage` for reports, settings, accounts, coding plans, import/export, and SSH operations. It also includes `token-usage-agent` for older clients. Use `token-usage help`, `token-usage help account`, or `token-usage help plan configure` for command syntax. The updater verifies signed release archives using its built-in public key.
 
 ## Build
 
-With stable Rust installed, run `cargo build --release --locked --manifest-path terminal/Cargo.toml` from the repository root. To package a Linux or Windows build for installation, run `python3 Scripts/package-terminal.py --binary PLATFORM=PATH --output ARCHIVE.zip`. The platform ID is `linux-x64`, `linux-arm64`, `windows-x64`, or `windows-arm64`. On macOS, `Scripts/package.sh` builds the Swift adapter and Rust binary together. Set `TERMINAL_SERVER_BIN_DIR` to a directory containing `PLATFORM/token-usage` or `PLATFORM/token-usage.exe` to include other platform builds in the combined server archive and the signed update manifest.
+With stable Rust installed, run `cargo build --release --locked --manifest-path terminal/Cargo.toml` from the repository root. To package a Linux or Windows build for installation, run `cargo run --locked --release --manifest-path terminal/Cargo.toml --example package-terminal -- --binary PLATFORM=PATH --output ARCHIVE.zip`. The platform ID is `linux-x64`, `linux-arm64`, `windows-x64`, or `windows-arm64`. On macOS, `Scripts/package.sh` builds the Swift adapter and Rust binary together. Set `TERMINAL_SERVER_BIN_DIR` to a directory containing `PLATFORM/token-usage` or `PLATFORM/token-usage.exe` to bundle other platform workers in the Mac app, Mac Terminal and combined server archive. Installing the combined archive keeps matching workers available for offline SSH deployment.
 
 ## Deploy from the macOS client
 
 On the Mac, run `token-usage remote discover` to find aliases from OpenSSH config, including its Include files. In the desktop app, choose the host under **Remote Hosts**. The client connects with the current user's OpenSSH configuration and transfers its bundled portable runtime to the verified host when needed.
 
-Use a regular OpenSSH connection to establish host trust and sign in first. Install Python 3.9 or later on the destination if needed. The transferred collector runs as the SSH user, reads that user's CLI history, and returns normalized usage records.
+Use a regular OpenSSH connection to establish host trust and sign in first. For macOS and Linux destinations, the client verifies and installs the matching Rust binary using the remote shell and SHA-256 utility. On Windows it uses PowerShell and verifies the staged executable. If a matching worker is missing locally, the client fetches and verifies the signed Terminal archive for its current version. A previously installed compatible collector can also serve existing clients. The worker reads the SSH user's CLI history and returns normalized usage records.
 
 ```sh
 token-usage remote add build-host

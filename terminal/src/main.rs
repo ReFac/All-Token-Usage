@@ -1,20 +1,37 @@
+mod agent;
 mod backend;
 mod claude;
 mod codex;
+mod codex_account;
+mod cursor_billing;
 mod desktop_rpc;
 mod extended;
+mod help;
+mod import;
 mod kimi;
+mod live;
 mod lmstudio;
 mod merge;
+mod plan_quota;
+mod plans;
+mod preferences;
+mod price_catalog;
+mod price_feed;
 mod pricing;
+mod profiles;
 mod providers;
 mod report;
+mod scheduler;
 mod skills;
 mod source_database;
+mod source_hooks;
 mod speed;
+mod ssh;
 mod state;
 mod store;
 mod transcript;
+mod ui_analysis;
+mod updates;
 
 use backend::Backend;
 use chrono::{DateTime, Days, Duration, Local, NaiveDate, TimeZone, Utc};
@@ -54,12 +71,193 @@ fn run() -> Result<i32> {
         .first()
         .and_then(|arg| arg.to_str())
         .unwrap_or("overview");
+    if first == "__native-accounts" {
+        write_json(
+            io::stdout().lock(),
+            &desktop_rpc::native_accounts(&store::directory()?)?,
+        )?;
+        return Ok(0);
+    }
+    if first == "__native-scheduler" {
+        scheduler::serve(&store::directory()?)?;
+        return Ok(0);
+    }
+    if first == "agent" || first == "__agent" {
+        agent::cli(&args[1..])?;
+        return Ok(0);
+    }
+    if first == "__cursor-billing" {
+        use std::io::Read;
+        let request = serde_json::from_reader(io::stdin().lock().take(64_000_000))?;
+        write_json(io::stdout().lock(), &cursor_billing::request(&request)?)?;
+        return Ok(0);
+    }
+    if first == "__scan-primary" {
+        let request = serde_json::from_reader(io::BufReader::new(io::stdin().lock()))?;
+        write_json(io::stdout().lock(), &agent::scan(&request)?)?;
+        return Ok(0);
+    }
+    if first == "__source-hook" {
+        use std::io::Read;
+        let request = serde_json::from_reader(io::stdin().lock().take(1_048_576))?;
+        write_json(io::stdout().lock(), &source_hooks::request(request)?)?;
+        return Ok(0);
+    }
+    if first == "__review-session" {
+        codex_account::serve_review(&store::directory()?)?;
+        return Ok(0);
+    }
+    if first == "__codex-account" {
+        let result = if let Some(command) = args.get(1) {
+            codex_account::read(command)?
+        } else {
+            use std::io::Read;
+            let request: Value = serde_json::from_reader(io::stdin().lock().take(1_048_577))?;
+            codex_account::summary(&request["limits"], &request["identity"])
+        };
+        write_json(io::stdout().lock(), &result)?;
+        return Ok(0);
+    }
+    if first == "__profiles" {
+        use std::io::Read;
+        let params = serde_json::from_reader(io::stdin().lock().take(256_000))?;
+        let reply = match profiles::request(&store::directory()?, &params) {
+            Ok(result) => serde_json::json!({"result":result}),
+            Err(err) => serde_json::json!({"error":err.to_string()}),
+        };
+        write_json(io::stdout().lock(), &reply)?;
+        return Ok(0);
+    }
+    if first == "__plan" {
+        use std::io::Read;
+        let request = serde_json::from_reader(io::stdin().lock().take(256_000))?;
+        let result = plans::request(
+            &store::directory()?,
+            &request,
+            args.get(1).is_some_and(|a| a == "replace"),
+        )?;
+        write_json(io::stdout().lock(), &result)?;
+        return Ok(0);
+    }
+    if first == "__import-file" {
+        let path = args.get(2).ok_or("Supply an import file.")?;
+        let provider = args.get(3).and_then(|s| s.to_str());
+        let result = import::file(
+            &store::directory()?,
+            Path::new(path),
+            provider,
+            args[1] == "native",
+        )?;
+        write_json(io::stdout().lock(), &result)?;
+        return Ok(0);
+    }
+    if first == "__refresh-prices" {
+        let catalog = price_catalog::catalog(&store::directory()?, true)?;
+        write_json(io::stdout().lock(), &catalog)?;
+        return Ok(0);
+    }
+    if matches!(first, "__scan-logs" | "__scan-sqlite" | "__scan-extended") {
+        let request = serde_json::from_reader(io::BufReader::new(io::stdin().lock()))?;
+        let mut out = io::BufWriter::new(io::stdout().lock());
+        match first {
+            "__scan-logs" => serde_json::to_writer(&mut out, &extended::scan_logs(&request)?)?,
+            "__scan-sqlite" => {
+                serde_json::to_writer(&mut out, &source_database::scan_extended(&request)?)?
+            }
+            _ => {
+                use serde::ser::SerializeMap;
+                let logs = extended::scan_logs(&request)?;
+                let sql = source_database::scan_extended(&request)?;
+                let mut encoder = serde_json::Serializer::new(&mut out);
+                let mut map = serde::Serializer::serialize_map(&mut encoder, None)?;
+                for (key, row) in logs {
+                    map.serialize_entry(&key, &row)?;
+                }
+                if let Value::Object(rows) = sql {
+                    for (key, row) in rows {
+                        map.serialize_entry(&key, &row)?;
+                    }
+                }
+                SerializeMap::end(map)?;
+            }
+        }
+        out.flush()?;
+        return Ok(0);
+    }
+    if first == "__parse-prices" {
+        use std::io::Read;
+        let vendor = args
+            .get(1)
+            .and_then(|a| a.to_str())
+            .ok_or("Provide a price source.")?;
+        let as_of = args
+            .get(2)
+            .and_then(|a| a.to_str())
+            .map(date_bound)
+            .transpose()?
+            .unwrap_or_else(Utc::now);
+        let mut page = Vec::new();
+        io::stdin().lock().take(12_000_001).read_to_end(&mut page)?;
+        if page.len() > 12_000_000 {
+            return Err("Pricing page exceeds 12 MB.".into());
+        }
+        write_json(
+            io::stdout().lock(),
+            &price_feed::parse(vendor, &String::from_utf8_lossy(&page), as_of),
+        )?;
+        return Ok(0);
+    }
+    if first == "cursor-hooks" && args.len() == 2 && args[1] == "record" {
+        extended::record_cursor_hook(&store::directory()?.join("CursorHooks"))?;
+        println!("{{}}");
+        return Ok(0);
+    }
+    if first == "__settings-read" {
+        write_json(
+            io::stdout().lock(),
+            &state::macos_read(&store::directory()?)?,
+        )?;
+        return Ok(0);
+    }
+    if first == "__settings-edit" {
+        state::macos_edit(&store::directory()?)?;
+        return Ok(0);
+    }
+    if first == "__ui-analysis" {
+        ui_analysis::command(&args[1..])?;
+        return Ok(0);
+    }
+    if first == "__release" {
+        updates::command(&args[1..])?;
+        return Ok(0);
+    }
+    if first == "__plan-quota" {
+        write_json(io::stdout().lock(), &plan_quota::command(&args[1..])?)?;
+        return Ok(0);
+    }
+    if first == "__cursor" {
+        write_json(io::stdout().lock(), &extended::cursor_command(&args[1..])?)?;
+        return Ok(0);
+    }
     if first == "__codex-file" {
         let path = args
             .get(1)
             .filter(|_| args.len() == 2)
             .ok_or("Supply the path to one Codex rollout.")?;
         write_json(io::stdout().lock(), &codex::read(Path::new(path))?)?;
+        return Ok(0);
+    }
+    if first == "__antigravity-summaries" {
+        let roots: Vec<PathBuf> = serde_json::from_reader(io::BufReader::new(io::stdin().lock()))?;
+        write_json(
+            io::stdout().lock(),
+            &extended::antigravity_summaries(&roots),
+        )?;
+        return Ok(0);
+    }
+    if first == "__codex-history" {
+        let request = serde_json::from_reader(io::BufReader::new(io::stdin().lock()))?;
+        write_json(io::stdout().lock(), &extended::codex_history(&request)?)?;
         return Ok(0);
     }
     if first == "__read-transcripts" {
@@ -69,6 +267,10 @@ fn run() -> Result<i32> {
             .ok_or("Supply the transcript format.")?;
         let paths: Vec<PathBuf> = serde_json::from_reader(io::BufReader::new(io::stdin().lock()))?;
         write_json(io::stdout().lock(), &transcript::batch(provider, &paths))?;
+        return Ok(0);
+    }
+    if first == "__ssh" {
+        ssh::serve()?;
         return Ok(0);
     }
     if first == "__desktop-rpc" {
@@ -99,21 +301,218 @@ fn run() -> Result<i32> {
         return Ok(0);
     }
 
+    if help::requested(&args) {
+        let settings = store::directory()
+            .ok()
+            .and_then(|root| store::read::<Settings>(&root, "settings.json").ok())
+            .unwrap_or_default();
+        help::display(&args, settings.chinese(cfg!(target_os = "macos")))?;
+        return Ok(0);
+    }
     let root = store::directory();
     let backend = Backend::locate(root.as_deref().ok())?;
-    let known = ["overview", "models", "sessions", "speed", "export"];
-    let default = args.is_empty() || first.starts_with('-');
-    let kind = if default { "overview" } else { first };
-    let help = args
-        .iter()
-        .take_while(|option| *option != "--")
-        .any(|option| option == "--help" || option == "-h");
-    let live = kind == "speed"
+    if first == "cursor-usage" {
+        cursor_billing::cli(&root?, &args[1..], backend.native())?;
+        return Ok(0);
+    }
+    if first == "updates" {
+        #[cfg(target_os = "macos")]
+        if args.iter().any(|a| a == "install") && backend.has_macos_installer() {
+            return Ok(backend.run(&args)?);
+        }
+        let root = root?;
+        let chinese = store::read::<Settings>(&root, "settings.json")?.chinese(backend.native());
+        updates::cli(&root, &args[1..], chinese)?;
+        return Ok(0);
+    }
+    let is_help = args.iter().skip(1).any(|a| a == "--help" || a == "-h");
+    if first == "remote"
+        && !is_help
+        && !args
+            .get(1)
+            .is_some_and(|action| action == "scan" || action == "check")
+    {
+        ssh::cli(&root?, &args[1..], backend.native())?;
+        return Ok(0);
+    }
+    if first == "sources"
+        && args.get(1).is_some_and(|action| {
+            (action == "notify" && args.len() >= 3) || (action == "hooks" && !is_help)
+        })
+    {
+        source_hooks::cli(&root?, &args[1..], backend.native())?;
+        return Ok(0);
+    }
+    if first == "account" && !is_help && args.get(1).is_some_and(|a| a == "quotas" || a == "reset")
+    {
+        codex_account::cli(&root?, &args[1..], backend.native())?;
+        return Ok(0);
+    }
+    if first == "account"
+        && (args
+            .get(1)
+            .is_some_and(|a| a == "run" || (a == "login" && !is_help))
+            || (args.get(1).is_some_and(|a| a == "add")
+                && args.iter().any(|a| a == "--login")
+                && !is_help))
+    {
+        return profiles::interactive(&root?, &args[1..], backend.native());
+    }
+    if first == "account"
+        && !is_help
+        && args
+            .get(1)
+            .and_then(|s| s.to_str())
+            .is_some_and(|a| matches!(a, "list" | "add" | "use" | "remove" | "alias"))
+        && !args.iter().any(|a| a == "--login")
+    {
+        profiles::command(&root?, &args[1..], backend.native())?;
+        return Ok(0);
+    }
+    if first == "plan"
+        && !is_help
+        && args
+            .get(1)
+            .is_some_and(|arg| arg == "configure" || arg == "status")
+    {
+        plans::command(&root?, &args[1..], backend.native())?;
+        return Ok(0);
+    }
+    if matches!(first, "import" | "capture") && !is_help {
+        import::command(&root?, &args[1..], first == "capture", backend.native())?;
+        return Ok(0);
+    }
+    if first == "sources"
+        && !is_help
+        && let Some(action @ ("add" | "remove" | "restore" | "path")) =
+            args.get(1).and_then(|s| s.to_str())
+    {
+        let mut values = args[2..].iter().filter(|a| *a != "--json");
+        let provider = values
+            .next()
+            .and_then(|s| s.to_str())
+            .and_then(providers::identify)
+            .ok_or("Specify a source.")?;
+        let value = values
+            .next()
+            .map(|s| s.to_str().ok_or("Invalid source path."))
+            .transpose()?;
+        if values.next().is_some() {
+            return Err("Unexpected source argument.".into());
+        }
+        let root = root?;
+        desktop_rpc::source_preference(&root, provider, action, value)?;
+        let chinese = store::read::<Settings>(&root, "settings.json")?.chinese(backend.native());
+        println!(
+            "{}",
+            if chinese {
+                "数据源设置已保存。"
+            } else {
+                "Source preference saved."
+            }
+        );
+        return Ok(0);
+    }
+    if first == "cursor-hooks" && !is_help {
+        let action = match &args[1..] {
+            [] => "status",
+            [a] => a.to_str().ok_or("Invalid hook action.")?,
+            _ => return Err("Run token-usage help cursor-hooks.".into()),
+        };
+        let enabled = extended::cursor_setting(action)?;
+        let zh = store::read::<Settings>(&root?, "settings.json")?.chinese(backend.native());
+        println!(
+            "{}",
+            match (enabled, zh) {
+                (true, true) => "Cursor 桌面端采集已启用。",
+                (false, true) => "Cursor 桌面端采集已关闭。",
+                (true, false) => "Cursor desktop tracking enabled.",
+                (false, false) => "Cursor desktop tracking disabled.",
+            }
+        );
+        return Ok(0);
+    }
+    if first == "settings"
+        && !is_help
         && args
             .iter()
-            .any(|option| option == "--live" || option == "--follow");
-    if !known.contains(&kind) || help || live {
-        return backend.run(&args).map_err(Into::into);
+            .any(|a| a == "--host" || a.to_str().is_some_and(|s| s.starts_with("--host=")))
+    {
+        preferences::remote_polling(&root?, &args[1..], backend.native())?;
+        return Ok(0);
+    }
+    if first == "settings"
+        && !is_help
+        && !args
+            .iter()
+            .any(|a| a == "--host" || a.to_str().is_some_and(|a| a.starts_with("--host=")))
+    {
+        preferences::run(&root?, &args[1..], backend.native())?;
+        return Ok(0);
+    }
+    if first == "pricing"
+        && !args
+            .iter()
+            .skip(1)
+            .any(|arg| arg == "--help" || arg == "-h")
+    {
+        let mut action = None;
+        let mut json = false;
+        for arg in &args[1..] {
+            match arg.to_str() {
+                Some("--json") => json = true,
+                Some(command @ ("refresh" | "sources")) if action.is_none() => {
+                    action = Some(command)
+                }
+                _ => return Err("Usage: token-usage pricing [sources|refresh] [--json]".into()),
+            }
+        }
+        price_catalog::print(&root?, action == Some("refresh"), json, backend.native())?;
+        return Ok(0);
+    }
+    if first == "speed" && !is_help && args.iter().any(|v| v == "--live" || v == "--follow") {
+        live::cli(&root?, &args[1..], backend.native())?;
+        return Ok(0);
+    }
+    if (first == "remote" && args.get(1).is_some_and(|v| v == "scan" || v == "check"))
+        || (first == "plan" && args.get(1).is_some_and(|v| v == "check"))
+    {
+        let native = backend.native();
+        let root = root?;
+        let remote = first == "remote";
+        let mut query = Query::parse(
+            args.get(if remote { 2.. } else { 3.. })
+                .ok_or("Specify a plan.")?,
+            if remote { "sources" } else { "accounts" },
+            native,
+        )?;
+        if !remote {
+            query.provider = Some(match args.get(2).and_then(|v| v.to_str()) {
+                Some("glm") => "zcode",
+                Some("kimi") => "kimi",
+                Some("minimax") => "minimax",
+                Some("opencode") => "opencode",
+                Some("cursor") => "cursor",
+                _ => return Err("Choose a supported plan.".into()),
+            });
+        }
+        scheduler::Scheduler::default().tick(&root,&serde_json::json!({"kind":if remote{"usage"}else{"quota"},"provider":query.provider,"force":true,"pricing":false}),native)?;
+        scheduler::output::print_readings(
+            &root,
+            &query,
+            if remote { "sources" } else { "accounts" },
+            native,
+        )?;
+        return Ok(0);
+    }
+    let known = [
+        "overview", "models", "sessions", "speed", "export", "refresh", "scan", "watch", "sources",
+        "accounts",
+    ];
+    let default = args.is_empty() || first.starts_with('-');
+    let kind = if default { "overview" } else { first };
+    if !known.contains(&kind) {
+        return Err(format!("Unknown command {kind}. Run token-usage help.").into());
     }
 
     let native = backend.native();
@@ -130,23 +529,63 @@ fn run() -> Result<i32> {
     } else {
         usize::from(!default)
     };
-    let query = Query::parse(&args[offset..], kind, native)?;
     let root = root?;
-    let mut preparation = backend::Preparation::default();
-    if !query.cached || (kind == "overview" && root.join("observations.json").is_file()) {
-        let (status, metadata) =
-            backend.prepare(kind, query.provider, query.cached, !query.json)?;
-        if status != 0 {
-            return Ok(status);
-        }
-        preparation = metadata;
+    let query = Query::parse(&args[offset..], kind, native)?;
+    if kind == "watch" {
+        agent::enable_cache();
     }
+    let mut scheduler = scheduler::Scheduler::default();
+    let mut previous = None;
+    loop {
+        if !query.cached {
+            let mode = match kind {
+                "accounts" => "quota",
+                "overview" | "scan" | "refresh" | "watch" => "all",
+                _ => "usage",
+            };
+            scheduler.tick(&root,&serde_json::json!({"kind":mode,"provider":query.provider,
+                "force":matches!(kind,"scan"|"refresh"|"accounts"|"sources"),"pricing":kind!="refresh"}),native)?;
+        }
+        if kind == "sources" || kind == "accounts" {
+            scheduler::output::print_readings(&root, &query, kind, native)?;
+            return Ok(0);
+        }
+        let changed = if kind == "watch" && native {
+            let current = desktop_rpc::store_revision(&root)?;
+            let changed = previous.as_ref() != Some(&current);
+            previous = Some(current);
+            changed
+        } else {
+            true
+        };
+        if changed {
+            render(&root, kind, &query, path.as_deref(), native)?;
+        }
+        if kind != "watch" {
+            return Ok(0);
+        }
+        io::stdout().lock().flush()?;
+        std::thread::sleep(std::time::Duration::from_secs(query.every));
+    }
+}
 
-    let settings: Settings = store::read(&root, "settings.json")?;
-    let records: Records = store::read(&root, "usage.json")?;
+fn render(
+    root: &Path,
+    command: &str,
+    query: &Query,
+    path: Option<&Path>,
+    native: bool,
+) -> Result<i32> {
+    let kind = if matches!(command, "scan" | "refresh" | "watch") {
+        "overview"
+    } else {
+        command
+    };
+    let settings: Settings = store::read(root, "settings.json")?;
+    let records: Records = store::read(root, "usage.json")?;
     let grouped = kind == "sessions" || query.session.is_some();
     let observations: Observations = if grouped || native && kind == "speed" {
-        store::read(&root, "observations.json")?
+        store::read(root, "observations.json")?
     } else {
         Observations::default()
     };
@@ -202,7 +641,7 @@ fn run() -> Result<i32> {
     });
     let zh = settings.chinese(native);
     if let Some(path) = path {
-        export(filtered, &path, native, zh)?;
+        export(filtered, path, native, zh)?;
         return Ok(0);
     }
     if kind == "speed" {
@@ -213,7 +652,7 @@ fn run() -> Result<i32> {
         return Ok(0);
     }
 
-    let mut prices = Prices::new(store::read::<Catalog>(&root, "prices.json")?);
+    let mut prices = Prices::new(store::read::<Catalog>(root, "prices.json")?);
     let events: Vec<_> = filtered
         .map(|row| Priced::new(row, &mut prices, native))
         .collect();
@@ -229,7 +668,41 @@ fn run() -> Result<i32> {
     if query.json {
         let mut result = report::json(kind, &summary, &rows, native);
         if kind == "overview" {
-            result["planQuota"] = Value::Array(preparation.plan_quota);
+            let watch = command == "watch";
+            let (accounts, plans) =
+                scheduler::output::account_rows(root, query.provider, native, false)?;
+            result["planQuota"] = Value::Array(plans);
+            if watch || command == "refresh" {
+                let state: Value = store::read(root, "observations.json")?;
+                result["accounts"] = Value::Array(accounts);
+                result["remote"] = state
+                    .get("remoteStatus")
+                    .cloned()
+                    .unwrap_or_else(|| serde_json::json!({}));
+                if command == "refresh" {
+                    result["sources"] = serde_json::json!(
+                        settings
+                            .provider_order()
+                            .filter(|id| settings.visible(id)
+                                && query.provider.is_none_or(|p| p == *id))
+                            .filter_map(|id| state["sources"].get(id))
+                            .collect::<Vec<_>>()
+                    );
+                }
+                if watch && native {
+                    let fields = result.as_object_mut().unwrap();
+                    fields.remove("rows");
+                    fields.remove("planQuota");
+                    fields.insert(
+                        "timestamp".into(),
+                        serde_json::json!(store::wire_date(Utc::now(), true, false)),
+                    );
+                }
+            }
+            if watch {
+                println!("{}", serde_json::to_string(&result)?);
+                return Ok(0);
+            }
         }
         write_json(io::stdout().lock(), &result)?;
     } else {
@@ -241,8 +714,29 @@ fn run() -> Result<i32> {
             zh,
             settings.model_usage_columns.as_deref(),
         );
-        if !preparation.quota_text.is_empty() {
-            print!("{}", preparation.quota_text);
+        if kind == "overview" {
+            let (accounts, plans) =
+                scheduler::output::account_rows(root, query.provider, native, false)?;
+            if command == "refresh" {
+                println!("{}", if zh { "数据源" } else { "Usage sources" });
+                scheduler::output::print_readings(root, query, "sources", native)?;
+                println!("{}", if zh { "账户配额" } else { "Account quota" });
+                print!(
+                    "{}",
+                    scheduler::output::account_text(&accounts, native, zh, false)
+                );
+            } else {
+                print!(
+                    "{}",
+                    scheduler::output::account_text(&plans, native, zh, true)
+                );
+                if command == "watch" && native {
+                    print!(
+                        "{}",
+                        scheduler::output::account_text(&accounts, native, zh, false)
+                    );
+                }
+            }
         }
     }
     Ok(0)
@@ -313,6 +807,8 @@ fn write_json(mut destination: impl Write, value: &impl serde::Serialize) -> Res
 }
 
 struct Query {
+    every: u64,
+    all_sources: bool,
     provider: Option<&'static str>,
     model: Option<String>,
     search: Option<String>,
@@ -329,6 +825,8 @@ struct Query {
 impl Query {
     fn parse(args: &[OsString], kind: &str, native: bool) -> Result<Self> {
         let mut query = Self {
+            every: 5,
+            all_sources: false,
             provider: None,
             model: None,
             search: None,
@@ -355,7 +853,11 @@ impl Query {
                     .or_else(|| arguments.next().and_then(|argument| argument.to_str()))
                     .ok_or_else(|| format!("Missing value for {option}."))
             };
+            if kind == "refresh" && !matches!(option, "--json" | "--provider") {
+                return Err("Run token-usage help refresh.".into());
+            }
             match option {
+                "--all" if kind == "sources" && inline.is_none() => query.all_sources = true,
                 "--json" if inline.is_none() => query.json = true,
                 "--cached" if inline.is_none() => query.cached = true,
                 "--provider" => {
@@ -392,13 +894,12 @@ impl Query {
                     }
                     query.ascending = Some(direction);
                 }
-                "--every" if native => {
-                    if !value()?
-                        .parse::<u32>()
-                        .is_ok_and(|seconds| (1..=60).contains(&seconds))
-                    {
-                        return Err("Watch display interval must be 1–60 seconds.".into());
-                    }
+                "--every" if native || kind == "watch" => {
+                    query.every = value()?
+                        .parse()
+                        .ok()
+                        .filter(|n| (1..=60).contains(n))
+                        .ok_or("Watch display interval must be 1–60 seconds.")?;
                 }
                 _ => {
                     return Err(

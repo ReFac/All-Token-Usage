@@ -67,7 +67,7 @@ import Testing
         UsageRecord(provider: .codex, conversationID: "local", eventID: "one", model: "local-model",
                     timestamp: now, tokens: TokenCounts(total: 20), reportedCostUSD: 1),
         UsageRecord(provider: .claude, conversationID: "remote", eventID: "two", model: "ssh-model",
-                    timestamp: now, tokens: TokenCounts(total: 50), origin: "local", reportedCostUSD: 2),
+                    timestamp: now.addingTimeInterval(-0.001), tokens: TokenCounts(total: 50), origin: "local", reportedCostUSD: 2),
         UsageRecord(provider: .codex, conversationID: "other", eventID: "three", model: "other-model",
                     timestamp: yesterday, tokens: TokenCounts(total: 75), origin: "other", reportedCostUSD: 3),
     ]
@@ -82,7 +82,7 @@ import Testing
     let settings = try JSONDecoder().decode(AppSettings.self, from: JSONEncoder().encode(snapshot.settings))
     #expect(settings.menuBar.tokenUsageHost == savedOrigin)
     let remote = MenuTokenAnalytics(snapshot: snapshot, now: now, calendar: calendar, origin: settings.menuBar.tokenUsageHost)
-    for range in [MenuTokenTrendRange.day, .week, .month] {
+    for range in [MenuTokenTrendRange.day, .last24h, .week, .month] {
         #expect(remote.cards[range]?.total.sum == 50)
         #expect(remote.cards[range]?.cost.estimatedUSD == 2)
     }
@@ -239,13 +239,14 @@ import Testing
     #expect(snapshot.accountProfiles[.cursor]?.count == 2)
     #expect(snapshot.accountIdentities[.cursor]?.isEmpty != false)
 
-    let store = try PlanCredentials.securedStore(paths)
-    _ = try store.mutate("profile-api-keys.json", default: [String: String]()) { $0[named.id] = "fixture-key-a" }
+    _ = try PlanCredentials.securedStore(paths)
+    let keys = paths.dataDirectory.appending(path: "Credentials/profile-api-keys.json")
+    try JSONEncoder().encode([named.id: "fixture-key-a"]).write(to: keys)
     snapshot = try await engine.load()
     #expect(snapshot.accountIdentities[.cursor]?.map(\.id) == [named.id])
     #expect(snapshot.accountTitle(for: .cursor, profileID: named.id, settings: .init(), language: .english) == "Grok Build")
 
-    _ = try store.mutate("profile-api-keys.json", default: [String: String]()) { $0[other.id] = "fixture-key-b" }
+    try JSONEncoder().encode([named.id: "fixture-key-a", other.id: "fixture-key-b"]).write(to: keys)
     // The account reader labels a cached quota only when its owner matches the selected profile.
     let observationFile = home.appending(path: "observations.json")
     func cacheQuota(owner: String?) throws {

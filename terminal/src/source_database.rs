@@ -249,7 +249,7 @@ fn zcode_vendor(value: Option<String>) -> Option<String> {
     Some(raw)
 }
 
-fn open(path: &Path) -> rusqlite::Result<Connection> {
+pub(crate) fn open(path: &Path) -> rusqlite::Result<Connection> {
     let connection = Connection::open_with_flags(
         path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
@@ -285,4 +285,165 @@ fn date(row: &Row, column: usize, native: bool) -> Option<String> {
         ValueRef::Text(value) => timestamp(&json!(std::str::from_utf8(value).ok()?)),
         _ => None,
     }
+}
+
+mod adapters;
+mod discovery;
+mod interchange;
+mod quota;
+mod trae;
+
+pub use discovery::scan_extended;
+
+const EXTENDED_IDS: &[&str] = &[
+    "hermes",
+    "opensquilla",
+    "copilot",
+    "copilot-chat",
+    "kilo-cli",
+    "mimo",
+    "dumate",
+    "qoder",
+    "qoder-cn",
+    "zed",
+    "goose",
+    "unsloth",
+    "anythingllm",
+    "devin",
+    "claude-science",
+    "kilocode",
+    "roocode",
+    "kiro-db",
+];
+
+pub fn is_extended(name: &str) -> bool {
+    EXTENDED_IDS.contains(&name)
+}
+
+pub fn read_extended(name: &str, path: &Path) -> io::Result<Vec<Usage>> {
+    let name = if name == "kiro-db" { "kiro" } else { name };
+    let provider = crate::providers::identify(name)
+        .ok_or_else(|| io::Error::other("Unknown extended database provider"))?;
+    match provider {
+        "kilo-cli" | "dumate" | "mimo" => {
+            let mut rows = opencode(path, false)?;
+            if provider == "mimo" {
+                rows.retain(|row| {
+                    row.model_vendor.as_ref().is_some_and(|v| {
+                        v.eq_ignore_ascii_case("mimo") || v.eq_ignore_ascii_case("xiaomi")
+                    })
+                });
+            }
+            for row in &mut rows {
+                row.provider = provider;
+            }
+            Ok(rows)
+        }
+        "roocode" | "kilocode" => interchange::extension(provider, path),
+        "copilot-chat" => interchange::otel(path),
+        "kiro"
+            if path.extension().is_some_and(|s| {
+                s.eq_ignore_ascii_case("json") || s.eq_ignore_ascii_case("jsonl")
+            }) =>
+        {
+            interchange::kiro(path)
+        }
+        _ => open(path)
+            .and_then(|db| adapters::read(&db, provider))
+            .map_err(io::Error::other),
+    }
+}
+
+fn identifier(field: &Value) -> Option<String> {
+    if let Some(s) = field.as_str() {
+        return Some(s.trim()).filter(|s| !s.is_empty()).map(str::to_owned);
+    }
+    field.as_i64().map(|n| n.to_string())
+}
+
+fn first<'a>(row: &'a Value, keys: &[&str]) -> &'a Value {
+    keys.iter()
+        .map(|key| &row[key])
+        .find(|v| !v.is_null() && v.as_str() != Some(""))
+        .unwrap_or(&Value::Null)
+}
+
+fn metadata_time(value: &Value) -> Option<String> {
+    let Some(raw) = value.as_str() else {
+        return timestamp(value);
+    };
+    let text = raw.trim();
+    if let Ok(number) = text.parse::<f64>() {
+        return timestamp(&json!(number));
+    }
+    if let Some(stamp) = timestamp(&json!(text)) {
+        return Some(stamp);
+    }
+    let naive = chrono::NaiveDateTime::parse_from_str(text, "%Y-%m-%dT%H:%M:%S%.f")
+        .or_else(|_| chrono::NaiveDateTime::parse_from_str(text, "%Y-%m-%d %H:%M:%S%.f"))
+        .ok()
+        .or_else(|| {
+            chrono::NaiveDate::parse_from_str(text, "%Y-%m-%d")
+                .ok()?
+                .and_hms_opt(0, 0, 0)
+        })?;
+    Some(wire_date(naive.and_utc(), false, false))
+}
+
+/// All projections use the same names for scalar metadata. Apply the provider's cache contract once.
+fn usage(name: &'static str, row: &Value, cache_exclusive: bool) -> Option<Usage> {
+    let mut tokens = Tokens {
+        input: count(&row["inp"]),
+        output: count(&row["out"]),
+        cached_input: count(&row["cached"]),
+        cache_write: count(&row["written"]),
+        reasoning: count(&row["reasoning"]),
+        total: count(&row["total"]),
+    };
+    if cache_exclusive && tokens.input.is_some() {
+        tokens.input = Some(token_sum(&[
+            tokens.input,
+            tokens.cached_input,
+            tokens.cache_write,
+        ])?);
+    }
+    if tokens
+        .input
+        .is_some_and(|i| i < tokens.cached_input.unwrap_or(0) + tokens.cache_write.unwrap_or(0))
+    {
+        tokens.cached_input = None;
+        tokens.cache_write = None;
+    }
+    if tokens
+        .output
+        .zip(tokens.reasoning)
+        .is_some_and(|(o, r)| o < r)
+    {
+        tokens.reasoning = None;
+    }
+    if tokens
+        .input
+        .zip(tokens.output)
+        .zip(tokens.total)
+        .is_some_and(|((i, o), t)| i + o != t)
+    {
+        tokens.total = None;
+    }
+    if !tokens.positive() {
+        return None;
+    }
+    let thread = identifier(&row["session"])?;
+    let parent = identifier(&row["parent"]).filter(|p| p != &thread);
+    Some(Usage {
+        provider: name,
+        thread,
+        event: identifier(&row["event"])?,
+        tokens,
+        parent,
+        model: string(row, "model"),
+        model_vendor: string(row, "vendor"),
+        project: string(row, "project"),
+        timestamp: metadata_time(&row["stamp"]),
+        ..Usage::default()
+    })
 }

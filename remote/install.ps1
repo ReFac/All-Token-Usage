@@ -3,58 +3,70 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
-$interpreter = $null
-$pythonCommand = $null
-foreach ($candidate in @('py.exe', 'python.exe')) {
-    $python = Get-Command $candidate -ErrorAction SilentlyContinue
-    if (-not $python) { continue }
-    $arguments = @()
-    if ($candidate -eq 'py.exe') { $arguments = @('-3') }
-    $resolved = & $python.Source @arguments -c "import os, sys; sys.exit(1) if sys.version_info < (3, 9) else print(os.fsencode(sys.executable).hex())"
-    if ($LASTEXITCODE -eq 0) {
-        $bytes = for ($i = 0; $i -lt $resolved.Length; $i += 2) {
-            [Convert]::ToByte($resolved.Substring($i, 2), 16)
-        }
-        $interpreter = [Text.Encoding]::UTF8.GetString([byte[]]$bytes)
-        $pythonCommand = if ($candidate -eq 'py.exe') { '@py.exe -3' } else { '@python.exe' }
-        break
-    }
-}
-if (-not $interpreter) { throw "Python 3.9 or later is required." }
-
 $arch = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString().ToLowerInvariant()
 $binary = Join-Path $PSScriptRoot "bin/windows-$arch/token-usage.exe"
-$hasBinary = Test-Path -LiteralPath $binary -PathType Leaf
-if ((Test-Path -LiteralPath (Join-Path $PSScriptRoot "bin")) -and -not $hasBinary) {
-    throw "Download the Terminal archive for Windows $arch."
+if (-not (Test-Path -LiteralPath $binary -PathType Leaf)) {
+    $manifest = Join-Path $PSScriptRoot "../terminal/Cargo.toml"
+    if ((Test-Path -LiteralPath $manifest -PathType Leaf) -and -not (Test-Path -LiteralPath (Join-Path $PSScriptRoot "bin"))) {
+        $buildDirectory = Join-Path $PSScriptRoot "../terminal/target"
+        $cargo = if ($env:CARGO) { $env:CARGO } else { 'cargo' }
+        & $cargo build --locked --release --manifest-path $manifest --target-dir $buildDirectory
+        if ($LASTEXITCODE -ne 0) { throw "Could not build the native Terminal." }
+        $binary = Join-Path $buildDirectory "release/token-usage.exe"
+    } else { throw "Download the Terminal archive for Windows $arch." }
 }
-
 $InstallDirectory = [IO.Path]::GetFullPath($InstallDirectory)
 New-Item -ItemType Directory -Path $InstallDirectory -Force | Out-Null
 $terminal = Join-Path $InstallDirectory "token-usage.exe"
 $legacy = Join-Path $InstallDirectory "token-usage.cmd"
+$agentLauncher = Join-Path $InstallDirectory "token-usage-agent.cmd"
+$agentCommand = '@"%~dp0token-usage.exe" agent %*'
 $marker = Join-Path $InstallDirectory "terminal.sha256"
 if (Test-Path -LiteralPath $terminal) {
-    if (-not $hasBinary -or -not (Test-Path -LiteralPath $marker) -or
-        (Get-FileHash -LiteralPath $terminal).Hash -ne (Get-Content -LiteralPath $marker -Raw).Trim()) {
+    $existing = (Get-FileHash -LiteralPath $terminal).Hash
+    if ($existing -ne (Get-FileHash -LiteralPath $binary).Hash -and
+        (-not (Test-Path -LiteralPath $marker) -or $existing -ne (Get-Content -LiteralPath $marker -Raw).Trim())) {
         throw "Another token-usage installation already exists in $InstallDirectory. Choose another directory."
+    }
+}
+if (Test-Path -LiteralPath $agentLauncher) {
+    $previous = (Get-Content -LiteralPath $agentLauncher -Raw).Trim()
+    if ($previous -ne $agentCommand -and $previous -notmatch '"%~dp0token_usage_agent\.py" %\*$') {
+        throw "Another token-usage-agent already exists in $InstallDirectory. Choose another directory."
     }
 }
 if ((Test-Path -LiteralPath $legacy) -and (Get-Content -LiteralPath $legacy -Raw) -notmatch '"%~dp0token_usage\.py" %\*') {
     throw "Another token-usage launcher already exists in $InstallDirectory. Choose another directory."
 }
-foreach ($name in @("token_usage.py", "token_usage_agent.py", "portable_accounts.py", "portable_profiles.py", "extended_scan.py", "extended_logs.py", "extended_sqlite.py", "extended_hooks.py", "lmstudio_reader.py")) {
-    Copy-Item -LiteralPath (Join-Path $PSScriptRoot $name) -Destination $InstallDirectory -Force
+foreach ($peer in @("macos-arm64","linux-x64","linux-arm64","windows-x64","windows-arm64")) {
+    if ($peer -eq "windows-$arch") { continue }
+    $file = if ($peer.StartsWith("windows-")) { "token-usage.exe" } else { "token-usage" }
+    $sourceBinary = Join-Path $PSScriptRoot "bin/$peer/$file"
+    if (Test-Path -LiteralPath $sourceBinary -PathType Leaf) {
+        $peerDirectory = Join-Path $InstallDirectory "bin/$peer"
+        New-Item -ItemType Directory -Path $peerDirectory -Force | Out-Null
+        $staged = Join-Path $peerDirectory ([Guid]::NewGuid().ToString())
+        try {
+            Copy-Item -LiteralPath $sourceBinary -Destination $staged
+            $destination = Join-Path $peerDirectory $file
+            if ([IO.File]::Exists($destination)) { [IO.File]::Replace($staged, $destination, $null) }
+            else { [IO.File]::Move($staged, $destination) }
+        } finally {
+            if (Test-Path -LiteralPath $staged) { Remove-Item -LiteralPath $staged }
+        }
+    }
 }
-[IO.File]::WriteAllText((Join-Path $InstallDirectory "python.path"), $interpreter)
-Set-Content -LiteralPath (Join-Path $InstallDirectory "token-usage-agent.cmd") -Value ($pythonCommand + ' "%~dp0token_usage_agent.py" %*') -Encoding ASCII
-if ($hasBinary) {
-    Copy-Item -LiteralPath $binary -Destination $terminal -Force
-    Set-Content -LiteralPath $marker -Value (Get-FileHash -LiteralPath $terminal).Hash -Encoding ASCII
-    if (Test-Path -LiteralPath $legacy) { Remove-Item -LiteralPath $legacy }
-} else {
-    Set-Content -LiteralPath $legacy -Value ($pythonCommand + ' "%~dp0token_usage.py" %*') -Encoding ASCII
+$staged = Join-Path $InstallDirectory ([Guid]::NewGuid().ToString())
+try {
+    Copy-Item -LiteralPath $binary -Destination $staged
+    if ([IO.File]::Exists($terminal)) { [IO.File]::Replace($staged, $terminal, $null) }
+    else { [IO.File]::Move($staged, $terminal) }
+} finally {
+    if (Test-Path -LiteralPath $staged) { Remove-Item -LiteralPath $staged }
 }
+Set-Content -LiteralPath $marker -Value (Get-FileHash -LiteralPath $terminal).Hash -Encoding ASCII
+Set-Content -LiteralPath $agentLauncher -Value $agentCommand -Encoding ASCII
+if (Test-Path -LiteralPath $legacy) { Remove-Item -LiteralPath $legacy }
 
 $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
 if (($userPath -split ';') -notcontains $InstallDirectory) {

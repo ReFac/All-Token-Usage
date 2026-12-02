@@ -100,7 +100,7 @@ impl<'a> Families<'a> {
     }
 }
 
-#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Copy, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub enum Family<'a> {
     Conversation(ConversationKey<'a>),
     Reviews(&'a str, &'a str, Option<&'a str>),
@@ -180,7 +180,7 @@ impl<'a> Priced<'a> {
 }
 
 impl Summary {
-    fn push(&mut self, entry: &Priced<'_>, native: bool) {
+    pub(crate) fn push(&mut self, entry: &Priced<'_>, native: bool) {
         let token = &entry.event.tokens;
         for (index, (target, mut value)) in self.counts.iter_mut().zip(token.measures()).enumerate()
         {
@@ -208,7 +208,10 @@ impl Summary {
         self.count += 1;
     }
 
-    fn from<'a>(entries: impl IntoIterator<Item = &'a Priced<'a>>, native: bool) -> Self {
+    pub(crate) fn from<'a>(
+        entries: impl IntoIterator<Item = &'a Priced<'a>>,
+        native: bool,
+    ) -> Self {
         let mut summary = Self::default();
         for entry in entries {
             summary.push(entry, native);
@@ -221,7 +224,7 @@ impl Summary {
             .then(|| self.hits as f64 / self.inputs as f64)
     }
 
-    fn json(&self, native: bool) -> Value {
+    pub(crate) fn json(&self, native: bool) -> Value {
         let mut result = json!({
             "eventCount": self.count, "cost": self.cost, "cacheHitRateEvents": self.rate_events,
         });
@@ -287,6 +290,8 @@ pub struct Row<'a> {
     usage: Summary,
     members: Vec<&'a str>,
     models: Vec<Row<'a>>,
+    model_names: Option<Vec<&'a str>>,
+    member_details: Option<Vec<(&'a str, &'a str, Summary)>>,
 }
 
 impl<'a> Row<'a> {
@@ -318,6 +323,12 @@ impl<'a> Row<'a> {
         if let Some(family) = self.family {
             row["conversationID"] = json!(family.id());
             row["members"] = json!(self.members);
+            if let Some(names) = &self.model_names {
+                row["modelNames"] = json!(names);
+            }
+            if let Some(details) = &self.member_details {
+                row["memberDetails"] = json!(details.iter().map(|(id,name,usage)| json!({"id":id,"name":name,"usage":usage.json(native)})).collect::<Vec<_>>());
+            }
             row["models"] = Value::Array(
                 self.models
                     .iter()
@@ -391,11 +402,19 @@ pub fn overview<'a>(
         .collect()
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum SessionOutput {
+    Terminal,
+    List,
+    Detail,
+}
+
 pub fn sessions<'a>(
     events: &'a [Priced<'a>],
     inventory: &'a [Inventory],
     families: &mut Families<'a>,
     native: bool,
+    mode: SessionOutput,
 ) -> (Summary, Vec<Row<'a>>) {
     let mut metadata = BTreeMap::<_, Vec<_>>::new();
     for entry in inventory {
@@ -489,7 +508,39 @@ pub fn sessions<'a>(
         for entry in &kept {
             summary.push(entry, native);
         }
+        let model_names = (mode == SessionOutput::List).then(|| {
+            let mut seen = HashSet::new();
+            kept.iter()
+                .filter_map(|item| item.event.model.as_deref())
+                .filter(|name| seen.insert(*name))
+                .collect()
+        });
+        let member_details = (mode == SessionOutput::Detail).then(|| {
+            let mut metrics = HashMap::<_, (Option<&str>, Summary)>::new();
+            for item in &kept {
+                let (name, usage) = metrics.entry(member(item.event)).or_default();
+                if name.is_none() {
+                    *name = item
+                        .event
+                        .location
+                        .title
+                        .as_deref()
+                        .filter(|title| !title.is_empty());
+                }
+                usage.push(item, native);
+            }
+            members
+                .iter()
+                .filter_map(|id| {
+                    metrics
+                        .remove(id)
+                        .map(|(name, usage)| (*id, name.unwrap_or(id), usage))
+                })
+                .collect()
+        });
         rows.push(Row {
+            model_names,
+            member_details,
             name,
             provider,
             family: Some(family),
@@ -507,7 +558,11 @@ pub fn sessions<'a>(
                 }),
             latest: latest_inventory.max(first.stamp),
             usage: Summary::from(kept.iter().copied(), native),
-            models: models(kept.iter().copied(), native, "tokens", None),
+            models: if mode != SessionOutput::List {
+                models(kept.iter().copied(), native, "tokens", None)
+            } else {
+                Vec::new()
+            },
             ..Row::default()
         });
     }
@@ -532,7 +587,7 @@ pub fn build<'a>(
     sort: (&str, Option<bool>),
 ) -> (Summary, Vec<Row<'a>>) {
     if kind == "sessions" {
-        return sessions(events, inventory, families, native);
+        return sessions(events, inventory, families, native, SessionOutput::Terminal);
     }
     let rows = if kind == "models" {
         models(events, native, sort.0, sort.1)

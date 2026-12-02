@@ -104,6 +104,7 @@ public struct UsageWidgetSnapshot: Codable, Equatable, Sendable {
     public let language: String?
     public let generatedAt: Date
     public let days: [UsageWidgetDay]
+    public let recentUsage: [WidgetSampleSeries]?
     public let models: [UsageWidgetModelDay]
     public let accounts: [UsageWidgetAccount]
     public let remoteHosts: [String]?
@@ -112,7 +113,7 @@ public struct UsageWidgetSnapshot: Codable, Equatable, Sendable {
     public init(generatedAt: Date, days: [UsageWidgetDay], models: [UsageWidgetModelDay], accounts: [UsageWidgetAccount],
                 glass: Bool? = nil, darkAppearance: Bool? = nil, language: String? = nil,
                 remoteHosts: [String]? = nil, quotaScopes: [String: [UsageWidgetAccount]]? = nil, monochromeLogos: Bool? = nil,
-                clearGlass: Bool? = nil) {
+                clearGlass: Bool? = nil, recentUsage: [WidgetSampleSeries]? = nil) {
         self.glass = glass
         self.clearGlass = clearGlass
         self.darkAppearance = darkAppearance
@@ -120,6 +121,7 @@ public struct UsageWidgetSnapshot: Codable, Equatable, Sendable {
         self.language = language
         self.generatedAt = generatedAt
         self.days = days
+        self.recentUsage = recentUsage
         self.models = models
         self.accounts = accounts
         self.remoteHosts = remoteHosts

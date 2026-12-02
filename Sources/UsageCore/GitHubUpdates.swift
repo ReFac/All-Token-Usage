@@ -1,17 +1,13 @@
 import AppKit
 import CoreServices
-import CryptoKit
 import Darwin
 import Foundation
 
 public enum GitHubUpdates {
     private static let repository = "ReFac/All-Token-Usage"
     public static let releasesURL = URL(string: "https://github.com/\(repository)/releases")!
-    static let signingPublicKey = "DSSB65hsVNP2FnR26cKjM1pV00EjOKNM0/6hhMoUFzM="
-    private static let metadataURL = URL(string: "https://api.github.com/repos/\(repository)/releases/latest")!
     private static let bundleIdentifier = "io.github.clis-token-usage"
     private static let terminalAssets = ["All-Token-Usage-terminal-macOS-arm64.zip", "Clis-Token-Usage-terminal-macOS-arm64.zip"]
-    private static let manifestLimit = 64 * 1024
 
     enum DesktopPackage: CaseIterable {
         case current, legacy
@@ -51,65 +47,24 @@ public enum GitHubUpdates {
     public enum Installation: String, Sendable { case desktop, terminal }
 
     public static func check(currentVersion: String = UpdateFeed.version) async throws -> AppUpdate? {
-        var request = URLRequest(url: metadataURL, timeoutInterval: 18)
-        request.cachePolicy = .reloadIgnoringLocalCacheData
-        request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
-        let (data, response) = try await URLSession.shared.data(for: request, delegate: ReleaseRedirects())
-        guard let http = response as? HTTPURLResponse, http.statusCode == 200,
-              http.url?.host == "api.github.com", data.count <= 1_000_000 else {
-            throw UsageError.operation("The GitHub release could not be checked.")
-        }
-        guard var release = try parseRelease(data, currentVersion: currentVersion) else { return nil }
-        if let assets = release.githubAssets, let manifest = try manifestAsset(in: assets) {
-            let data = try await download(manifest, version: release.version, bounded: true)
-            release.githubSignatures = try parseSignatures(data, version: release.version)
-        }
-        return release
+        try await check(feed: nil, currentVersion: currentVersion)
     }
 
-    static func parseRelease(_ data: Data, currentVersion: String) throws -> AppUpdate? {
-        struct Release: Decodable {
-            let tag_name: String
-            let draft: Bool
-            let prerelease: Bool
-            let body: String?
-            let assets: [Asset]
-        }
-        let release = try JSONDecoder().decode(Release.self, from: data)
-        guard !release.draft, !release.prerelease, release.tag_name.hasPrefix("v") else { return nil }
-        let version = String(release.tag_name.dropFirst())
-        guard let newer = UpdateFeed.isNewer(version, than: currentVersion) else {
-            throw UsageError.invalidData("The GitHub release has an invalid version.")
-        }
-        guard newer else { return nil }
-        return AppUpdate(
-            version: version, url: releasesURL.appending(path: "tag/\(release.tag_name)"),
-            notes: release.body, githubAssets: release.assets
-        )
+    static func check(feed: URL?, currentVersion: String) async throws -> AppUpdate? {
+        let input = try JSONEncoder().encode(feed?.absoluteString)
+        let output = try await runRelease(["check", currentVersion], input: input)
+        return try JSONDecoder().decode(AppUpdate?.self, from: output)
     }
 
-    static func manifestAsset(in assets: [Asset]) throws -> Asset? {
-        guard assets.contains(where: { $0.name == "update.json" }) else { return nil }
-        guard let manifest = asset(named: "update.json", max: manifestLimit, in: assets) else {
-            throw UsageError.invalidData("The GitHub update manifest is incomplete or invalid.")
+    private static func runRelease(_ arguments: [String], input: Data? = nil) async throws -> Data {
+        guard let executable = RustCollector.executableURL else {
+            throw UsageError.operation("The Terminal update verifier is unavailable.")
         }
-        return manifest
-    }
-
-    static func parseSignatures(_ data: Data, version: String) throws -> [String: String]? {
-        guard data.count <= manifestLimit, let manifest = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              manifest["version"] as? String == version, let address = manifest["url"] as? String,
-              URL(string: address)?.isHTTPS == true else {
-            throw UsageError.invalidData("The update manifest does not match the GitHub release.")
+        let result = try await ProcessCapture.run(executable, arguments: ["__release"] + arguments, timeout: 180, stdin: input)
+        guard result.status == 0 else {
+            throw UsageError.operation("Could not read or verify the signed release.")
         }
-        guard let values = manifest["signatures"] else { return nil }
-        guard let signatures = values as? [String: String], signatures.values.allSatisfy({ encoded in
-            guard encoded.utf8.count == 88, let decoded = Data(base64Encoded: encoded) else { return false }
-            return decoded.count == 64 && decoded.base64EncodedString() == encoded
-        }) else {
-            throw UsageError.invalidData("The update manifest contains invalid release signatures.")
-        }
-        return signatures
+        return result.output
     }
 
     public static func installedDesktop(in paths: AppPaths = AppPaths()) -> URL? {
@@ -291,32 +246,13 @@ public enum GitHubUpdates {
         return asset(named: name + ".sig", max: 512, in: assets).map { SignedArchive(asset: archive, signature: .sidecar($0)) }
     }
 
-    static func verifySignature(_ payload: Data, using signature: Data, publicKey rawKey: String = signingPublicKey) throws {
-        guard let publicKey = Data(base64Encoded: rawKey),
-              let signatureText = String(data: signature, encoding: .utf8),
-              let decoded = Data(base64Encoded: signatureText.trimmingCharacters(in: .whitespacesAndNewlines)),
-              let key = try? Curve25519.Signing.PublicKey(rawRepresentation: publicKey),
-              key.isValidSignature(decoded, for: payload) else {
-            throw UsageError.invalidData("The release archive signature is invalid.")
-        }
-    }
-
     private static func stage(_ archive: SignedArchive, version: String, beside destination: URL) async throws -> URL {
-        async let payload = download(archive.asset, version: version)
-        let signed: Data
-        switch archive.signature {
-        case .manifest(let value): signed = Data(value.utf8)
-        case .sidecar(let asset): signed = try await download(asset, version: version, bounded: true)
-        }
-        let contents = try await payload
-        try verifySignature(contents, using: signed)
-
         let staging = destination.deletingLastPathComponent().appending(path: ".clis-update-" + UUID().uuidString)
         let manager = FileManager.default
         try manager.createDirectory(at: staging, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
         do {
             let zip = staging.appending(path: ".payload.zip")
-            try contents.write(to: zip, options: .withoutOverwriting)
+            _ = try await runRelease(["archive", version, archive.asset.name, zip.path])
             try await runTool("/usr/bin/ditto", ["-x", "-k", zip.path, staging.path])
             try manager.removeItem(at: zip)
             return staging
@@ -331,51 +267,6 @@ public enum GitHubUpdates {
         guard matches.count == 1, let asset = matches.first, (1...max).contains(asset.size),
               asset.digest?.range(of: #"^sha256:[a-f0-9]{64}$"#, options: .regularExpression) != nil else { return nil }
         return asset
-    }
-
-    private static func download(_ asset: Asset, version: String, bounded: Bool = false) async throws -> Data {
-        let address = releasesURL.appending(path: "download/v\(version)/\(asset.name)")
-        var request = URLRequest(url: address, timeoutInterval: 75)
-        request.cachePolicy = .reloadIgnoringLocalCacheData
-        let data: Data
-        if bounded {
-            let (bytes, response) = try await URLSession.shared.bytes(for: request, delegate: ReleaseRedirects())
-            defer { bytes.task.cancel() }
-            try checkDownloadResponse(response)
-            var buffer = Data(capacity: asset.size)
-            for try await byte in bytes {
-                guard buffer.count < asset.size else { throw UsageError.invalidData("The GitHub release asset exceeds its published size.") }
-                buffer.append(byte)
-            }
-            data = buffer
-        } else {
-            let (file, response) = try await URLSession.shared.download(for: request, delegate: ReleaseRedirects())
-            defer { try? FileManager.default.removeItem(at: file) }
-            try checkDownloadResponse(response)
-            guard try file.resourceValues(forKeys: [.fileSizeKey]).fileSize == asset.size else {
-                throw UsageError.invalidData("The GitHub release asset size does not match.")
-            }
-            data = try Data(contentsOf: file, options: .mappedIfSafe)
-        }
-        try verifyDigest(data, asset: asset)
-        return data
-    }
-
-    private static func checkDownloadResponse(_ response: URLResponse) throws {
-        guard let http = response as? HTTPURLResponse, http.statusCode == 200,
-              let actualURL = http.url, ReleaseRedirects.allowed(actualURL) else {
-            throw UsageError.operation("The GitHub release asset could not be downloaded.")
-        }
-    }
-
-    static func verifyDigest(_ data: Data, asset: Asset) throws {
-        guard data.count == asset.size else {
-            throw UsageError.invalidData("The GitHub release asset size does not match.")
-        }
-        let hash = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
-        guard "sha256:" + hash == asset.digest else {
-            throw UsageError.invalidData("The GitHub release asset checksum does not match.")
-        }
     }
 
     private static func verifyMachO(_ binary: URL) async throws {
@@ -437,19 +328,5 @@ public enum GitHubUpdates {
             throw UsageError.operation("The update lock could not be acquired.")
         }
         return descriptor
-    }
-}
-
-private final class ReleaseRedirects: NSObject, URLSessionTaskDelegate {
-    static func allowed(_ url: URL) -> Bool {
-        url.isHTTPS && ["api.github.com", "github.com", "release-assets.githubusercontent.com",
-                        "objects.githubusercontent.com"].contains(url.host?.lowercased())
-    }
-
-    func urlSession(
-        _ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
-        newRequest request: URLRequest, completionHandler: @escaping @Sendable (URLRequest?) -> Void
-    ) {
-        completionHandler(request.url.map(Self.allowed) == true ? request : nil)
     }
 }

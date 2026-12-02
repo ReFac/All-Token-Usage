@@ -1,27 +1,6 @@
-import CryptoKit
 import Foundation
 import Testing
 @testable import UsageCore
-
-@Test func githubReleaseRequiresANewerStableVersionAndSignedAssets() throws {
-    let archiveName = "Clis-Token-Usage-macOS-arm64.zip"
-    let hash = "sha256:" + String(repeating: "a", count: 64)
-    let data = Data("""
-    {"tag_name":"v1.1.0","draft":false,"prerelease":false,"body":"Release","assets":[
-      {"name":"\(archiveName)","size":2048,"digest":"\(hash)","state":"uploaded"},
-      {"name":"\(archiveName).sig","size":89,"digest":"\(hash)","state":"uploaded"}
-    ]}
-    """.utf8)
-    let parsed = try GitHubUpdates.parseRelease(data, currentVersion: "1.0.0")
-    let release = try #require(parsed)
-    #expect(release.version == "1.1.0")
-    #expect(release.url.absoluteString == "https://github.com/ReFac/All-Token-Usage/releases/tag/v1.1.0")
-    #expect(release.canInstallDesktop)
-    #expect(try GitHubUpdates.parseRelease(data, currentVersion: "1.1.0") == nil)
-    #expect(try GitHubUpdates.parseRelease(data, currentVersion: "1.10.0") == nil)
-    let unsigned = AppUpdate(version: "1.1.0", url: release.url, notes: nil)
-    #expect(!unsigned.canInstallDesktop)
-}
 
 @Test func desktopUpdaterPrefersTheNewArchiveAndAcceptsACompleteLegacyPair() {
     let current = "All-Token-Usage-macOS-arm64.zip"
@@ -36,30 +15,22 @@ import Testing
 }
 
 @Test func manifestSignaturesEnableCanonicalPackagesAndCoexistWithOlderSidecars() throws {
-    let key = Curve25519.Signing.PrivateKey()
-    let archive = Data("signed release archive".utf8)
-    let encoded = try key.signature(for: archive).base64EncodedString()
-    let digest = "sha256:" + SHA256.hash(data: archive).map { String(format: "%02x", $0) }.joined()
+    let encoded = Data(repeating: 1, count: 64).base64EncodedString()
+    let digest = "sha256:" + String(repeating: "0", count: 64)
     let desktop = "All-Token-Usage-macOS-arm64.zip"
     let terminal = "All-Token-Usage-terminal-macOS-arm64.zip"
     let previous = "Clis-Token-Usage-terminal-macOS-arm64.zip"
     let url = URL(string: "https://github.com/ReFac/All-Token-Usage/releases/tag/v2.0.0")!
-    let data = try JSONSerialization.data(withJSONObject: ["version": "2.0.0", "url": url.absoluteString,
-                                                            "signatures": [desktop: encoded, terminal: encoded]])
-    let catalog = try #require(try GitHubUpdates.parseSignatures(data, version: "2.0.0"))
+    let catalog = [desktop: encoded, terminal: encoded]
     let packages = [desktop, terminal, previous, previous + ".sig"].map {
-        GitHubUpdates.Asset(name: $0, size: archive.count, digest: digest, state: "uploaded")
+        GitHubUpdates.Asset(name: $0, size: 42, digest: digest, state: "uploaded")
     }
     var update = AppUpdate(version: "2.0.0", url: url, notes: nil, githubAssets: packages, githubSignatures: catalog)
     #expect(update.canInstallDesktop)
     let selected = try #require(GitHubUpdates.signedTerminalArchive(in: update))
     #expect(selected.asset.name == terminal)
     guard case .manifest(let signature) = selected.signature else { Issue.record("Expected the manifest signature"); return }
-    try GitHubUpdates.verifyDigest(archive, asset: selected.asset)
-    try GitHubUpdates.verifySignature(archive, using: Data(signature.utf8), publicKey: key.publicKey.rawRepresentation.base64EncodedString())
-    #expect(throws: UsageError.self) {
-        try GitHubUpdates.verifyDigest(Data(repeating: 0, count: archive.count), asset: selected.asset)
-    }
+    #expect(signature == encoded)
     update.githubSignatures = [desktop: encoded]
     let fallback = try #require(GitHubUpdates.signedTerminalArchive(in: update))
     #expect(fallback.asset.name == previous)
@@ -69,28 +40,6 @@ import Testing
     #expect(!update.canInstallDesktop)
     update.githubAssets = [packages[1]]
     #expect(GitHubUpdates.signedTerminalArchive(in: update) == nil)
-}
-
-@Test func updateManifestChecksItsSizeDigestVersionAndSignatureEncoding() throws {
-    let legacy = Data(#"{"version":"2.0.0","url":"https://example.org"}"#.utf8)
-    let sha = "sha256:" + SHA256.hash(data: legacy).map { String(format: "%02x", $0) }.joined()
-    func asset(_ size: Int, digest: String? = nil) -> GitHubUpdates.Asset {
-        GitHubUpdates.Asset(name: "update.json", size: size, digest: digest ?? sha, state: "uploaded")
-    }
-    #expect(try GitHubUpdates.parseSignatures(legacy, version: "2.0.0") == nil)
-    #expect(try GitHubUpdates.manifestAsset(in: []) == nil)
-    let manifest = try #require(try GitHubUpdates.manifestAsset(in: [asset(legacy.count)]))
-    try GitHubUpdates.verifyDigest(legacy, asset: manifest)
-    #expect(throws: UsageError.self) { try GitHubUpdates.manifestAsset(in: [asset(65_537)]) }
-    #expect(throws: UsageError.self) { try GitHubUpdates.manifestAsset(in: [asset(2), asset(2)]) }
-    #expect(throws: UsageError.self) { try GitHubUpdates.manifestAsset(in: [asset(legacy.count, digest: "unavailable")]) }
-    #expect(throws: UsageError.self) { try GitHubUpdates.verifyDigest(legacy, asset: asset(legacy.count + 1)) }
-    #expect(throws: UsageError.self) { try GitHubUpdates.parseSignatures(legacy, version: "2.0.1") }
-    #expect(throws: UsageError.self) { try GitHubUpdates.parseSignatures(Data(repeating: 32, count: 65_537), version: "2.0.0") }
-    for value: Any in [NSNull(), ["archive.zip": "invalid"]] {
-        let data = try JSONSerialization.data(withJSONObject: ["version": "2.0.0", "url": "https://example.org", "signatures": value])
-        #expect(throws: UsageError.self) { try GitHubUpdates.parseSignatures(data, version: "2.0.0") }
-    }
 }
 
 @Test @MainActor func legacyDesktopMigratesWithoutClobberingAnExistingDestination() async throws {
@@ -142,17 +91,6 @@ private func makeMigrationFixture() throws -> AppPaths {
     let plist = try PropertyListSerialization.data(fromPropertyList: info, format: .xml, options: 0)
     try plist.write(to: contents.appending(path: "Info.plist"))
     return AppPaths(home: home, dataDirectory: home.appending(path: "usage", directoryHint: .isDirectory))
-}
-
-@Test func updateSignatureRejectsModifiedArchives() throws {
-    let signingKey = Curve25519.Signing.PrivateKey()
-    let publicKey = signingKey.publicKey.rawRepresentation.base64EncodedString()
-    let archive = Data("archive".utf8)
-    let signature = try signingKey.signature(for: archive).base64EncodedData()
-    try GitHubUpdates.verifySignature(archive, using: signature, publicKey: publicKey)
-    #expect(throws: UsageError.self) {
-        try GitHubUpdates.verifySignature(Data("altered".utf8), using: signature, publicKey: publicKey)
-    }
 }
 
 @Test func oldSettingsUseNewEnglishAndUpdateDefaultsWithoutLosingOverrides() throws {

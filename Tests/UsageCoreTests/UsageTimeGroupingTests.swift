@@ -101,3 +101,20 @@ import Testing
     #expect(days.count == 1)
     #expect(days[day]?.sum == 122)
 }
+
+@Test func last24HoursUsesElapsedTimeAcrossMidnightAndClockChanges() throws {
+    var calendar = Calendar(identifier: .gregorian)
+    calendar.timeZone = try #require(TimeZone(identifier: "America/Los_Angeles"))
+    let formatter = ISO8601DateFormatter()
+    for stamp in ["2026-03-08T19:32:14Z", "2026-11-01T19:32:14Z"] {
+        let end = try #require(formatter.date(from: stamp))
+        let rolling = UsageTimeGrouping(rollingDayEnding: end, calendar: calendar)
+        let first = end.addingTimeInterval(-86400)
+        #expect(rolling.hoursOfSingleDay.count == 24 && rolling.domain.start == first)
+        #expect(rolling.hoursOfSingleDay.allSatisfy { $0.duration == 3600 })
+        #expect(rolling.interval(containing: first.addingTimeInterval(-0.001), granularity: .hour) == nil)
+        #expect(rolling.interval(containing: first, granularity: .hour)?.start == first)
+        #expect(rolling.interval(containing: end, granularity: .hour) == nil)
+        #expect(rolling.interval(containing: end.addingTimeInterval(-0.001), granularity: .hour)?.end == end)
+    }
+}

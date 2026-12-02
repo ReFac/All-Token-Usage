@@ -87,7 +87,7 @@ pub fn records(root: &Path, readings: Vec<Value>, native: bool) -> Result<usize,
     Ok(updates)
 }
 
-fn normalize(value: Value) -> Result<Value, String> {
+pub(crate) fn normalize(value: Value) -> Result<Value, String> {
     let record: store::Record =
         serde_json::from_value(value.clone()).map_err(|error| error.to_string())?;
     let counts = &record.tokens;
@@ -137,7 +137,7 @@ fn normalize(value: Value) -> Result<Value, String> {
     Ok(out)
 }
 
-fn identity(row: &Value) -> String {
+pub(crate) fn identity(row: &Value) -> String {
     ["provider", "conversationID", "origin", "eventID"]
         .into_iter()
         .map(|field| {
@@ -148,14 +148,14 @@ fn identity(row: &Value) -> String {
 }
 
 #[derive(PartialEq, Eq, Hash)]
-struct Source {
+pub(crate) struct Source {
     provider: String,
     conversation: String,
     origin: Option<String>,
     day: Option<i64>,
 }
 
-fn priority(row: &Value) -> Option<(Source, u8)> {
+pub(crate) fn priority(row: &Value) -> Option<(Source, u8)> {
     let provider = row["provider"].as_str()?;
     let prefix = row["eventID"].as_str()?.split(':').next()?;
     let (rank, day) = match (provider, prefix) {

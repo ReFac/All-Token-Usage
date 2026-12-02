@@ -1,3 +1,7 @@
+mod history;
+mod originals;
+mod protection;
+
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -15,7 +19,7 @@ const FILE_LIMIT: usize = 512;
 const MANIFEST_LIMIT: usize = 256 * 1024;
 const MARKER: &str = ".all-token-usage-managed-skill";
 
-#[derive(Deserialize)]
+#[derive(Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Request {
     action: String,
@@ -30,7 +34,23 @@ pub struct Request {
     slug: Option<String>,
     local_source: Option<String>,
     #[serde(default)]
-    targets: Vec<String>,
+    targets: Option<Vec<String>>,
+    host: Option<String>,
+    #[serde(default)]
+    slugs: Vec<String>,
+    #[serde(default)]
+    entries: Vec<CatalogSelection>,
+    #[serde(rename = "operationID")]
+    operation_id: Option<String>,
+    retention_hours: Option<u16>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct CatalogSelection {
+    repository: String,
+    path: Option<String>,
+    revision: Option<String>,
+    slug: Option<String>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -154,13 +174,18 @@ struct Installed {
     entry: Entry,
     enabled: Vec<String>,
     external: Vec<String>,
+    locked: Vec<String>,
     managed: bool,
     #[serde(skip)]
     source: Option<PathBuf>,
+    #[serde(skip)]
+    external_paths: BTreeMap<String, Vec<PathBuf>>,
 }
 
 #[derive(Serialize, Deserialize)]
 struct Undo {
+    #[serde(skip)]
+    changes: Vec<history::Change>,
     slug: String,
     targets: Vec<String>,
 }
@@ -180,18 +205,47 @@ struct SyncReport {
     errors: Vec<String>,
 }
 
-pub fn request(root: &Path, input: Request) -> Result<Value> {
+pub fn request(root: &Path, mut input: Request) -> Result<Value> {
+    if let Some(host) = input.host.take() {
+        if !crate::state::settings(root)?["remoteHosts"]
+            .as_array()
+            .is_some_and(|hosts| hosts.iter().any(|h| h["destination"] == host))
+        {
+            return Err("Choose a saved SSH host.".into());
+        }
+        return Ok(crate::ssh::skills(&host, &serde_json::to_value(input)?)?);
+    }
+    local_request(root, input)
+}
+
+pub(crate) fn local_request(root: &Path, input: Request) -> Result<Value> {
+    if input.host.is_some() {
+        return Err("Nested SSH skill requests are unsupported.".into());
+    }
     let root = root.join("mini-apps/skills");
     let targets = Target::all(&crate::store::home()?);
     match input.action.as_str() {
-        "list" => inventory(&root, &targets),
+        "list" => {
+            let _lock = lock(&root)?;
+            inventory(&root, &targets)
+        }
         "configure" => {
             let _lock = lock(&root)?;
-            let hidden = selected(&targets, &input.targets)?;
-            write_json(&root, "hidden-targets.json", &hidden)?;
-            Ok(json!({"hiddenTargets": hidden}))
+            let hidden = input
+                .targets
+                .as_ref()
+                .map(|ids| selected(&targets, ids))
+                .transpose()?;
+            if let Some(hours) = input.retention_hours {
+                history::retention(&root, &targets, hours)?;
+            }
+            if let Some(hidden) = hidden {
+                write_json(&root, "hidden-targets.json", &hidden)?;
+            }
+            inventory(&root, &targets)
         }
         "syncAll" => sync_all(&root, &targets),
+        "bulkInstall" | "bulkUninstall" => bulk(&root, &targets, &input),
         "discover" => Ok(json!({"entries": discover(&root, &input)?})),
         "inspect" => {
             let (entry, manifest) = if let Some(source) = &input.local_source {
@@ -204,31 +258,46 @@ pub fn request(root: &Path, input: Request) -> Result<Value> {
             Ok(json!({"preview": {"entry": entry, "manifest": manifest}}))
         }
         "install" => {
-            let desired = selected(&targets, &input.targets)?;
+            let mut desired = selected(&targets, input.targets.as_deref().unwrap_or_default())?;
             if desired.is_empty() {
                 return Err("Choose at least one tool.".into());
             }
-            if desired.len() != input.targets.len() {
+            if desired.len() != input.targets.as_ref().map_or(0, Vec::len) {
                 return Err("Invalid tool selection.".into());
             }
+            let _lock;
             if let Some(source) = &input.local_source {
                 let (entry, directory) = local_source(&targets, source, input.slug.as_deref())?;
-                let _lock = lock(&root)?;
+                _lock = lock(&root)?;
                 publish(&root, &entry, |staging| copy_package(&directory, staging))?;
+                desired.extend(
+                    targets
+                        .iter()
+                        .filter(|tool| managed(&tool.location(&entry).destination, &entry.id))
+                        .map(|tool| tool.id),
+                );
                 apply(&root, &targets, &entry, desired, |step| {
-                    save_undo(&root, step)
+                    history::append(&root, &targets, &[step])
                 })?;
             } else {
                 let client = http();
                 let skill = remote_skill(&client, &input)?;
                 let staging = tempfile::tempdir()?;
                 download(&client, &skill, staging.path())?;
-                let _lock = lock(&root)?;
+                _lock = lock(&root)?;
                 publish(&root, &skill.entry, |directory| {
                     copy_package(staging.path(), directory)
                 })?;
+                desired.extend(
+                    targets
+                        .iter()
+                        .filter(|tool| {
+                            managed(&tool.location(&skill.entry).destination, &skill.entry.id)
+                        })
+                        .map(|tool| tool.id),
+                );
                 apply(&root, &targets, &skill.entry, desired, |step| {
-                    save_undo(&root, step)
+                    history::append(&root, &targets, &[step])
                 })?;
             }
             inventory(&root, &targets)
@@ -241,12 +310,12 @@ pub fn request(root: &Path, input: Request) -> Result<Value> {
                 &root,
                 &targets,
                 &entry,
-                selected(&targets, &input.targets)?,
-                |step| save_undo(&root, step),
+                selected(&targets, input.targets.as_deref().unwrap_or_default())?,
+                |step| history::append(&root, &targets, &[step]),
             )?;
             inventory(&root, &targets)
         }
-        "undo" => undo(&root, &targets),
+        "undo" => history::undo(&root, &targets, input.operation_id.as_deref()),
         _ => Err("Unknown skill action.".into()),
     }
 }
@@ -287,6 +356,7 @@ fn write_json(root: &Path, name: &str, value: &impl Serialize) -> Result<()> {
     let mut file = tempfile::NamedTempFile::new_in(root)?;
     serde_json::to_writer(&mut file, value)?;
     file.flush()?;
+    file.as_file().sync_all()?;
     file.persist(root.join(name))?;
     Ok(())
 }
@@ -336,6 +406,17 @@ fn apply(
     desired: BTreeSet<&str>,
     record: impl FnOnce(Undo) -> Result<()>,
 ) -> Result<usize> {
+    apply_with_protection(root, targets, entry, desired, None, record)
+}
+
+fn apply_with_protection(
+    root: &Path,
+    targets: &[Target],
+    entry: &Entry,
+    desired: BTreeSet<&str>,
+    locked: Option<&[String]>,
+    record: impl FnOnce(Undo) -> Result<()>,
+) -> Result<usize> {
     let locations: Vec<_> = targets
         .iter()
         .map(|target| (target, target.location(entry)))
@@ -352,6 +433,16 @@ fn apply(
         .into_iter()
         .filter(|(target, _)| before.contains(target.id) != desired.contains(target.id))
         .collect();
+    // Migrate a legacy receipt before any files move so its old state is accurate.
+    history::migrate(root, targets)?;
+    let busy = locked.is_none().then(|| {
+        protection::active(
+            changed
+                .iter()
+                .filter(|(tool, _)| !desired.contains(tool.id))
+                .map(|(_, loc)| loc.destination.as_path()),
+        )
+    });
     for (target, location) in &changed {
         let (destination, archive) = (&location.destination, &location.archive);
         if desired.contains(target.id) {
@@ -362,6 +453,17 @@ fn apply(
             {
                 return Err(format!("{} already has a skill with this name.", target.name).into());
             }
+        } else if busy
+            .as_ref()
+            .is_some_and(|paths| paths.contains(destination))
+            || locked.is_some_and(|ids| ids.iter().any(|id| id == target.id))
+            || !protection::can_move(destination)
+        {
+            return Err(format!(
+                "{} is using this skill or its directory is locked.",
+                target.name
+            )
+            .into());
         } else if exists(archive) {
             return Err(format!("A saved copy for {} is already present.", target.name).into());
         } else if !managed(destination, &entry.id) {
@@ -375,6 +477,15 @@ fn apply(
             committed += 1;
         }
         record(Undo {
+            changes: changed
+                .iter()
+                .map(|(tool, _)| history::Change {
+                    slug: entry.slug.clone(),
+                    target: tool.id.into(),
+                    installed: desired.contains(tool.id),
+                    original: None,
+                })
+                .collect(),
             slug: entry.slug.clone(),
             targets: before.iter().map(ToString::to_string).collect(),
         })
@@ -437,8 +548,10 @@ fn scan_inventory(root: &Path, targets: &[Target]) -> Result<BTreeMap<String, In
                         entry,
                         enabled: Vec::new(),
                         external: Vec::new(),
+                        locked: Vec::new(),
                         managed: true,
                         source: None,
+                        external_paths: BTreeMap::new(),
                     },
                 );
             }
@@ -453,12 +566,18 @@ fn scan_inventory(root: &Path, targets: &[Target]) -> Result<BTreeMap<String, In
                 entry,
                 enabled: Vec::new(),
                 external: Vec::new(),
+                locked: Vec::new(),
                 managed: false,
-                source: Some(directory),
+                source: Some(directory.clone()),
+                external_paths: BTreeMap::new(),
             });
             let found = if is_managed {
                 &mut row.enabled
             } else {
+                row.external_paths
+                    .entry(target.id.into())
+                    .or_default()
+                    .push(directory);
                 &mut row.external
             };
             if !found.iter().any(|id| id == target.id) {
@@ -466,6 +585,7 @@ fn scan_inventory(root: &Path, targets: &[Target]) -> Result<BTreeMap<String, In
             }
         }
     }
+    protection::mark(&mut rows, targets);
     Ok(rows)
 }
 
@@ -475,21 +595,15 @@ fn inventory(root: &Path, targets: &[Target]) -> Result<Value> {
         .iter()
         .map(|target| json!({"id": target.id, "name": target.name}))
         .collect();
-    let can_undo = read_json::<Option<UndoRecord>>(&root.join("undo.json"))?
-        .flatten()
-        .is_some();
-    Ok(
-        json!({"installed": rows.into_values().collect::<Vec<_>>(), "targets": public_targets,
-            "hiddenTargets": hidden_targets(root)?, "canUndo": can_undo}),
-    )
+    let mut result = history::summary(root, targets)?;
+    result["installed"] = json!(rows.into_values().collect::<Vec<_>>());
+    result["targets"] = json!(public_targets);
+    result["hiddenTargets"] = json!(hidden_targets(root)?);
+    Ok(result)
 }
 
 fn hidden_targets(root: &Path) -> Result<BTreeSet<String>> {
     Ok(read_json(&root.join("hidden-targets.json"))?.unwrap_or_default())
-}
-
-fn save_undo(root: &Path, step: Undo) -> Result<()> {
-    write_json(root, "undo.json", &UndoRecord::Single(step))
 }
 
 fn restore(
@@ -510,35 +624,13 @@ fn restore(
 
 fn rollback(root: &Path, targets: &[Target], steps: Vec<Undo>) -> Result<()> {
     for step in steps.into_iter().rev() {
-        restore(root, targets, step, |_| Ok(()))?;
+        if let Some(pair) = step.changes.first().filter(|p| p.original.is_some()) {
+            originals::reverse(targets, pair)?;
+        } else {
+            restore(root, targets, step, |_| Ok(()))?;
+        }
     }
     Ok(())
-}
-
-fn undo(root: &Path, targets: &[Target]) -> Result<Value> {
-    let _lock = lock(root)?;
-    let saved = read_json::<Option<UndoRecord>>(&root.join("undo.json"))?
-        .flatten()
-        .ok_or("There is no skill change to undo.")?;
-    let steps = match saved {
-        UndoRecord::Single(step) => vec![step],
-        UndoRecord::Batch(steps) => steps,
-    };
-    let mut applied = Vec::new();
-    let result: Result<()> = (|| {
-        for step in steps.into_iter().rev() {
-            restore(root, targets, step, |prior| {
-                applied.push(prior);
-                Ok(())
-            })?;
-        }
-        write_json(root, "undo.json", &None::<UndoRecord>)
-    })();
-    if let Err(error) = result {
-        rollback(root, targets, applied)?;
-        return Err(error);
-    }
-    inventory(root, targets)
 }
 
 fn sync_all(root: &Path, targets: &[Target]) -> Result<Value> {
@@ -551,12 +643,111 @@ fn sync_all(root: &Path, targets: &[Target]) -> Result<Value> {
     if visible.is_empty() {
         return Err("Choose at least one tool.".into());
     }
-    let mut report = SyncReport::default();
+    let visible = visible.iter().map(|t| t.id).collect();
+    let rows = scan_inventory(root, targets)?.into_values().collect();
+    bulk_apply(root, targets, rows, &visible, true, Vec::new())
+}
+
+fn bulk(root: &Path, targets: &[Target], input: &Request) -> Result<Value> {
+    let install = input.action == "bulkInstall";
+    let tools = selected(targets, input.targets.as_deref().unwrap_or_default())?;
+    if tools.is_empty() {
+        return Err("Choose at least one tool.".into());
+    }
+    if input.slugs.len() + input.entries.len() > 10_000
+        || input.slugs.iter().any(|s| !valid_slug(s))
+    {
+        return Err("Invalid skill selection.".into());
+    }
+    if (input.slugs.is_empty() && input.entries.is_empty())
+        || (!install && !input.entries.is_empty())
+    {
+        return Err("Choose at least one installed or available skill.".into());
+    }
+    let mut errors = Vec::new();
+    let mut slugs: BTreeSet<_> = input.slugs.iter().cloned().collect();
+    let mut fetched = Vec::new();
+    let client = http();
+    for entry in &input.entries {
+        let req = Request {
+            repository: entry.repository.clone(),
+            path: entry.path.clone(),
+            revision: entry.revision.clone(),
+            slug: entry.slug.clone(),
+            ..Request::default()
+        };
+        let fetch = || -> Result<_> {
+            let skill = remote_skill(&client, &req)?;
+            let tmp = tempfile::tempdir()?;
+            download(&client, &skill, tmp.path())?;
+            Ok((skill.entry, tmp))
+        };
+        match fetch() {
+            Ok(ready) => fetched.push(ready),
+            Err(e) => errors.push(format!(
+                "{} · {e}",
+                entry.slug.as_ref().unwrap_or(&entry.repository)
+            )),
+        }
+    }
+    let _lock = lock(root)?;
+    for (entry, tmp) in fetched {
+        match publish(root, &entry, |dest| copy_package(tmp.path(), dest)) {
+            Ok(()) => {
+                slugs.insert(entry.slug);
+            }
+            Err(e) => errors.push(format!("{} · {e}", entry.slug)),
+        }
+    }
+    let mut inventory = scan_inventory(root, targets)?;
+    let mut rows = Vec::new();
+    for slug in slugs {
+        if let Some(row) = inventory.remove(&slug) {
+            rows.push(row);
+        } else {
+            errors.push(format!("{slug} · This skill is no longer available."));
+        }
+    }
+    bulk_apply(root, targets, rows, &tools, install, errors)
+}
+
+fn bulk_apply(
+    root: &Path,
+    targets: &[Target],
+    rows: Vec<Installed>,
+    tools: &BTreeSet<&str>,
+    install: bool,
+    errors: Vec<String>,
+) -> Result<Value> {
+    let mut report = SyncReport {
+        errors,
+        ..SyncReport::default()
+    };
     let mut applied = Vec::new();
-    for row in scan_inventory(root, targets)?.into_values() {
+    for row in rows {
         let mut desired = selected(targets, &row.enabled)?;
-        let before = desired.len();
-        for target in &visible {
+        let before = desired.clone();
+        let previous_count = report.installations;
+        for target in targets.iter().filter(|t| tools.contains(t.id)) {
+            if !install {
+                if row.locked.iter().any(|id| id == target.id) {
+                    report.errors.push(format!(
+                        "{} · {} is in use or protected.",
+                        row.entry.name, target.name
+                    ));
+                } else if let Some(dirs) = row.external_paths.get(target.id) {
+                    match originals::remove(target, &dirs[0], &row.entry.slug) {
+                        Ok(step) => {
+                            applied.push(step);
+                            report.installations += 1;
+                        }
+                        Err(error) => report.errors.push(format!("{} · {error}", row.entry.name)),
+                    }
+                } else {
+                    desired.remove(target.id);
+                }
+                continue;
+            }
             if desired.contains(target.id) || row.external.iter().any(|id| id == target.id) {
                 continue;
             }
@@ -572,29 +763,34 @@ fn sync_all(root: &Path, targets: &[Target]) -> Result<Value> {
                 desired.insert(target.id);
             }
         }
-        if before == desired.len() {
+        if before == desired {
+            report.skills += usize::from(previous_count < report.installations);
             continue;
         }
         let result: Result<usize> = (|| {
-            if let Some(source) = &row.source {
+            if install && let Some(source) = &row.source {
                 publish(root, &row.entry, |staging| copy_package(source, staging))?;
             }
-            apply(root, targets, &row.entry, desired, |step| {
-                applied.push(step);
-                Ok(())
-            })
+            apply_with_protection(
+                root,
+                targets,
+                &row.entry,
+                desired,
+                Some(&row.locked),
+                |step| {
+                    applied.push(step);
+                    Ok(())
+                },
+            )
         })();
         match result {
-            Ok(count) if count > 0 => {
-                report.skills += 1;
-                report.installations += count;
-            }
-            Ok(_) => {}
+            Ok(count) => report.installations += count,
             Err(error) => report.errors.push(format!("{} · {error}", row.entry.name)),
         }
+        report.skills += usize::from(previous_count < report.installations);
     }
     if !applied.is_empty()
-        && let Err(error) = write_json(root, "undo.json", &applied)
+        && let Err(error) = history::append(root, targets, &applied)
     {
         rollback(root, targets, applied)?;
         return Err(error);
@@ -625,6 +821,16 @@ fn local_entries(target: &Target) -> Vec<(Entry, PathBuf)> {
         .map(|path| (path.clone(), 0))
         .collect();
     queue.extend(target.legacy.iter().map(|path| (path.clone(), 0)));
+    if target.id == "codex"
+        && let Some(legacy) = &target.legacy
+    {
+        // Codex's built-ins live one level below a hidden namespace. Other
+        // hidden folders remain excluded from discovery.
+        let system = legacy.join(".system");
+        if fs::symlink_metadata(&system).is_ok_and(|m| m.is_dir()) {
+            queue.push((system, 1));
+        }
+    }
     queue.push((target.root.clone(), 0));
     let mut visited = 0;
     while let Some((path, depth)) = queue.pop() {
@@ -668,9 +874,7 @@ fn local_entries(target: &Target) -> Vec<(Entry, PathBuf)> {
                         !item.file_name().to_string_lossy().starts_with('.')
                             && item.file_type().is_ok_and(|meta| {
                                 meta.is_dir()
-                                    || (target.id == "codex"
-                                        && meta.is_symlink()
-                                        && item.path().is_dir())
+                                    || (meta.is_symlink() && item.path().join("SKILL.md").is_file())
                             })
                     })
                     .map(|item| (item.path(), depth + 1)),
@@ -1249,17 +1453,7 @@ fn discover(root: &Path, input: &Request) -> Result<Vec<Entry>> {
 }
 
 fn blank_request() -> Request {
-    Request {
-        action: String::new(),
-        query: String::new(),
-        refresh: false,
-        repository: String::new(),
-        path: None,
-        revision: None,
-        slug: None,
-        local_source: None,
-        targets: Vec::new(),
-    }
+    Request::default()
 }
 
 fn search(term: &str) -> Result<Vec<Entry>> {
@@ -1377,7 +1571,7 @@ mod tests {
                 &targets,
                 &entry,
                 BTreeSet::from(["codex", "claude"]),
-                |step| save_undo(&root, step)
+                |step| history::append(&root, &targets, &[step])
             )
             .is_err()
         );
@@ -1387,7 +1581,7 @@ mod tests {
             "Existing user skill"
         );
         apply(&root, &targets, &entry, BTreeSet::from(["codex"]), |step| {
-            save_undo(&root, step)
+            history::append(&root, &targets, &[step])
         })?;
         assert!(managed(&codex, &entry.id));
         let legacy = targets[0].legacy.as_ref().unwrap().join("task");
@@ -1395,10 +1589,10 @@ mod tests {
         fs::rename(&codex, &legacy)?;
         fs::write(legacy.join("reference.md"), "User edit")?;
         apply(&root, &targets, &entry, BTreeSet::new(), |step| {
-            save_undo(&root, step)
+            history::append(&root, &targets, &[step])
         })?;
         assert!(!legacy.exists());
-        assert_eq!(undo(&root, &targets)?["canUndo"], false);
+        assert_eq!(history::undo(&root, &targets, None)?["canUndo"], true);
         assert_eq!(
             fs::read_to_string(legacy.join("reference.md"))?,
             "User edit"
@@ -1460,12 +1654,32 @@ mod tests {
             );
         }
         assert_eq!(sync_all(&root, &targets)?["syncReport"]["installations"], 0);
-        assert_eq!(undo(&root, &targets)?["canUndo"], false);
+        assert_eq!(history::undo(&root, &targets, None)?["canUndo"], false);
         for slug in ["first", "second"] {
             assert!(!targets[1].root.join(slug).exists());
             assert!(targets[0].root.join(slug).join("SKILL.md").exists());
         }
         Ok(())
+    }
+
+    #[cfg(unix)]
+    fn isolated_targets(home: &Path) -> [Target; 2] {
+        [
+            Target {
+                id: "claude",
+                name: "Claude",
+                root: home.join(".claude/skills"),
+                legacy: None,
+                extra_roots: vec![],
+            },
+            Target {
+                id: "codex",
+                name: "Codex",
+                root: home.join(".agents/skills"),
+                legacy: Some(home.join(".codex/skills")),
+                extra_roots: vec![],
+            },
+        ]
     }
 
     #[cfg(unix)]
@@ -1478,12 +1692,240 @@ mod tests {
             external.join("SKILL.md"),
             "---\nname: Example\ndescription: Local skill\n---\n",
         )?;
-        let targets = Target::all(home.path());
+        let targets = isolated_targets(home.path());
         let codex = targets.iter().find(|target| target.id == "codex").unwrap();
         fs::create_dir_all(&codex.root)?;
         std::os::unix::fs::symlink(external, codex.root.join("linked"))?;
+        let builtin = codex.legacy.as_ref().unwrap().join(".system/builtin");
+
+        fs::create_dir_all(&builtin)?;
+        fs::write(builtin.join("SKILL.md"), "Built in")?;
+        let state = home.path().join("state");
+        fs::create_dir(&state)?;
+        assert_eq!(
+            scan_inventory(&state, &targets)?["builtin"].locked,
+            ["codex"]
+        );
         let (entry, _) = local_source(&targets, "codex", Some("linked"))?;
         assert_eq!(entry.name, "Example");
+        Ok(())
+    }
+
+    #[test]
+    fn selected_skills_targets_history_and_rollback_are_independent() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let root = home.path().join("manager");
+        let tools: Vec<_> = [
+            ("claude", "Claude"),
+            ("codex", "Codex"),
+            ("gemini", "Gemini"),
+        ]
+        .into_iter()
+        .map(|(id, name)| Target {
+            id,
+            name,
+            root: home.path().join(id).join("skills"),
+            legacy: None,
+            extra_roots: vec![],
+        })
+        .collect();
+        for slug in ["one", "two", "untouched"] {
+            let dir = tools[0].root.join(slug);
+            fs::create_dir_all(&dir)?;
+            fs::write(dir.join("SKILL.md"), format!("---\nname: {slug}\n---\n"))?;
+        }
+        let request = |action: &str, names: &[&str], ids: &[&str]| Request {
+            action: action.into(),
+            slugs: names.iter().map(|s| s.to_string()).collect(),
+            targets: Some(ids.iter().map(|s| s.to_string()).collect()),
+            ..Request::default()
+        };
+        let first = bulk(
+            &root,
+            &tools,
+            &request("bulkInstall", &["one", "two"], &["codex"]),
+        )?;
+        assert_eq!(first["retentionHours"], 24);
+        assert_eq!(first["syncReport"]["installations"], 2);
+        assert!(!tools[1].root.join("untouched").exists());
+        assert!(!tools[2].root.exists());
+        let id = first["history"][0]["id"].as_str().unwrap();
+        bulk(
+            &root,
+            &tools,
+            &request("bulkInstall", &["one"], &["gemini"]),
+        )?;
+        let undone = history::undo(&root, &tools, Some(id))?;
+        assert!(tools[2].root.join("one/SKILL.md").is_file());
+        assert!(!tools[1].root.join("one").exists() && !tools[1].root.join("two").exists());
+        assert_eq!(undone["history"][0]["kind"], "rollback");
+        assert!(history::undo(&root, &tools, Some(id)).is_err());
+        let remove = bulk(
+            &root,
+            &tools,
+            &request("bulkUninstall", &["one"], &["gemini", "claude"]),
+        )?;
+        assert_eq!(remove["syncReport"]["installations"], 2);
+        assert_eq!(remove["syncReport"]["errors"], json!([]));
+        assert_eq!(remove["history"][0]["kind"], "uninstall");
+        assert!(!tools[0].root.join("one/SKILL.md").exists());
+        assert!(!tools[2].root.join("one").exists());
+        history::undo(&root, &tools, None)?;
+        assert!(tools[2].root.join("one/SKILL.md").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn standalone_user_skill_is_restored_verbatim_without_replacing_a_conflict() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let state = home.path().join("manager");
+        let tool = Target {
+            id: "claude",
+            name: "Claude",
+            root: home.path().join(".claude/skills"),
+            legacy: None,
+            extra_roots: vec![],
+        };
+        let dir = tool.root.join("demo");
+        fs::create_dir_all(dir.join("notes"))?;
+        fs::write(dir.join("SKILL.md"), "user-authored instructions")?;
+        fs::write(dir.join("notes/edits"), [0, 255, 42])?;
+        fs::write(dir.join(".hidden"), "custom setting")?;
+        let tools = [tool];
+        let req = Request {
+            action: "bulkUninstall".into(),
+            slugs: vec!["demo".into()],
+            targets: Some(vec!["claude".into()]),
+            ..Request::default()
+        };
+        let removed = bulk(&state, &tools, &req)?;
+        assert_eq!(removed["syncReport"]["installations"], 1);
+        assert!(!dir.exists());
+        let op = removed["history"][0]["id"].as_str().unwrap();
+        fs::create_dir(&dir)?;
+        fs::write(dir.join("SKILL.md"), "replacement")?;
+        assert!(history::undo(&state, &tools, Some(op)).is_err());
+        assert_eq!(fs::read_to_string(dir.join("SKILL.md"))?, "replacement");
+        fs::remove_file(dir.join("SKILL.md"))?;
+        fs::remove_dir(&dir)?;
+        let restored = history::undo(&state, &tools, Some(op))?;
+        assert_eq!(restored["installed"][0]["external"], json!(["claude"]));
+        assert_eq!(restored["installed"][0]["locked"], json!([]));
+        assert_eq!(
+            fs::read_to_string(dir.join("SKILL.md"))?,
+            "user-authored instructions"
+        );
+        assert_eq!(fs::read(dir.join("notes/edits"))?, [0, 255, 42]);
+        assert_eq!(fs::read_to_string(dir.join(".hidden"))?, "custom setting");
+        assert!(!dir.join(MARKER).exists());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shared_linked_in_use_and_third_party_installations_remain_protected() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let state = home.path().join("manager");
+        fs::create_dir(&state)?;
+        let tools = isolated_targets(home.path());
+        let claude = tools.iter().find(|t| t.id == "claude").unwrap();
+        let codex = tools.iter().find(|t| t.id == "codex").unwrap();
+        for slug in ["linked", "plugin", "busy"] {
+            let dir = claude.root.join(slug);
+            fs::create_dir_all(&dir)?;
+            fs::write(dir.join("SKILL.md"), slug)?;
+        }
+        fs::create_dir(claude.root.join("plugin/.git"))?;
+        fs::create_dir_all(&codex.root)?;
+        std::os::unix::fs::symlink(claude.root.join("linked"), codex.root.join("alias"))?;
+        let _held = File::open(claude.root.join("busy/SKILL.md"))?;
+        let removed = bulk(
+            &state,
+            &tools,
+            &Request {
+                action: "bulkUninstall".into(),
+                slugs: vec![
+                    "linked".into(),
+                    "plugin".into(),
+                    "busy".into(),
+                    "alias".into(),
+                ],
+                targets: Some(vec!["claude".into(), "codex".into()]),
+                ..Request::default()
+            },
+        )?;
+        assert_eq!(removed["syncReport"]["installations"], 0);
+        assert_eq!(removed["syncReport"]["errors"].as_array().unwrap().len(), 4);
+        assert!(claude.root.join("linked/SKILL.md").is_file());
+        assert!(codex.root.join("alias").is_symlink());
+        Ok(())
+    }
+
+    #[test]
+    fn history_retention_prunes_expired_operations_from_disk() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let old = chrono::Utc::now() - chrono::TimeDelta::hours(30);
+        write_json(
+            root.path(),
+            "operations.json",
+            &json!({"retentionHours":168,"history":[{
+            "id":"previous","timestamp":old,"kind":"install","changes":[{"slug":"test","target":"codex","installed":true}],"canUndo":true}]}),
+        )?;
+        assert_eq!(
+            history::summary(root.path(), &[])?["history"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        history::retention(root.path(), &[], 720)?;
+        assert_eq!(history::summary(root.path(), &[])?["retentionHours"], 720);
+        assert!(history::retention(root.path(), &[], 23).is_err());
+        history::retention(root.path(), &[], 24)?;
+        assert_eq!(
+            read_json::<Value>(&root.path().join("operations.json"))?.unwrap()["history"],
+            json!([])
+        );
+        assert!(history::undo(root.path(), &[], Some("previous")).is_err());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_skill_is_protected_until_its_files_close() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let root = home.path().join("manager");
+        let tools: Vec<_> = [("claude", "Claude"), ("codex", "Codex")]
+            .into_iter()
+            .map(|(id, name)| Target {
+                id,
+                name,
+                root: home.path().join(id).join("skills"),
+                legacy: None,
+                extra_roots: vec![],
+            })
+            .collect();
+        let external = tools[0].root.join("busy");
+        fs::create_dir_all(&external)?;
+        fs::write(external.join("SKILL.md"), "busy")?;
+        sync_all(&root, &tools)?;
+        let held = File::open(tools[1].root.join("busy/SKILL.md"))?;
+        let req = Request {
+            action: "bulkUninstall".into(),
+            slugs: vec!["busy".into()],
+            targets: Some(vec!["codex".into()]),
+            ..Request::default()
+        };
+        let pending = bulk(&root, &tools, &req)?;
+        assert_eq!(pending["syncReport"]["installations"], 0);
+        assert!(
+            pending["installed"][0]["locked"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("codex"))
+        );
+        drop(held);
+        assert_eq!(bulk(&root, &tools, &req)?["syncReport"]["installations"], 1);
         Ok(())
     }
 

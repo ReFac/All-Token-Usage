@@ -162,7 +162,7 @@ function toolbar(view, title, subtitle) {
   if (selected && !cli.some(row => row[0] === selected)) cli.push([selected, providerName(selected)]);
   const header = e('header', {class: 'an-heading'},
     e('div', {}, e('h1', {}, title), subtitle && e('p', {class:'muted'}, subtitle)));
-  const periodOptions = [['all',l('All time','全部时间')], ['today',l('Today','今天')], ['week',l('7 days','7 天')], ['month',l('30 days','30 天')],['custom',l('Custom range','自定义范围')]];
+  const periodOptions = [['all',l('All time','全部时间')], ['today',l('Today','今天')], ['last24h',l('Last 24 hours','最近 24 小时')], ['week',l('7 days','7 天')], ['month',l('30 days','30 天')],['custom',l('Custom range','自定义范围')]];
   const changeFilters = filters => update({filters,ui:{conversationOffset:0}});
   const dates = e('form', {class:'an-range', hidden: current !== 'custom',
     onsubmit: (event) => {
@@ -244,13 +244,13 @@ function bucketTitle(view, bucket, hourly = false) {
 function activityPanel(view) {
   const {l, filters, data} = view;
   const period = filters.period || 'all';
-  const hourly = period === 'today' && (data.hourly || []).length > 0;
+  const hourly = ['today','last24h'].includes(period) && (data.hourly || []).length > 0;
   const rows = (hourly ? data.hourly : data.activity || []).filter(row => row.date);
   if (!rows.length) return panel(view.section.dailyActivity,empty(view));
   const mode = hourly ? 'hours' : rows.length <= 7 ? 'week' : rows.length <= 31 ? 'month' : 'calendar';
   const heatmap = e('div',{class:'an-heatmap '+mode,role:'group','aria-label':view.section.dailyActivity});
   const months = e('div',{class:'an-months','aria-hidden':'true'});
-  const hourFormat = hourly ? new Intl.DateTimeFormat(view.loc,{hour:'numeric'}) : null;
+  const hourFormat = hourly ? new Intl.DateTimeFormat(view.loc, period === 'last24h' ? {hour:'2-digit',minute:'2-digit'} : {hour:'numeric'}) : null;
   let previousStops;
   const first = dateStamp(rows[0].date).getDay();
   const fullWeeks = Math.ceil((rows.length + first) / 7);
@@ -316,7 +316,8 @@ function activityPanel(view) {
 }
 
 function dayDetails(view,row,hourly) {
-  const day = localDay(row.date);
+  const start = hourly ? dateStamp(row.date) : dateStamp(localDay(row.date));
+  const end = hourly ? new Date(start.getTime() + 3_600_000) : dateStamp(offsetDay(localDay(row.date), 1));
   const dialog = e('dialog',{class:'an-dialog'});
   const {l} = view;
   const close = () => dialog.close();
@@ -327,7 +328,7 @@ function dayDetails(view,row,hourly) {
         e('strong',{},view.value(row[key]))))),
     button(l('View conversations','查看对话'),() => {
       close();
-      view.update({filters:{period:'custom',from:day,until:offsetDay(day,1)}});
+      view.update({filters:{period:'custom',from:start.toISOString(),until:end.toISOString()}});
       view.choosePage('conversations');
     }));
   document.body.append(dialog);
@@ -336,13 +337,14 @@ function dayDetails(view,row,hourly) {
 
 function chartPanel(view) {
   const {data,ui,l,state} = view;
-  const hourly = ui.timeGrouping === 'hour' && (data.hourly || []).length > 0;
-  const rows = (hourly ? data.hourly : data.daily || []).filter(row => row.date);
+  const lockHourly = ['today','last24h'].includes(view.filters.period);
+  const hourly = lockHourly || ui.timeGrouping === 'hour';
+  const rows = ((hourly ? data.hourly : data.daily) || []).filter(row => row.date);
   const visible = Array.isArray(ui.series) ? ui.series : Object.keys(chartSeries);
   const grouping = e('div',{class:'segmented an-grouping'},[
     ['day',l('Day','天')],['hour',l('Hour','小时')],
-  ].map(([unit,title]) => button(title,() => view.update({ui:{timeGrouping:unit}}),hourly === (unit==='hour') ? 'active' : '', {
-    'aria-pressed': String(hourly === (unit==='hour')), disabled:unit==='hour' && !data.hourly?.length,
+  ].map(([unit,title]) => button(title,() => { if (!lockHourly) view.update({ui:{timeGrouping:unit}}); },hourly === (unit==='hour') ? 'active' : '', {
+    'aria-pressed': String(hourly === (unit==='hour')), disabled:lockHourly && unit==='day',
   })));
   const keys = e('div',{class:'an-legend'},Object.entries(chartSeries).map(([id,[en,zh,color]]) =>
     button([e('i',{style:{background:color}}),l(en,zh)],() => {
@@ -890,24 +892,58 @@ function liveOutputPanel(view) {
   const target = e('div',{class:'stack'});
   const value = new Intl.NumberFormat(view.loc, {maximumFractionDigits:2});
   const rate = count => value.format(count) + l(' tokens/s',' Token/秒');
+  const expanded = view.state.expandedSpeedFamilies ??= new Set();
+  function familyRow(family) {
+    const id = JSON.stringify([family.origin, family.provider, family.conversationID]);
+    const models = family.models.length > 1 ? l('Multiple models','多个模型') : family.models[0];
+    const label = [
+      providerMark(family.provider, {monochrome: view.settings.logoStyle === 'monochrome'}),
+      e('span',{class:'an-speed-name'},
+        e('strong',{},family.title || l('Untitled conversation','未命名对话')),
+        e('small',{class:'muted',title:family.models.join(' · ')},[view.providerName(family.provider),models,family.origin].filter(Boolean).join(' · '))),
+      e('span',{class:'mono'},rate(family.tokensPerSecond))
+    ];
+    const hasChildren = family.members.some(member => member.conversationID !== family.conversationID);
+    if (!hasChildren) return e('div',{class:'an-speed-family-row'},e('span',{'aria-hidden':'true'}),label);
+    const children = e('div',{class:'an-speed-children'});
+    const chevron = e('span',{'aria-hidden':'true',class:'an-speed-chevron'});
+    const header = button([chevron,...label], () => {
+      if (expanded.has(id)) expanded.delete(id);
+      else expanded.add(id);
+      renderChildren();
+    }, 'an-speed-family-row an-speed-toggle', {'data-speed-family':id});
+    function renderChildren() {
+      const open = expanded.has(id);
+      header.setAttribute('aria-expanded', String(open));
+      children.hidden = !open;
+      chevron.textContent = open ? '⌄' : '›';
+      children.replaceChildren(...(open ? family.members.map(member => e('div',{class:'an-speed-member'},
+        e('span',{class:'an-speed-name'},
+          e('span',{},member.conversationID === family.conversationID ? l('Main conversation only','主对话自身')
+            : member.title || l('Untitled subconversation','未命名子对话')),
+          member.models.length > 0 && e('small',{class:'muted'},member.models.join(' · '))),
+        e('span',{class:'mono'},rate(member.tokensPerSecond)))) : []));
+    }
+    renderChildren();
+    return e('div',{},header,children);
+  }
   observeLiveOutput({...view,filters:{...view.filters,origin}}, reading => {
-    if (!reading.result?.sessions.length) {
+    if (!reading.result?.families.length) {
       target.replaceChildren(e('p', {class:'muted'}, reading.error
         ? l('Could not read recent CLI usage.','无法读取近期 CLI 用量。')
         : l('Waiting for a CLI to report output…','等待 CLI 报告输出…')));
       return;
     }
-    const {windowSeconds: seconds, sessions} = reading.result;
-    const total = sessions.reduce((sum, row) => sum + row.output, 0);
+    const {windowSeconds: seconds, tokensPerSecond, families} = reading.result;
+    const focused = document.activeElement?.dataset.speedFamily;
+    const active = new Set(families.map(family => JSON.stringify([family.origin, family.provider, family.conversationID])));
+    for (const id of expanded) if (!active.has(id)) expanded.delete(id);
     target.replaceChildren(
-      e('div',{class:'row'},e('strong',{class:'mono'},rate(total / seconds)),
+      e('div',{class:'row'},e('strong',{class:'mono'},rate(tokensPerSecond)),
         e('small',{class:'muted'},l(`Average over the last ${seconds} s`,`近 ${seconds} 秒平均`))),
-      ...sessions.slice(0,12).map(row => e('div',{class:'row'},
-        providerMark(row.provider, {monochrome: view.settings.logoStyle === 'monochrome'}),
-        e('div',{class:'stack'},
-          e('strong',{},[view.providerName(row.provider),row.model].filter(Boolean).join(' · ')),
-          e('small',{class:'muted'},[row.title || l('Untitled conversation', '未命名对话'),row.origin].filter(Boolean).join(' · '))),
-        e('span',{class:'mono'},rate(row.output / seconds)))));
+      ...families.map(familyRow));
+    if (focused) Array.from(target.querySelectorAll('[data-speed-family]'))
+      .find(header => header.dataset.speedFamily === focused)?.focus({preventScroll:true});
   }, origin !== 'local');
   return panel(l('Live CLI output','CLI 实时输出'), scope, e('p',{class:'muted'},
     l('All devices includes configured SSH hosts. Some CLIs report tokens at the end of a turn.',

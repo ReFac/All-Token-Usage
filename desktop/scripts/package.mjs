@@ -1,6 +1,6 @@
 import builder from 'electron-builder'
 import { execFileSync } from 'node:child_process'
-import { copyFileSync, mkdirSync, readFileSync } from 'node:fs'
+import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -15,8 +15,21 @@ const target = join(terminal, 'target')
 execFileSync(process.env.CARGO || 'cargo', [
   'build', '--release', '--locked', '--manifest-path', join(terminal, 'Cargo.toml'), '--target-dir', target
 ], { stdio: 'inherit' })
+// This directory contains only packaging output. Rebuild it to exclude old bridge
+// executables or workers left by a previous platform build.
+rmSync(collector, { recursive: true, force: true })
 mkdirSync(collector, { recursive: true })
 copyFileSync(join(target, 'release', name), join(collector, name))
+if (process.env.TERMINAL_SERVER_BIN_DIR) {
+  for (const platform of ['macos-arm64', 'linux-arm64', 'linux-x64', 'windows-arm64', 'windows-x64']) {
+    const worker = platform.startsWith('windows-') ? 'token-usage.exe' : 'token-usage'
+    const source = join(process.env.TERMINAL_SERVER_BIN_DIR, platform, worker)
+    if (!existsSync(source)) continue
+    const folder = join(collector, 'bin', platform)
+    mkdirSync(folder, { recursive: true })
+    copyFileSync(source, join(folder, worker))
+  }
+}
 const version = execFileSync(join(collector, name), ['--version'], { encoding: 'utf8' }).trim()
 const packageVersion = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version
 if (version !== 'token-usage ' + packageVersion) {

@@ -45,6 +45,17 @@ struct UsageTimelineProvider<Options: WidgetOptions>: AppIntentTimelineProvider 
             }
             return Timeline(entries: [value], policy: .after(next))
         }
+        if value.period == .last24h {
+            // Shift the range even if the app publishes no new events. WidgetKit can render
+            // the next hour of entries without repeatedly launching the extension.
+            let step: TimeInterval = 15 * 60
+            let entries = (0..<4).map { index in
+                var entry = value
+                entry.date = value.date.addingTimeInterval(Double(index) * step)
+                return entry
+            }
+            return Timeline(entries: entries, policy: .after(value.date.addingTimeInterval(4 * step)))
+        }
         let nextDay = Calendar.current.nextDate(after: value.date, matching: DateComponents(hour: 0), matchingPolicy: .nextTime)
         var nextRefresh = nextDay ?? value.date.addingTimeInterval(3_600)
         if Options.self == QuotaConfiguration.self {
@@ -184,7 +195,7 @@ enum WidgetLayout: String {
         }
     }
 
-    func deepLink(provider: String?, host: WidgetHostEntity) -> URL? {
+    func deepLink(provider: String?, host: WidgetHostEntity, period: WidgetPeriod) -> URL? {
         var components = URLComponents()
         components.scheme = "clis-token-usage"
         components.host = switch self {
@@ -193,6 +204,9 @@ enum WidgetLayout: String {
         default: "dashboard"
         }
         var items = [URLQueryItem(name: "host", value: host.id)]
+        if components.host == "dashboard", period != .halfYear {
+            items.append(URLQueryItem(name: "period", value: period.rawValue))
+        }
         if let provider { items.append(URLQueryItem(name: "provider", value: provider)) }
         components.queryItems = items
         return components.url

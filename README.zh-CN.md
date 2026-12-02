@@ -29,7 +29,7 @@
 | **Windows 桌面版** | Windows x64（Intel 或 AMD） | [下载 EXE](https://github.com/ReFac/All-Token-Usage/releases/latest/download/All-Token-Usage-windows-x64.exe) | [Windows 安装说明](desktop/README.zh-CN.md#安装) |
 | **Ubuntu 桌面版** | Ubuntu 24.04+ x64（Intel 或 AMD） | [下载 DEB](https://github.com/ReFac/All-Token-Usage/releases/latest/download/All-Token-Usage-ubuntu-x64.deb) · [AppImage](https://github.com/ReFac/All-Token-Usage/releases/latest/download/All-Token-Usage-ubuntu-x64.AppImage) | [Ubuntu 安装说明](desktop/README.zh-CN.md#安装) |
 | **macOS 原生终端版** | macOS 26+，Apple Silicon | [下载 Mac CLI](https://github.com/ReFac/All-Token-Usage/releases/latest/download/All-Token-Usage-terminal-macOS-arm64.zip) | [终端安装步骤](#macos-原生终端版) |
-| **便携终端与 SSH 版** | Linux 或 Windows，x64 或 ARM64，需 Python 3.9+ | [下载便携终端版](https://github.com/ReFac/All-Token-Usage/releases/latest/download/All-Token-Usage-server.zip) | [便携版安装说明](remote/README.md) |
+| **便携终端与 SSH 版** | Linux 或 Windows，x64 或 ARM64 | [下载便携终端版](https://github.com/ReFac/All-Token-Usage/releases/latest/download/All-Token-Usage-server.zip) | [便携版安装说明](remote/README.md) |
 
 如需 Windows 或 Ubuntu ARM64 桌面版，可参照[本地构建说明](desktop/README.zh-CN.md#本地构建)。
 
@@ -55,9 +55,11 @@ ditto ./RemoteAgent ~/.local/bin/RemoteAgent
 ~/.local/bin/token-usage help
 ```
 
+如果压缩包内有 `bin` 目录，将 `TOKEN_USAGE_REMOTE_BIN_DIR` 设为该目录的绝对路径，即可离线部署随包提供的 SSH 采集器。
+
 ### 便携终端与 SSH 版
 
-在 Linux 或 Windows 上，从 Release 下载 `All-Token-Usage-server.zip`。安装脚本会根据本机平台和架构选择 Rust 终端程序。独立采集器需要 Python 3.9 及以上版本。读取 Codex 压缩归档需 Python 3.14 或 `zstd` 命令。
+在 Linux 或 Windows 上，从 Release 下载 `All-Token-Usage-server.zip`。安装脚本会根据本机平台和架构选择 Rust 终端程序。同一 Rust 程序负责采集用量和读取 Codex 压缩归档。
 
 - **Linux**：运行 `./install.sh`
 - **Windows（PowerShell）**：运行 `.\install.ps1`
@@ -91,7 +93,7 @@ token-usage speed --cached --days 7
 - 📊 **多维图表与子代理归因** —— 支持按天 / 按小时柱状图（可单独开关输入、输出、缓存、推理系列）、3–12 个月活动日历、项目全历史对话，并在主对话下归集产生用量的子代理与协调器
 - 📐 **可自定义概览布局** —— 总体概览与单个 CLI 页面均支持自定义显示、隐藏、模块排序与栏数间距
 - 📈 **实时账户配额与编程套餐** —— 追踪 **12 家配额提供商** 的限额与重置时间，支持优先展示 5 小时或长周期窗口、逐 CLI 独立轮询间隔（0.25–1,440 分钟）、多套账号配置切换（`account run`）及 Codex 重置卡兑换
-- 💰 **官方 API 美元成本引擎** —— 自动从 OpenAI、Anthropic、xAI、Google Gemini、Grok Build、Z.ai、MiniMax、Moonshot AI 8 家官方定价页拉取标准费率（支持输入阶梯价与缓存读写费率），并保留离线兜底缓存
+- 💰 **官方 API 美元成本引擎** —— 自动从 OpenAI、Anthropic、xAI、Google Gemini、Grok Build、Z.ai、MiniMax、Moonshot AI、DeepSeek、Xiaomi MiMo、Muse 的 11 个定价来源拉取标准费率（支持输入阶梯价与缓存读写费率），并保留离线兜底缓存
 - 🌐 **SSH 远程主机多机聚合** —— 读取本机 OpenSSH 配置（含 `Include` 文件）自动发现主机、一键部署便携采集器，支持按单机或去重合并后的 **全部主机** 视图查看用量、配额与检测频率
 - 🔄 **标准 JSON / JSONL 导入导出与捕获** —— 支持通过 `token-usage capture cursor` 捕获旧版 Cursor CLI 结构化输出、导入 Grok Build / OTLP 报告，以及标准 JSON / JSONL 导入导出
 - 🔒 **本地优先与隐私保护** —— 只读解析本地日志与数据库，绝不修改工具原始日志，也不保存或上传提示词、回复正文与代码；凭据隔离存放且不随导出或 SSH 传输外泄
@@ -132,18 +134,18 @@ token-usage speed --cached --days 7
 
 ```mermaid
 flowchart LR
-    A["51 项本地 AI 工具与套餐<br/>会话日志 · SQLite · 本地遥测"] -->|只读扫描<br/>可选 Hook 唤醒| B["本地采集器<br/>原生 Swift / 便携 Python"]
+    A["51 项本地 AI 工具与套餐<br/>会话日志 · SQLite · 本地遥测"] -->|只读扫描<br/>可选 Hook 唤醒| B["本地采集器<br/>跨平台 Rust 后端"]
     R["远程 SSH 主机<br/>读取 OpenSSH 配置发现"] -->|SSH 采集器| B
-    P["8 家官方定价页<br/>本地缓存 USD 费率"] --> B
+    P["11 个定价来源<br/>本地缓存 USD 费率"] --> B
     B --> C[("共享本地存储<br/>历史用量 · 设置 · 价格")]
     C --> D["macOS 桌面端与菜单栏<br/>6 款 WidgetKit 小组件"]
     C --> E["Windows & Ubuntu<br/>Electron 桌面端"]
     C --> F["终端命令<br/>token-usage"]
 ```
 
-1. **本机与 SSH 采集**：macOS 原生采集器与便携 Python 运行时以只读方式解析会话日志、SQLite 与遥测文件，不改动源工具数据。
+1. **本机与 SSH 采集**：各平台共用的 Rust 采集器以只读方式解析会话日志、SQLite 与遥测文件，不改动源工具数据。
 2. **Token 与缓存口径**：**输入**包含普通输入、缓存命中与缓存写入；**缓存未命中** = `输入 − 缓存命中`；**缓存 Token** 合并已报告的缓存读取与写入；**缓存命中率** = 同时报告输入与命中计数的请求之 `sum(缓存命中) / sum(输入)`。短横线 `—` 表示缺少该字段，`+` 表示汇总中包含不完整遥测的记录。
-3. **USD 估算成本**：按 OpenAI、Anthropic、xAI、Google Gemini、Grok Build、Z.ai、MiniMax、Moonshot AI 官方标准每百万 Token 美元定价（含输入阶梯价与缓存读写价）计算；若定价页暂时不可用则保留上次成功获取的费率。估算不含订阅月费、税费、工具费及缺少价格输入的用量。
+3. **USD 估算成本**：按 OpenAI、Anthropic、xAI、Google Gemini、Grok Build、Z.ai、MiniMax、Moonshot AI、DeepSeek、Xiaomi MiMo、Muse 官方标准每百万 Token 美元定价（含输入阶梯价与缓存读写价）计算；若定价页暂时不可用则保留上次成功获取的费率。估算不含订阅月费、税费、工具费及缺少价格输入的用量。
 4. **多端共享数据**：桌面端、菜单栏、小组件与终端共用同一份本地存储（macOS 位于 `~/Library/Application Support/CLI Token Usage`，Windows 位于 `%LOCALAPPDATA%\CLI Token Usage`）。
 
 ---
@@ -169,7 +171,9 @@ flowchart LR
 
 <br/>
 
-- **日 / 时用量图表**：默认按天汇总（「全部时间」下展示最近 30 天），切换为 **小时** 或点击活动日历任意日期即可查看逐小时分布。输入、输出、缓存与推理图例均可独立开关。
+- **时间范围**　「今天」从本地零点开始，「最近 24 小时」从当前时刻向前滚动，可在主程序、菜单栏和用量小组件中选择。两个时段都按小时绘图，离开后恢复此前选择的「天」或「小时」。「全部时间」下的图表展示最近 30 天。输入、输出、缓存和推理可独立开关。
+- **实时输出速度**　主对话显示自身和子对话合计的每秒输出 Token 数。展开主对话可查看各自的速度。
+- **小应用 → Skill 管理**　选择本机或 SSH 主机，勾选所需 Skill，再选择要安装或卸载的 CLI。右下角对勾表示已安装，左上角锁表示该安装受保护。在「操作记录」中可撤回该主机的一次操作。在 Skill 设置里可以把日志保留期从默认的 24 小时改为 7 天或 30 天。
 - **对话树与子代理归因**：点击项目可打开该主机上该项目的跨日期完整对话历史。每组对话以根会话展示一次，并归集产生正数 Token 的子代理（若仅子代理产生用量，仍保留协调器主标题）。
 - **模型列表与排序**：在 **模型 → 列** 自选指标列（`name`、`input`、`cacheHitRate`、`cost` 等），通过 **时段 → 自定义** 指定精确起止时间，连续点击列标题可循环切换降序、升序与默认顺序。
 - **自定义布局与图标样式**：打开 **自定义布局** 可分别为总体概览和单 CLI 页面编排模块与栏数；在 **设置 → 外观** 可切换官方标志原色或单色样式（`token-usage settings logo-style official|monochrome`）。
@@ -284,11 +288,9 @@ swift test
 
 构建产物、更新清单 `update.json` 与 `SHA256SUMS.txt` 会生成在 `dist/`。如需生成可分发的 Ed25519 签名包或配合 Apple Developer ID 公证，请运行 `RELEASE_REQUIRE_SIGNATURE=1 ./Scripts/package.sh`（详见 [docs/release-signing.md](docs/release-signing.md)）。
 
-### Windows 与 Ubuntu 桌面端（Node.js 22.12+，Python 3.14）
+### Windows 与 Ubuntu 桌面端（Node.js 22.12+、Rust 稳定版）
 
 ```sh
-python -m pip install pyinstaller==6.22.3
-python desktop/scripts/freeze.py
 cd desktop
 npm ci
 npm run dist
@@ -354,7 +356,7 @@ python3 Tests/desktop_bridge_smoke.py
 
 <br/>
 
-- **SSH 主机**：请先确认能通过系统常规 `ssh <host>` 正常登录并建立主机信任。目标主机需要 Python 3.9+（读取 Codex 压缩归档需要 Python 3.14 或 `zstd`）、对 CLI 日志的读取权限，且非交互式 SSH `PATH` 中包含启动器目录。详见 [remote/README.md](remote/README.md)。
+- **SSH 主机**：请先确认能通过系统常规 `ssh <host>` 正常登录并建立主机信任。SSH 用户需有权读取 CLI 日志。客户端可自动部署经过校验的对应平台采集器，也可使用非交互式 SSH `PATH` 中已安装的采集器。详见 [remote/README.md](remote/README.md)。
 - **Windows WSL**：配置 `TOKEN_USAGE_WSL_DISTRO`、`TOKEN_USAGE_WSL_USER` 或 `TOKEN_USAGE_WSL_HOME` 以发现运行中的 WSL 发行版工具。若 Windows 无法通过 `\\wsl$` 读取活跃的 SQLite 数据库，请在 WSL 内部直接运行便携终端版。详见 [docs/source-integrations.md](docs/source-integrations.md)。
 
 </details>

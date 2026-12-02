@@ -99,8 +99,7 @@ def check_desktop(binary, root):
         widths = resized["result"]["dashboardOptions"]
         assert widths["overall"]["sectionWidths"] == {"usageSummary": "half"}
         assert widths["provider"]["sectionWidths"] == {"usageSummary": "full"}
-        if path == env["TOKEN_USAGE_DESKTOP_ADAPTER"]:
-            assert snapshot["result"]["settings"]["menuBarOptions"]["textLayout"] == "double"
+        assert snapshot["result"]["settings"]["menuBarOptions"]["textLayout"] == "double"
 
 
 if __name__ == "__main__":

@@ -28,7 +28,7 @@ Download the latest release for your platform.
 | **Windows Desktop** | Windows x64 (Intel or AMD) | [Download EXE](https://github.com/ReFac/All-Token-Usage/releases/latest/download/All-Token-Usage-windows-x64.exe) | [Windows guide](desktop/README.md#install) |
 | **Ubuntu Desktop** | Ubuntu 24.04+ x64 (Intel or AMD) | [Download DEB](https://github.com/ReFac/All-Token-Usage/releases/latest/download/All-Token-Usage-ubuntu-x64.deb) · [AppImage](https://github.com/ReFac/All-Token-Usage/releases/latest/download/All-Token-Usage-ubuntu-x64.AppImage) | [Ubuntu guide](desktop/README.md#install) |
 | **macOS Native Terminal** | macOS 26+ on Apple silicon | [Download Mac CLI](https://github.com/ReFac/All-Token-Usage/releases/latest/download/All-Token-Usage-terminal-macOS-arm64.zip) | [Terminal guide](#macos-native-terminal) |
-| **Portable Terminal & SSH** | Linux or Windows, x64 or ARM64, Python 3.9+ | [Download portable CLI](https://github.com/ReFac/All-Token-Usage/releases/latest/download/All-Token-Usage-server.zip) | [Portable guide](remote/README.md) |
+| **Portable Terminal & SSH** | Linux or Windows, x64 or ARM64 | [Download portable CLI](https://github.com/ReFac/All-Token-Usage/releases/latest/download/All-Token-Usage-server.zip) | [Portable guide](remote/README.md) |
 
 For a Windows or Ubuntu ARM64 desktop build, see the [native build instructions](desktop/README.md#build).
 
@@ -54,9 +54,11 @@ ditto ./RemoteAgent ~/.local/bin/RemoteAgent
 ~/.local/bin/token-usage help
 ```
 
+If the archive includes a `bin` directory, set `TOKEN_USAGE_REMOTE_BIN_DIR` to its absolute path to use the bundled SSH workers offline.
+
 ### Portable Terminal & SSH
 
-On Linux or Windows, download `All-Token-Usage-server.zip` from Releases. The installer selects the Rust binary for your platform and architecture. Standalone collectors use Python 3.9 or later. Reading Codex Zstandard archives requires Python 3.14 or the `zstd` command.
+On Linux or Windows, download `All-Token-Usage-server.zip` from Releases. The installer selects the Rust binary for your platform and architecture. The same Rust executable collects usage and reads compressed Codex archives.
 
 - **Linux**: run `./install.sh`
 - **Windows (PowerShell)**: run `.\install.ps1`
@@ -90,7 +92,7 @@ Save the current host, date range, CLI and project under **Workspaces** in the d
 - 📊 **Interactive charts & conversation tree** — daily/hourly token charts (toggle Input, Output, Cache, Reasoning), 3–12 month activity calendar, project history, and root conversations with nested subagent/coordinator attribution
 - 📐 **Customizable overview layout** — show, hide, reorder sections, and adjust column layout & spacing separately for the All-CLI overview and individual CLI views
 - 📈 **Real-time account quotas & coding plans** — tracks quota windows and reset times across **12 quota providers**, with 5-hour vs. other window prioritization, per-CLI polling intervals (0.25–1,440 min), named account profiles (`account run`), and Codex banked reset redemption
-- 💰 **Official USD cost engine** — pulls standard per-million-token rates from 8 official vendor pricing pages (OpenAI, Anthropic, xAI, Google Gemini, Grok Build, Z.ai, MiniMax, Moonshot AI) with cached fallback, tiered input pricing, and cache read/write rates
+- 💰 **Official USD cost engine** — pulls standard per-million-token rates from 11 pricing sources (OpenAI, Anthropic, xAI, Google Gemini, Grok Build, Z.ai, MiniMax, Moonshot AI, DeepSeek, Xiaomi MiMo, and Muse) with cached fallback, tiered input pricing, and cache read/write rates
 - 🌐 **Remote SSH multi-host tracking** — discover aliases from OpenSSH config (including `Include` files), deploy the portable collector over SSH, and view per-host or unified **All hosts** reports with deduplicated account identities
 - 🔄 **Canonical JSON / JSONL & capture** — pipe legacy Cursor CLI `stream-json` via `token-usage capture cursor`, import Grok Build and OTLP telemetry, and import/export canonical usage records
 - 🔒 **Local-first & privacy-focused** — reads local CLI files without modifying them; never collects or uploads prompts, completions, or code; keeps credentials out of usage exports and SSH transfers
@@ -131,18 +133,18 @@ Enable the full catalog in **Sources** or run `token-usage sources --all` to ins
 
 ```mermaid
 flowchart LR
-    A["51 Local AI Tools & Plans<br/>Session Logs · SQLite · Telemetry"] -->|read-only scan<br/>optional hooks| B["Local Collector<br/>Native Swift / Portable Python"]
+    A["51 Local AI Tools & Plans<br/>Session Logs · SQLite · Telemetry"] -->|read-only scan<br/>optional hooks| B["Local Collector<br/>Shared Rust backend"]
     R["Remote SSH Hosts<br/>OpenSSH Config Discovery"] -->|SSH worker| B
-    P["8 Official Pricing Pages<br/>Cached USD Rates"] --> B
+    P["11 Pricing Sources<br/>Cached USD Rates"] --> B
     B --> C[("Shared Local Store<br/>History · Settings · Prices")]
     C --> D["macOS Desktop & Menu Bar<br/>6 WidgetKit Widgets"]
     C --> E["Windows & Ubuntu<br/>Electron Desktop App"]
     C --> F["Terminal CLI<br/>token-usage"]
 ```
 
-1. **Local & SSH collection** — Rust parses Codex, Claude Code, and Kimi transcripts and merges normalized usage into the shared store. The existing macOS and portable adapters cover other sources, quota, and remote collection.
+1. **Local & SSH collection** — The Rust worker reads session logs, SQLite databases and local telemetry. Desktop and Terminal use the same worker for local collection, account quotas and SSH hosts.
 2. **Token & cache accounting** — **Input** includes ordinary input, cache hits, and cache writes; **Cache miss** = `input − cache hits`; **Cache tokens** combines reported cache reads and writes; **Cache hit rate** = `sum(cache hits) / sum(inputs)` across requests reporting both counts. A dash (`—`) means unavailable, and `+` marks an aggregate with incomplete telemetry.
-3. **USD cost estimation** — Estimates apply official standard USD per-million-token rates (with input tiers and cache read/write rates) for OpenAI, Anthropic, xAI, Google Gemini, Grok Build, Z.ai, MiniMax, and Moonshot AI, retaining prior successful rates if a pricing page is temporarily unreachable. Subscription fees, taxes, tool fees, and unpriced tokens are excluded.
+3. **USD cost estimation** — Estimates apply official standard USD per-million-token rates (with input tiers and cache read/write rates) for OpenAI, Anthropic, xAI, Google Gemini, Grok Build, Z.ai, MiniMax, Moonshot AI, DeepSeek, Xiaomi MiMo, and Muse, retaining prior successful rates if a pricing page is temporarily unreachable. Subscription fees, taxes, tool fees, and unpriced tokens are excluded.
 4. **Unified surfaces** — Desktop apps, menu bar, widgets, and Terminal CLI all read and write the same shared store (`~/Library/Application Support/CLI Token Usage` on macOS; `%LOCALAPPDATA%\CLI Token Usage` on Windows).
 
 ---
@@ -167,7 +169,9 @@ flowchart LR
 
 <br/>
 
-- **Daily & hourly charts**: Overview defaults to daily totals (last 30 days under All Time); switch to **Hour** or click any date on the activity calendar to inspect hourly activity. Toggle Input, Output, Cache, and Reasoning series individually.
+- **Time ranges.** Today starts at local midnight. Last 24 hours counts back from the current time and is available in the dashboard, menu bar and usage widgets. Both ranges show hourly bars. Switching back restores your previous Day or Hour choice. Under All Time the chart shows the latest 30 days. Input, Output, Cache and Reasoning can be toggled individually.
+- **Live output speed.** Each conversation shows its own output plus its subagents' output in tokens per second. Expand the conversation to see individual rates.
+- **Mini Apps → Skills Manager.** Choose a local or SSH host, select skills, then select the CLI tools to install to or uninstall from. An installed tool has a checkmark at the lower right. A lock at the upper left marks a protected installation. Open History to undo a specific operation on that host. Settings offers retention periods of 24 hours (default), 7 days and 30 days.
 - **Conversation & subagent tree**: Select a project to open its full conversation history on that host across all dates. Each root conversation appears once and nests agents with positive token usage (keeping coordinator titles when only child agents logged tokens).
 - **Models table**: Choose displayed columns in **Models → Columns** (`name`, `input`, `cacheHitRate`, `cost`, etc.), set custom date ranges via **Period → Custom**, and click any header three times to cycle descending → ascending → default order.
 - **Custom layouts & branding**: Toggle **Customize layout** to reorder or hide sections separately for All-CLI and single-CLI views; switch provider logos between original color and monochrome in **Settings → Appearance** (`token-usage settings logo-style official|monochrome`).
@@ -282,11 +286,9 @@ swift test
 
 Release archives, `update.json`, and `SHA256SUMS.txt` are written to `dist/`. For distributable Ed25519-signed updates or Apple Developer ID notarization, run `RELEASE_REQUIRE_SIGNATURE=1 ./Scripts/package.sh` (see [docs/release-signing.md](docs/release-signing.md)).
 
-### Windows & Ubuntu Desktop (Node.js 22.12+, Python 3.14)
+### Windows & Ubuntu Desktop (Node.js 22.12+ and stable Rust)
 
 ```sh
-python -m pip install pyinstaller==6.22.3
-python desktop/scripts/freeze.py
 cd desktop
 npm ci
 npm run dist
@@ -352,7 +354,7 @@ During testing under ad-hoc signing, macOS registered the WidgetKit extension, t
 
 <br/>
 
-- **SSH hosts**: Verify login with standard `ssh <host>` first. The remote user needs Python 3.9+ (Python 3.14 or `zstd` for Codex compressed archives), read access to CLI logs, and the launcher directory on the non-interactive SSH `PATH`. See [remote/README.md](remote/README.md).
+- **SSH hosts**: Verify login with standard `ssh <host>` first. The SSH user needs read access to the CLI logs. The client can deploy a verified platform worker or reuse a collector on the non-interactive SSH `PATH`. See [remote/README.md](remote/README.md).
 - **Windows WSL**: Set `TOKEN_USAGE_WSL_DISTRO`, `TOKEN_USAGE_WSL_USER`, or `TOKEN_USAGE_WSL_HOME` to discover tools inside a running WSL distribution. If Windows cannot read an active SQLite DB over `\\wsl$`, run the portable Terminal edition inside WSL. See [docs/source-integrations.md](docs/source-integrations.md).
 
 </details>

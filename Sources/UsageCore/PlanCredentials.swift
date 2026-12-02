@@ -54,22 +54,7 @@ public struct PlanOptions: Codable, Equatable, Sendable {
         self.authentication = authentication
     }
 
-    fileprivate func validate(for kind: PlanKind) throws {
-        if let region, !["global", "cn"].contains(region) {
-            throw UsageError.invalidData("Select the global or mainland China endpoint.")
-        }
-        for identifier in [workspace, group, model].compactMap({ $0 }) {
-            guard identifier.count <= 128,
-                  identifier.range(of: #"^[A-Za-z0-9_.-]+$"#, options: .regularExpression) != nil else {
-                throw UsageError.invalidData("Enter a valid workspace, group, or model identifier.")
-            }
-        }
-        guard (workspace == nil || kind == .opencode),
-              (group == nil && model == nil || kind == .minimax),
-              (region == nil || kind == .kimi || kind == .glm || kind == .minimax) else {
-            throw UsageError.invalidData("These options do not apply to this plan.")
-        }
-    }
+
 }
 
 public struct PlanStatus: Codable, Equatable, Sendable {
@@ -86,31 +71,27 @@ public enum PlanCredentials {
     }
 
     public static func status(_ kind: PlanKind, paths: AppPaths = AppPaths()) throws -> PlanStatus {
-        let entry = try read(paths)[kind.rawValue] ?? Entry()
-        return PlanStatus(options: entry.options, hasAPIKey: entry.apiKey != nil, hasCookie: entry.cookie != nil)
+        let input = try JSONSerialization.data(withJSONObject: ["action": "planStatus", "kind": kind.rawValue])
+        guard let data = RustCollector.run(["__plan"], stdin: input, dataDirectory: paths.dataDirectory) else {
+            throw UsageError.operation("Could not read the local plan settings.")
+        }
+        return try JSONDecoder().decode(PlanStatus.self, from: data)
     }
 
     public static func save(
         _ kind: PlanKind, options: PlanOptions, apiKey: String? = nil, cookie: String? = nil,
         clearKey: Bool = false, clearCookie: Bool = false, paths: AppPaths = AppPaths()
     ) throws {
-        try options.validate(for: kind)
-        guard cookie == nil || kind == .opencode || kind == .minimax else {
-            throw UsageError.invalidData("This plan uses an API key.")
-        }
-        let keyValue = try apiKey.map(validateSecret)
-        if kind == .kimi, let keyValue, !keyValue.hasPrefix("sk-kimi-") {
-            throw UsageError.invalidData("Use a Kimi Code Console key starting with sk-kimi- for membership quota.")
-        }
-        let cookieValue = try cookie.map(validateSecret)
-        _ = try securedStore(paths).mutate("plans.json", default: [String: Entry]()) { values in
-            var entry = values[kind.rawValue] ?? Entry()
-            entry.options = options
-            if clearKey { entry.apiKey = nil }
-            if clearCookie { entry.cookie = nil }
-            if let keyValue { entry.apiKey = keyValue }
-            if let cookieValue { entry.cookie = cookieValue }
-            values[kind.rawValue] = entry
+        var request: [String: Any] = [
+            "action": "planConfigure", "kind": kind.rawValue,
+            "options": try JSONSerialization.jsonObject(with: JSONEncoder().encode(options)),
+            "clearApiKey": clearKey && apiKey == nil, "clearCookie": clearCookie && cookie == nil
+        ]
+        request["apiKey"] = apiKey
+        request["cookie"] = cookie
+        let input = try JSONSerialization.data(withJSONObject: request)
+        guard RustCollector.run(["__plan", "replace"], stdin: input, dataDirectory: paths.dataDirectory) != nil else {
+            throw UsageError.invalidData("Could not save the credentials or options for this plan.")
         }
     }
 

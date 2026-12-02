@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import platform
 import shutil
+import zipfile
 import sqlite3
 import subprocess
 import sys
@@ -242,7 +243,7 @@ Specialized models
         reply.read.return_value = body.encode()
         return reply
 
-    with mock.patch.object(prices, "PRICE_SOURCES", [source]), mock.patch.object(
+    with mock.patch.object(prices, "rust_executable", return_value=None), mock.patch.object(prices, "PRICE_SOURCES", [source]), mock.patch.object(
             prices.request, "urlopen", side_effect=[response(page), OSError(), response(fallback)]) as fetch:
         full, = prices.refresh_prices(store, prices.REFERENCE)["sources"]
         cached, = prices.refresh_prices(store, prices.REFERENCE)["sources"]
@@ -253,8 +254,8 @@ Specialized models
 
 
 def check_live_polling(root, target):
-    runtime = target if os.name == "nt" else target / ".token-usage-runtime"
-    sys.path.insert(0, str(runtime))
+    # Legacy wire-format fixtures live in the checkout. The installed app is Rust only.
+    sys.path.insert(0, str(ROOT / "Tests/reference"))
     try:
         import token_usage as cli
     finally:
@@ -449,23 +450,37 @@ def run():
         env["USERPROFILE" if os.name == "nt" else "HOME"] = str(root)
         env["CURSOR_USER_DATA_DIR"] = str(root / "isolated-cursor")
         env.pop("CURSOR_USAGE_COOKIE", None)
-        installer = ROOT / "remote"
+        cargo_name = "cargo.exe" if os.name == "nt" else "cargo"
+        cargo = os.environ.get("CARGO") or shutil.which(cargo_name) or str(Path.home() / ".cargo/bin" / cargo_name)
+        manifest = str(ROOT / "terminal/Cargo.toml")
         rust_binary = os.environ.get("TOKEN_USAGE_RUST_BINARY")
-        if rust_binary:
-            installer = root / "package"
-            shutil.copytree(ROOT / "remote", installer, ignore=shutil.ignore_patterns("__pycache__"))
-            os_name = {"Darwin": "macos", "Linux": "linux", "Windows": "windows"}[platform.system()]
-            arch = "x64" if architecture in ("amd64", "x86_64") else "arm64"
-            executable = "token-usage.exe" if os.name == "nt" else "token-usage"
-            binary = installer / "bin" / f"{os_name}-{arch}" / executable
-            binary.parent.mkdir(parents=True)
-            shutil.copyfile(rust_binary, binary)
+        if not rust_binary:
+            messages = invoke([cargo, "build", "--locked", "--manifest-path", manifest, "--bin", "token-usage",
+                               "--message-format=json"])
+            rust_binary = next(row["executable"] for row in map(json.loads, messages.splitlines())
+                               if row.get("executable") and row["target"]["name"] == "token-usage")
+        platform_id = {"Darwin": "macos", "Linux": "linux", "Windows": "windows"}[platform.system()]
+        arch = "x64" if architecture in ("amd64", "x86_64") else "arm64"
+        archive = root / "Terminal.zip"
+        profile = ["--release"] if Path(rust_binary).parent.name == "release" else []
+        invoke([cargo, "run", "--quiet", "--locked", *profile, "--manifest-path", manifest,
+                "--example", "package-terminal", "--", "--output", str(archive),
+                "--binary", f"{platform_id}-{arch}={Path(rust_binary).resolve()}"])
+        with zipfile.ZipFile(archive) as bundle:
+            assert not any(name.endswith((".py", ".pyc")) for name in bundle.namelist())
+            bundle.extractall(root / "package")
+        installer = root / "package/All-Token-Usage-server"
         if os.name == "nt":
             invoke(["pwsh", "-NoProfile", "-File", str(installer / "install.ps1"), str(target)], env)
-            launcher = [str(target / ("token-usage.exe" if rust_binary else "token-usage.cmd"))]
+            launcher = [str(target / "token-usage.exe")]
         else:
             invoke(["sh", str(installer / "install.sh"), str(target)], env)
             launcher = [str(target / "token-usage")]
+        env["TOKEN_USAGE_FRONTEND"] = launcher[0]
+        env["CFFIXED_USER_HOME"] = str(root)
+        installed_agent = target / ("token-usage-agent.cmd" if os.name == "nt" else "token-usage-agent")
+        assert invoke([str(installed_agent), "protocol"], env).strip() == "ATU-WORKER-1"
+        assert "inventory" in invoke([str(installed_agent), "--help"], env)
         with mock.patch.dict(os.environ, env, clear=True):
             check_live_polling(root, target)
 

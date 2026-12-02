@@ -6,16 +6,18 @@ use std::fs::File;
 use std::io::{self, BufRead, BufReader};
 use std::path::{Path, PathBuf};
 
-#[derive(Default, Serialize)]
+#[derive(Clone, Default, Serialize)]
 pub struct Rollout {
     pub records: Vec<Usage>,
     pub turn: Option<Turn>,
 }
 
-#[derive(Default, Serialize)]
+#[derive(Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Usage {
     pub provider: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<&'static str>,
     #[serde(rename = "conversationID")]
     pub thread: String,
     #[serde(rename = "eventID")]
@@ -50,7 +52,7 @@ pub struct Usage {
     pub parent_log: Option<String>,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Turn {
     #[serde(rename = "conversationID")]
@@ -83,6 +85,12 @@ pub fn read(provider: &str, path: &Path) -> io::Result<Rollout> {
                     records,
                     turn: None,
                 }
+            })
+        }
+        name if crate::source_database::is_extended(name) => {
+            crate::source_database::read_extended(name, path).map(|records| Rollout {
+                records,
+                turn: None,
             })
         }
         _ => crate::extended::read(provider, path).map(|records| Rollout {
@@ -174,4 +182,25 @@ pub fn stamp(field: &Value) -> Option<Stamp> {
 
 pub fn timestamp(field: &Value) -> Option<String> {
     stamp(field).map(|date| wire_date(date, false, false))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn streamed_json_lines_handles_long_records_and_unterminated_tail() {
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        let long_text = "x".repeat(860_000);
+        writeln!(file, r#"{{"value":1}}"#).unwrap();
+        writeln!(file, r#"{{"value":2,"text":"{long_text}"}}"#).unwrap();
+        write!(file, "\n{{\"value\":3}}").unwrap();
+        let mut values = Vec::new();
+        lines(file.path(), |_, row| {
+            values.push(row["value"].as_u64().unwrap())
+        })
+        .unwrap();
+        assert_eq!(values, [1, 2, 3]);
+    }
 }

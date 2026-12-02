@@ -152,8 +152,9 @@ function smoothTrend(points, ctx) {
   stroke.setAttribute('stroke', 'var(--accent)')
   stroke.setAttribute('stroke-width', '2.2')
   svg.append(region, stroke)
+  const label = ({ date }) => date?.includes('T') ? new Date(date).toLocaleTimeString(ctx.language, { hour: '2-digit', minute: '2-digit' }) : date
   return e('div', { class: 'tray-section' }, svg, e('div', { class: 'quota-value muted' },
-    e('small', {}, points[0].date?.slice(0, 10)), e('small', {}, compactTokens(max)), e('small', {}, points.at(-1).date?.slice(0, 10))))
+    e('small', {}, label(points[0])), e('small', {}, compactTokens(max)), e('small', {}, label(points.at(-1)))))
 }
 
 function tokenPanels(ctx) {
@@ -166,7 +167,7 @@ function tokenPanels(ctx) {
   const elements = []
   if (sections.cards !== false) {
     elements.push(e('div', { class: 'tray-summary' },
-      [['day', t('Today', '今天'), 1], ['week', t('7 days', '7 天'), 7], ['month', t('30 days', '30 天'), 30]].map(([id, title, length]) => {
+      [['day', t('Today', '今天'), 1], ['last24h', t('24 hours', '24 小时'), 0], ['week', t('7 days', '7 天'), 7], ['month', t('30 days', '30 天'), 30]].map(([id, title, length]) => {
         const summary = ctx.trayData?.cards?.[id]
         const history = (ctx.trayData?.activity || []).slice(-length)
         const total = summary?.total?.knownEvents && !summary.total.overflowed ? summary.total.sum : null
@@ -174,7 +175,7 @@ function tokenPanels(ctx) {
         return panel(null, e('small', { class: 'muted' }, title), e('strong', { class: 'mono' }, compactTokens(total)),
           e('small', { class: 'muted' }, cost?.pricedEvents
             ? new Intl.NumberFormat(ctx.language, { style: 'currency', currency: 'USD' }).format(cost.estimatedUSD)
-            : history.filter(day => day.total > 0).length + ' ' + t('active days', '个活跃日')))
+            : id === 'last24h' ? '' : history.filter(day => day.total > 0).length + ' ' + t('active days', '个活跃日')))
       })))
   }
   if (sections.heatmap !== false) elements.push(panel(t('Activity calendar', '活动日历'), activityGrid(ctx)))
@@ -182,7 +183,7 @@ function tokenPanels(ctx) {
     elements.push(panel(null,
       e('div', { class: 'panel-header' }, e('h2', {}, t('Trend', '趋势')),
         picker(t('Trend period', '趋势周期'), trend, [
-          ['day', t('Day', '一天')], ['week', t('Week', '一周')], ['month', t('Month', '一月')], ['total', t('Total', '全部')]
+          ['day', t('Today', '今天')], ['last24h', t('24 hours','24 小时')], ['week', t('Week', '一周')], ['month', t('Month', '一月')], ['total', t('Total', '全部')]
         ], value => ctx.perform(() => ctx.patch({ menuBarOptions: { tokenTrend: value } })))),
       smoothTrend(rows, ctx)))
   }

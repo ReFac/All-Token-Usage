@@ -4,6 +4,7 @@ from contextlib import closing
 import datetime as dt
 import io
 import json
+import os
 from pathlib import Path, PureWindowsPath
 import sqlite3
 import subprocess
@@ -13,11 +14,21 @@ from unittest.mock import patch
 from urllib.parse import unquote
 
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "remote"))
+sys.path.insert(0, str(Path(__file__).resolve().parent / "reference"))
 import extended_sqlite as usage
 
 
-def run():
+def run(binary=None):
+    def native(name, home, path=None, env=None, private=None, **options):
+        request = {"home": str(home), "platform": usage.sys.platform, "environment": env or {},
+                   "sources": [{"id": name, "path": str(path) if path else None, **options}]}
+        run = subprocess.run([binary, "__scan-sqlite"], input=json.dumps(request), text=True,
+                             stdout=subprocess.PIPE, check=True, timeout=30, env={
+                                 **{k: v for k, v in os.environ.items() if k not in usage.TRAE_PROCESS_ENVIRONMENT},
+                                 **(private or {}),
+                             })
+        return json.loads(run.stdout)[name]
+
     stamp = 1_795_867_000_000
     with tempfile.TemporaryDirectory(prefix="usage-adapters-") as folder:
         home = Path(folder)
@@ -35,6 +46,10 @@ def run():
             assert files and not failures, (provider, files, failures)
             assert all(row["provider"] == provider for row in rows)
             assert all("timestamp" in row for row in rows), provider
+            if binary:
+                actual = native(provider, home, path)
+                assert actual["detected"] and actual["files"] == files and actual["failures"] == 0, (provider, actual)
+                assert actual["records"] == rows, (provider, actual["records"], rows)
             return rows
 
         uri = usage._sqlite_uri(PureWindowsPath("//wsl$/Ubuntu/home/test/My Data.db"))
@@ -51,6 +66,10 @@ def run():
             assert usage.detect("hermes", home, wsl_env)
             rows, files, failures, _ = usage.scan("hermes", home, wsl_env)
             assert len(rows) == files == 1 and not failures and rows[0]["conversationID"] == "wsl-session"
+
+            if binary:
+                reading = native("hermes", home, env=wsl_env)
+                assert reading["files"] == 1 and reading["records"] == rows
 
         hermes = database("hermes.db", f"""
             CREATE TABLE sessions(id, model, started_at, input_tokens, output_tokens, cache_read_tokens, reasoning_tokens);
@@ -135,6 +154,8 @@ def run():
                              {"name": "Plan credits", "usedPercent": 44, "limitAmount": 50, "remainingAmount": 28, "unit": "credits"},
                              {"name": "Add-on credits", "usedPercent": 5, "limitAmount": 20, "remainingAmount": 19, "unit": "credits"},
                          ]}
+        if binary:
+            assert native("qoder", home, log, read=False, quota=True)["quota"] == quota
         before = now - dt.timedelta(days=14)
         log.write_text(f"[{before.isoformat()}] usage {json.dumps(payload)}\n", encoding="utf-8")
         assert usage.qoder_quota("qoder-cn", home, {}, override=log) is None
@@ -242,11 +263,11 @@ def run():
             row, = canonical(name, trae)
             assert row["tokens"]["total"] == 240 and "private-invalid" not in json.dumps(row)
             assert not usage.scan(name, home, {})[0]
-        check_trae_opt_in(home, database, trae, stamp)
+        check_trae_opt_in(home, database, trae, stamp, native if binary else None)
     print("Additional SQLite and authorized-export fixtures passed.")
 
 
-def check_trae_opt_in(home, database, export, stamp):
+def check_trae_opt_in(home, database, export, stamp, native=None):
     encrypted = database("Trae/ModularData/ai-agent/database.db", """
         CREATE TABLE chat_turn(id, session_id, turn_id, created_at, updated_at, context);
     """)
@@ -287,6 +308,33 @@ def check_trae_opt_in(home, database, export, stamp):
         assert usage.scan("trae", home, {usage.TRAE_KEY: "invalid"}, override=encrypted)[2] == 1
         assert launches.call_count == 2
 
+    if native:
+        assert native("trae", home, encrypted, env=cipher)["files"] == 0
+        assert native("trae", home, encrypted, private={usage.TRAE_KEY: "invalid"})["failures"] == 1
+    if native and os.name == "posix":
+        # Mirror the SQLCipher shell with SQLite over a synthetic database. Exercise the spawned
+        # program, its projected rows, private stdin and redacted process environment end to end.
+        runtime = home / "bin"
+        runtime.mkdir()
+        helper = runtime / "sqlcipher"
+        helper.write_text(f"""#!{sys.executable}
+import os, sqlite3, sys, json
+from pathlib import Path
+request = sys.stdin.read()
+assert all(k not in os.environ for k in {sorted(usage.TRAE_PROCESS_ENVIRONMENT)!r})
+assert {raw_key!r} in request and {raw_key!r} not in " ".join(sys.argv)
+assert '-readonly' in sys.argv and '-init' in sys.argv
+db = sqlite3.connect(Path(sys.argv[-1]).as_uri() + '?mode=ro', uri=True)
+db.row_factory = sqlite3.Row
+rows = [dict(r) for r in db.execute(request.splitlines()[-1])]
+assert 'private-fixture-prompt' not in json.dumps(rows)
+print(json.dumps(rows))
+""", encoding="utf-8")
+        helper.chmod(0o755)
+        actual = native("trae", home, encrypted, env={"PATH": str(runtime)}, private={usage.TRAE_KEY: raw_key})
+        assert actual["files"] == 1 and actual["failures"] == 0 and actual["detected"], actual
+        assert {r["eventID"]: r["tokens"] for r in actual["records"]} == measured
+
     item = json.loads(export.read_text(encoding="utf-8"))["data"]["items"][0]
     item.update(user_id="fixture-member", client="solo_desktop_work", departments=[{"department_id": "private-fixture-dept-1"}])
     additional = {**item, "departments": [{"department_id": "private-fixture-dept-2"}],
@@ -319,4 +367,4 @@ def check_trae_opt_in(home, database, export, stamp):
 
 
 if __name__ == "__main__":
-    run()
+    run(sys.argv[1] if len(sys.argv) > 1 else None)

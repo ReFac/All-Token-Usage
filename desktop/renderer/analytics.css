@@ -277,6 +277,17 @@ button.an-breakdown:hover { background: var(--hover); }
 .an-activity-totals > div { display: grid; gap: 4px; min-width: 0; overflow-wrap: anywhere; }
 .an-activity-totals strong { font-size: 18px; font-variant-numeric: tabular-nums; }
 .an-activity-totals span { font-size: 11px; }
+.an-speed-family-row {
+  display: grid; grid-template-columns: 12px auto minmax(0, 1fr) auto;
+  align-items: center; gap: 8px; width: 100%; padding: 6px 0; text-align: start;
+}
+.an-speed-toggle { border: 0; background: transparent; color: inherit; font: inherit; cursor: pointer; }
+.an-speed-toggle:hover { background: var(--hover); border-radius: 6px; }
+.an-speed-chevron { text-align: center; color: var(--muted); }
+.an-speed-name { display: grid; min-width: 0; overflow-wrap: anywhere; }
+.an-speed-member { display: flex; justify-content: space-between; align-items: center; gap: 8px; padding: 5px 0 5px 16px; }
+.an-speed-children { margin-inline-start: 20px; border-inline-start: 1px solid var(--border); }
+.an-speed-family-row .mono, .an-speed-member .mono { white-space: nowrap; }
 .an-speed-summary { display: flex; flex-wrap: wrap; gap: 12px 26px; margin: 10px 0; }
 .an-speed-chart { display: grid; grid-template-columns: repeat(60, minmax(0, 1fr)); gap: 2px; height: 220px; margin-top: 5px; border-bottom: 1px solid var(--border); }
 .an-speed-chart span { display: flex; align-items: end; }

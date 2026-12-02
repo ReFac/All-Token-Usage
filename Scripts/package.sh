@@ -37,8 +37,9 @@ products="$(swift build --configuration release --arch arm64 --show-bin-path)"
 cargo="${CARGO:-$(command -v cargo || printf '%s' "$HOME/.cargo/bin/cargo")}"
 rust_target="$PWD/.build/rust-terminal"
 MACOSX_DEPLOYMENT_TARGET=26.0 "$cargo" build --release --locked --manifest-path terminal/Cargo.toml \
-    --target aarch64-apple-darwin --target-dir "$rust_target"
+    --target aarch64-apple-darwin --target-dir "$rust_target" --bin token-usage --example package-terminal
 terminal_executable="$rust_target/aarch64-apple-darwin/release/token-usage"
+terminal_packager="$rust_target/aarch64-apple-darwin/release/examples/package-terminal"
 output="${TOKEN_USAGE_DIST_DIR:-$PWD/dist}"
 staging="$(mktemp -d)"
 trap 'rm -rf "$staging"' EXIT
@@ -51,28 +52,34 @@ server_folder="All-Token-Usage-server"
 server_archive="$server_folder.zip"
 artwork_bundle="$app/Contents/Resources/CLIsTokenUsage_UsageApp.bundle"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources/RemoteAgent" "$staging/Terminal/RemoteAgent"
-remote_payload=(remote/token_usage.py remote/token_usage_agent.py remote/portable_accounts.py remote/portable_profiles.py remote/extended_scan.py remote/extended_logs.py remote/extended_sqlite.py remote/extended_hooks.py remote/lmstudio_reader.py)
-cp "${remote_payload[@]}" "$app/Contents/Resources/RemoteAgent/"
-cp "${remote_payload[@]}" "$staging/Terminal/RemoteAgent/"
-Scripts/build-scanner.sh "$staging/scanner"
-cp -R "$staging/scanner/ScannerLicenses" "$app/Contents/Resources/"
-cp -R "$staging/scanner/ScannerLicenses" "$staging/Terminal/"
-install -m 755 "$staging/scanner/token-usage-scan" "$app/Contents/Resources/RemoteAgent/token-usage-scan"
 cp Packaging/Info.plist "$app/Contents/Info.plist"
 cp -R "$products/CLIsTokenUsage_UsageApp.bundle" "$artwork_bundle"
 install -m 755 "$products/TokenUsage" "$app/Contents/MacOS/TokenUsage"
 install -m 755 "$terminal_executable" "$app/Contents/Resources/token-usage"
 install -m 755 "$products/token-usage-native" "$app/Contents/Resources/RemoteAgent/token-usage-native"
+# The Mac app and Terminal can deploy a matching Rust worker to SSH hosts offline.
+if [[ -n "${TERMINAL_SERVER_BIN_DIR:-}" ]]; then
+    for variant in linux-x64 linux-arm64 windows-x64 windows-arm64; do
+        filename="token-usage"
+        if [[ "$variant" == windows-* ]]; then filename="token-usage.exe"; fi
+        source_binary="$TERMINAL_SERVER_BIN_DIR/$variant/$filename"
+        if [[ -f "$source_binary" ]]; then
+            for bundle in "$app/Contents/Resources" "$staging/Terminal"; do
+                mkdir -p "$bundle/bin/$variant"
+                install -m 755 "$source_binary" "$bundle/bin/$variant/$filename"
+            done
+        fi
+    done
+fi
 swiftc Scripts/make-icon.swift Sources/UsageApp/AppIconArtwork.swift -o "$staging/make-icon"
 "$staging/make-icon" "$staging/AppIcon.iconset"
-cp Sources/CZstd/LICENSE "$app/Contents/Resources/Zstandard-LICENSE"
-cp Sources/CZstd/LICENSE "$staging/Terminal/Zstandard-LICENSE"
+cp Packaging/Licenses/Zstandard.txt "$app/Contents/Resources/Zstandard-LICENSE"
+cp Packaging/Licenses/Zstandard.txt "$staging/Terminal/Zstandard-LICENSE"
 iconutil --convert icns "$staging/AppIcon.iconset" --output "$app/Contents/Resources/AppIcon.icns"
 Scripts/build-widgets.sh "$app" "$staging"
 widget="$app/Contents/PlugIns/UsageWidgets.appex"
 
 if [[ -n "${SIGNING_IDENTITY:-}" ]]; then
-    codesign --force --timestamp --options runtime --sign "$SIGNING_IDENTITY" "$app/Contents/Resources/RemoteAgent/token-usage-scan"
     codesign --force --timestamp --sign "$SIGNING_IDENTITY" "$artwork_bundle"
     codesign --force --timestamp --options runtime --sign "$SIGNING_IDENTITY" "$app/Contents/Resources/token-usage"
     codesign --force --timestamp --options runtime --sign "$SIGNING_IDENTITY" "$app/Contents/Resources/RemoteAgent/token-usage-native"
@@ -96,7 +103,6 @@ if [[ -n "${SIGNING_IDENTITY:-}" ]]; then
         codesign --force --timestamp --options runtime --sign "$SIGNING_IDENTITY" "$app"
     fi
 else
-    codesign --force --sign - "$app/Contents/Resources/RemoteAgent/token-usage-scan"
     codesign --force --sign - "$artwork_bundle"
     codesign --force --sign - "$app/Contents/Resources/token-usage"
     codesign --force --sign - "$app/Contents/Resources/RemoteAgent/token-usage-native"
@@ -112,7 +118,6 @@ if [[ -n "${NOTARYTOOL_PROFILE:-}" ]]; then
     spctl --assess --type execute "$app"
 fi
 ditto -c -k --keepParent "$app" "$staging/$desktop_archive"
-cp "$app/Contents/Resources/RemoteAgent/token-usage-scan" "$staging/Terminal/RemoteAgent/"
 cp "$app/Contents/Resources/RemoteAgent/token-usage-native" "$staging/Terminal/RemoteAgent/"
 cp "$app/Contents/Resources/token-usage" "$staging/Terminal/token-usage"
 cp remote/SOURCE_FORMATS.md "$staging/Terminal/"
@@ -128,17 +133,17 @@ if [[ -n "${TERMINAL_SERVER_BIN_DIR:-}" ]]; then
         executable="$TERMINAL_SERVER_BIN_DIR/$variant/$filename"
         if [[ -f "$executable" ]]; then
             asset="All-Token-Usage-terminal-$variant.zip"
-            python3 Scripts/package-terminal.py --output "$staging/$asset" --binary "$variant=$executable"
+            "$terminal_packager" --output "$staging/$asset" --binary "$variant=$executable"
             archives+=("$asset")
         fi
     done
 fi
-python3 Scripts/package-terminal.py --output "$staging/$server_archive" "${server_binaries[@]}"
+"$terminal_packager" --output "$staging/$server_archive" "${server_binaries[@]}"
 
 release_version="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' Packaging/Info.plist)"
 tag="v$release_version"
 test "$(CFFIXED_USER_HOME="$staging" "$app/Contents/Resources/token-usage" --version)" = "token-usage $release_version"
-test "$(CFFIXED_USER_HOME="$staging" "$products/token-usage-native" --version)" = "token-usage $release_version"
+test "$(CFFIXED_USER_HOME="$staging" "$app/Contents/Resources/RemoteAgent/token-usage-native" --version)" = "token-usage $release_version"
 repo="${GITHUB_REPOSITORY:-ReFac/All-Token-Usage}"
 cat > "$staging/update.json" <<MANIFEST
 {

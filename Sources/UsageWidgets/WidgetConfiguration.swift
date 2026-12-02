@@ -3,16 +3,27 @@ import Foundation
 import WidgetKit
 
 enum WidgetPeriod: String, AppEnum {
-    case today, week, month, halfYear
+    case today, last24h, week, month, halfYear
 
     static let typeDisplayRepresentation: TypeDisplayRepresentation = "Period"
     static let caseDisplayRepresentations: [Self: DisplayRepresentation] = [
-        .today: "Today", .week: "7 days", .month: "30 days", .halfYear: "6 months",
+        .today: "Today", .last24h: "Last 24 hours", .week: "7 days", .month: "30 days", .halfYear: "6 months",
     ]
 
+    var hourly: Bool { self == .today || self == .last24h }
+
+    func hourlyInterval(ending date: Date, calendar: Calendar = .current) -> DateInterval? {
+        switch self {
+        case .today: calendar.dateInterval(of: .day, for: date)
+        case .last24h: DateInterval(start: date.addingTimeInterval(-86400), end: date)
+        default: nil
+        }
+    }
+
     func range(ending date: Date, calendar: Calendar = .current) -> ClosedRange<Date> {
-        let end = calendar.startOfDay(for: date)
+        let end = self == .last24h ? date : calendar.startOfDay(for: date)
         let start: Date? = switch self {
+        case .last24h: date.addingTimeInterval(-86400)
         case .today: end
         case .week: calendar.date(byAdding: .day, value: -6, to: end)
         case .month: calendar.date(byAdding: .day, value: -29, to: end)
@@ -23,6 +34,7 @@ enum WidgetPeriod: String, AppEnum {
 
     func title(_ language: WidgetLanguage) -> String {
         switch self {
+        case .last24h: language.text("Last 24 hours", "最近 24 小时")
         case .today: language.text("Today", "今天")
         case .week: language.text("Last 7 days", "最近 7 天")
         case .month: language.text("Last 30 days", "最近 30 天")

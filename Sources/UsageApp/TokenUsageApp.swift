@@ -136,6 +136,7 @@ struct WidgetNavigation: Identifiable {
     let quota: Bool
     let origin: UsageOrigin
     let page: DashboardPage
+    var period: UsageWindow? = nil
 }
 
 private actor WidgetPublisher {
@@ -155,14 +156,14 @@ private actor WidgetPublisher {
         guard revision > publishedRevision else { return }
         publishedRevision = revision
         let next = snapshot.widgetSnapshot(cache: &history)
-        guard next.days != previous?.days || next.models != previous?.models || next.accounts != previous?.accounts
+        guard next.recentUsage != previous?.recentUsage || next.days != previous?.days || next.models != previous?.models || next.accounts != previous?.accounts
                 || next.remoteHosts != previous?.remoteHosts || next.quotaScopes != previous?.quotaScopes
                 || next.glass != previous?.glass || next.clearGlass != previous?.clearGlass || next.darkAppearance != previous?.darkAppearance
                 || next.monochromeLogos != previous?.monochromeLogos || next.language != previous?.language else { return }
         do {
             try next.write(to: directory)
             let onlyQuotaChanged = previous.map {
-                $0.days == next.days && $0.models == next.models && $0.remoteHosts == next.remoteHosts
+                $0.recentUsage == next.recentUsage && $0.days == next.days && $0.models == next.models && $0.remoteHosts == next.remoteHosts
                     && $0.glass == next.glass && $0.clearGlass == next.clearGlass
                     && $0.darkAppearance == next.darkAppearance && $0.language == next.language
                     && $0.monochromeLogos == next.monochromeLogos
@@ -214,7 +215,9 @@ final class UsageAppModel {
         if case .remote(let destination) = origin, (try? RemoteHost(destination: destination)) == nil { return false }
         let destination: DashboardPage = host == "speed" ? .outputSpeed : .overview
         if destination == .outputSpeed { interface.outputSpeedOrigin = origin }
-        widgetDestination = WidgetNavigation(provider: provider, quota: host == "quota", origin: origin, page: destination)
+        let period = query.first { $0.name == "period" }?.value.flatMap(UsageWindow.init(rawValue:))
+        widgetDestination = WidgetNavigation(provider: provider, quota: host == "quota", origin: origin, page: destination,
+                                            period: period == .custom ? nil : period)
         page = destination
         return true
     }

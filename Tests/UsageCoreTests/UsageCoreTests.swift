@@ -12,7 +12,7 @@ import Testing
     {"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":30,"cached_input_tokens":8,"cache_write_input_tokens":2,"output_tokens":10,"total_tokens":40},"last_token_usage":{"input_tokens":10,"cached_input_tokens":3,"cache_write_input_tokens":0,"output_tokens":6,"total_tokens":16}}}}
     {"type":"token_usage_record","timestamp":"2026-11-10T01:01:00Z","payload":{"thread_id":"thread-a","turn_id":"b","response_id":"response-b","usage":{"input_tokens":10,"cached_input_tokens":3,"cache_write_input_tokens":0,"output_tokens":6,"total_tokens":16}}}
     """
-    let records = try withFile(rollout, extension: "jsonl") { try CodexAdapter.parse($0) }
+    let records = try withFile(rollout, extension: "jsonl") { try RustCollector.transcript($0, format: "codex") }
     #expect(records.map(\.model) == ["gpt-6.2-sol", "gpt-6.2-astra"])
     #expect(records.map { $0.tokens.resolvedTotal } == [24, 16])
     #expect(records.map { $0.tokens.cacheMiss } == [15, 7])
@@ -23,7 +23,7 @@ import Testing
     {"type":"assistant","sessionId":"session-claude","message":{"id":"repeated","model":"claude-opus-4-6","usage":{"input_tokens":10,"cache_read_input_tokens":30,"cache_creation_input_tokens":20,"cache_creation":{"ephemeral_1h_input_tokens":5},"output_tokens":1}}}
     {"type":"assistant","sessionId":"session-claude","message":{"id":"repeated","model":"claude-opus-4-6","usage":{"input_tokens":10,"cache_read_input_tokens":30,"cache_creation_input_tokens":20,"cache_creation":{"ephemeral_1h_input_tokens":5},"output_tokens":6}}}
     """
-    let records = try withFile(log, extension: "jsonl", ClaudeAdapter.parse)
+    let records = try withFile(log, extension: "jsonl") { try RustCollector.transcript($0, format: "claude") }
     let record = try #require(records.first)
     #expect(records.count == 1)
     #expect(record.tokens.input == 60)
@@ -49,7 +49,7 @@ import Testing
     {"type":"user","sessionId":"d","message":{"content":"Private prompt text"}}
     {"type":"assistant","sessionId":"d","message":{"id":"d1","model":"claude-test","usage":{"input_tokens":2,"output_tokens":1}}}
     """
-    let rows = try withFile(log, extension: "jsonl", ClaudeAdapter.parse)
+    let rows = try withFile(log, extension: "jsonl") { try RustCollector.transcript($0, format: "claude") }
     let titles = Dictionary(uniqueKeysWithValues: rows.compactMap { row in row.title.map { (row.eventID, $0) } })
     #expect(titles == ["a1": "Legacy summary", "b1": "Preferred custom title", "c1": "Stored generated title"])
     #expect(rows.count == 4)

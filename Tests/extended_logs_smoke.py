@@ -5,11 +5,12 @@ import os
 from pathlib import Path
 import plistlib
 import sys
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "remote"))
+sys.path.insert(0, str(Path(__file__).resolve().parent / "reference"))
 
 import extended_logs
 import extended_scan
@@ -41,7 +42,13 @@ class SourceLogTests(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
 
     def scan(self, name, *, count=None, override=None):
-        rows, files, failures, note = extended_logs.scan(name, self.home, {}, override)
+        if binary := os.environ.get("TOKEN_USAGE_FRONTEND"):
+            request = {"home": str(self.home), "sources": [{"id": name, "path": override}]}
+            reply = subprocess.check_output([binary, "__scan-logs"], input=json.dumps(request).encode(), timeout=15)
+            reading = json.loads(reply)[name]
+            rows, files, failures, note = (reading[k] for k in ("records", "files", "failures", "note"))
+        else:
+            rows, files, failures, note = extended_logs.scan(name, self.home, {}, override)
         self.assertEqual(failures, 0)
         self.assertIsNone(note)
         if count is not None:
