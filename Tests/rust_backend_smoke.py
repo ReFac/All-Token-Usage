@@ -8,9 +8,6 @@ import sys
 import tempfile
 
 
-ROOT = Path(__file__).resolve().parents[1]
-
-
 def put_log(path, rows):
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
@@ -65,9 +62,11 @@ def check_transcripts(binary, root):
 
 
 def check_desktop(binary, root):
-    env = dict(os.environ, TOKEN_USAGE_DATA_DIR=str(root / "state"), TOKEN_USAGE_PYTHON=sys.executable,
-               TOKEN_USAGE_DESKTOP_ADAPTER=str(ROOT / "remote/desktop_bridge.py"), PYTHONUTF8="1")
+    env = dict(os.environ, TOKEN_USAGE_DATA_DIR=str(root / "state"), TOKEN_USAGE_PYTHON=sys.executable)
     env["USERPROFILE" if os.name == "nt" else "HOME"] = str(root)
+    adapter = root / "unused_adapter.py"
+    adapter.write_text("from pathlib import Path\nPath(__file__).with_suffix('.ran').touch()\n"
+                       "raise SystemExit('The legacy adapter should not run.')\n", encoding="utf-8")
     patch = {
         "language": "simplifiedChinese", "calendarMonths": 8, "menuCalendarMonths": 3,
         "menuBarOptions": {"label": "quota", "statusQuotaProviders": ["codex"], "textLayout": "double"},
@@ -83,14 +82,16 @@ def check_desktop(binary, root):
             "overall": {"sectionWidths": {"dailyActivity": None}}, "provider": {"sectionWidths": {"usageSummary": "full"}}
         }}}},
     ]
-    for path in (str(root / "absent.py"), env["TOKEN_USAGE_DESKTOP_ADAPTER"]):
+    too_large = b'{"id":0,"method":"' + b"x" * 256_000 + b'"}\n'
+    wire = too_large + "".join(json.dumps(request) + "\n" for request in requests).encode()
+    for path in (root / "absent.py", adapter):
         output = subprocess.check_output(
-            [binary, "__desktop-rpc"], env={**env, "TOKEN_USAGE_DESKTOP_ADAPTER": path},
-            input="".join(json.dumps(request) + "\n" for request in requests).encode(),
+            [binary, "__desktop-rpc"], env={**env, "TOKEN_USAGE_DESKTOP_ADAPTER": str(path)}, input=wire,
             timeout=20,
         )
-        saved, rejected, snapshot, reloaded, resized = [json.loads(line) for line in output.splitlines()]
-        assert [entry["id"] for entry in (saved, rejected, snapshot, reloaded)] == [1, 2, 3, 4]
+        oversized, saved, rejected, snapshot, reloaded, resized = [json.loads(line) for line in output.splitlines()]
+        assert oversized["id"] is None and "too large" in oversized["error"]
+        assert [entry["id"] for entry in (saved, rejected, snapshot, reloaded, resized)] == [1, 2, 3, 4, 5]
         assert "error" in rejected
         assert saved["result"] == reloaded["result"]
         for key in ("language", "calendarMonths", "menuCalendarMonths", "surfaceAppearance"):
@@ -100,6 +101,7 @@ def check_desktop(binary, root):
         assert widths["overall"]["sectionWidths"] == {"usageSummary": "half"}
         assert widths["provider"]["sectionWidths"] == {"usageSummary": "full"}
         assert snapshot["result"]["settings"]["menuBarOptions"]["textLayout"] == "double"
+    assert not adapter.with_suffix(".ran").exists()
 
 
 if __name__ == "__main__":

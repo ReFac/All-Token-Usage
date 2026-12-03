@@ -296,15 +296,16 @@ npm run dist
 
 Installers are written to `desktop/dist/` (see [desktop/README.md](desktop/README.md)).
 
-### Portable Collector Smoke Tests
+### Rust Collector Smoke Tests
 
 ```sh
-python3 Tests/portable_smoke.py
-python3 Tests/extended_sqlite_smoke.py
-python3 Tests/extended_logs_smoke.py
-python3 Tests/extended_hooks_smoke.py
-python3 Tests/portable_codex_accounts_smoke.py
-python3 Tests/desktop_bridge_smoke.py
+cargo build --locked --release --manifest-path terminal/Cargo.toml
+TOKEN_USAGE_RUST_BINARY=terminal/target/release/token-usage python3 Tests/portable_smoke.py
+python3 Tests/extended_sqlite_smoke.py terminal/target/release/token-usage
+python3 Tests/extended_logs_smoke.py terminal/target/release/token-usage
+python3 Tests/extended_hooks_smoke.py terminal/target/release/token-usage
+python3 Tests/rust_live_accounts.py terminal/target/release/token-usage
+python3 Tests/rust_desktop_reads.py terminal/target/release/token-usage
 ```
 
 ---

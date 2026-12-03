@@ -10,7 +10,6 @@ import sys
 import time
 from tempfile import TemporaryDirectory
 
-ROOT = Path(__file__).resolve().parents[1]
 BINARY = Path(sys.argv[1]).resolve()
 
 
@@ -22,7 +21,6 @@ def check(root):
     (config.parent / "extra config").write_text('Host=Lab\nInclude "config with spaces"\nHost invalid@name\n')
     environment = dict(os.environ, HOME=str(source), USERPROFILE=str(source), CODEX_HOME=str(source / ".codex"),
                        TOKEN_USAGE_DATA_DIR=str(root / "state"), TOKEN_USAGE_FRONTEND=str(BINARY),
-                       TOKEN_USAGE_CLI_BACKEND=str(ROOT / "remote/token_usage.py"),
                        TOKEN_USAGE_SSH_CONFIG=str(config))
     def cli(*args):
         return subprocess.check_output([BINARY, *args], env=environment, text=True).strip()

@@ -1,6 +1,7 @@
 """Isolated Codex refresh checks; --baseline adds a 650,000-event timing run."""
 
 import argparse
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
@@ -159,7 +160,7 @@ def verify(binary, root):
     # A recent row in Codex's index can point to a file in an old dated directory.
     indexed = fixture.log("indexed", frozen)
     write_log(indexed, "indexed", frozen, [("added-by-index", 6)])
-    with sqlite3.connect(fixture.codex / "state_5.sqlite") as db:
+    with closing(sqlite3.connect(fixture.codex / "state_5.sqlite")) as db, db:
         db.execute("CREATE TABLE threads(rollout_path TEXT, updated_at_ms INTEGER)")
         db.execute("INSERT INTO threads VALUES (?, ?)", (str(indexed), int(fixture.current.timestamp() * 1000)))
     fixture.refresh()

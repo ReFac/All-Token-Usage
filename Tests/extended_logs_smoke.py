@@ -8,13 +8,6 @@ import sys
 import subprocess
 import tempfile
 import unittest
-from unittest.mock import patch
-
-sys.path.insert(0, str(Path(__file__).resolve().parent / "reference"))
-
-import extended_logs
-import extended_scan
-import lmstudio_reader
 
 
 STAMP = "2026-11-28T10:00:00Z"
@@ -41,29 +34,29 @@ class SourceLogTests(unittest.TestCase):
         self.home = Path(self.temp.name)
         self.addCleanup(self.temp.cleanup)
 
-    def scan(self, name, *, count=None, override=None):
-        if binary := os.environ.get("TOKEN_USAGE_FRONTEND"):
-            request = {"home": str(self.home), "sources": [{"id": name, "path": override}]}
-            reply = subprocess.check_output([binary, "__scan-logs"], input=json.dumps(request).encode(), timeout=15)
-            reading = json.loads(reply)[name]
-            rows, files, failures, note = (reading[k] for k in ("records", "files", "failures", "note"))
-        else:
-            rows, files, failures, note = extended_logs.scan(name, self.home, {}, override)
-        self.assertEqual(failures, 0)
-        self.assertIsNone(note)
-        if count is not None:
-            self.assertEqual(files, count)
-        return rows
+    def read_sources(self, sources, env=None, command="__scan-logs"):
+        request = {"home": str(self.home), "environment": env or {}, "sources": sources}
+        reply = subprocess.check_output([BINARY, command], input=json.dumps(request).encode(), timeout=15)
+        return json.loads(reply)
+
+    def scan(self, name, *, count):
+        reading = self.read_sources([{"id": name}])[name]
+        self.assertEqual(reading["failures"], 0)
+        self.assertIsNone(reading["note"])
+        self.assertEqual(reading["files"], count)
+        return reading["records"]
 
     def test_batch_detects_unambiguous_installations_without_reading_usage(self):
         executable = ".cmd" if os.name == "nt" else ""
-        for program in ("code", "coder", "kiro-cli"):
+        programs = ("code", "coder") if sys.platform == "darwin" else ("code", "coder", "kiro-cli")
+        for program in programs:
             command = write(self.home, f"bin/{program}{executable}", "fixture must not be executed")
             command.chmod(0o700)
-        app = self.home / "Applications/kIrO.aPP/Contents"
-        (app / "MacOS").mkdir(parents=True)
-        (app / "Info.plist").write_bytes(plistlib.dumps({"CFBundleExecutable": "Kiro"}))
-        (app / "MacOS/Kiro").touch(mode=0o700)
+        if sys.platform == "darwin":
+            app = self.home / "Applications/kIrO.aPP/Contents"
+            (app / "MacOS").mkdir(parents=True)
+            (app / "Info.plist").write_bytes(plistlib.dumps({"CFBundleExecutable": "Kiro"}))
+            (app / "MacOS/Kiro").touch(mode=0o700)
 
         specs = [{"id": name, "read": False, "installedOnly": True}
                  for name in ("dots", "every-code", "kiro", "gemini", "copilot-chat")]
@@ -73,8 +66,7 @@ class SourceLogTests(unittest.TestCase):
         extension = ".vscode/extensions/GitHub.Copilot-Chat-1.0.0/package.json"
         write_json(self.home, extension, {"publisher": "wrong-name", "name": "copilot-chat"})
         def discover():
-            with patch.object(extended_logs, "scan", side_effect=AssertionError("metadata-only scans must not read history")):
-                return extended_scan.batch({"home": str(self.home), "environment": env, "sources": specs})
+            return self.read_sources(specs, env, "__scan-extended")
 
         batch = discover()
         self.assertTrue(batch["kiro"]["detected"])
@@ -83,9 +75,8 @@ class SourceLogTests(unittest.TestCase):
         self.assertFalse(batch["dots"]["detected"])
         self.assertFalse(batch["copilot-chat"]["detected"])
         self.assertEqual(batch["gemini"]["files"], 0)
+        self.assertEqual(batch["gemini"]["failures"], 0)
         self.assertEqual(batch["gemini"]["records"], [])
-        with patch.object(extended_scan.sys, "platform", "darwin"):
-            self.assertTrue(extended_scan.InstallationDiscovery(self.home, {}).has("kiro"))
         write_json(self.home, "bin/node_modules/@just-every/code/package.json", {"name": "@just-every/code"})
         write_json(self.home, extension, {"publisher": "GitHub", "name": "copilot-chat"})
         batch = discover()
@@ -98,7 +89,7 @@ class SourceLogTests(unittest.TestCase):
                     "message": {"role": "assistant", "provider": "anthropic", "usage": {"input": 3, "output": 2}}}]
         write_lines(self.home, path, entries)
         def scan():
-            return extended_scan.batch({"home": str(self.home), "sources": [{"id": "pi"}, {"id": "dots"}]})
+            return self.read_sources([{"id": "pi"}, {"id": "dots"}], command="__scan-extended")
         batch = scan()
         self.assertTrue(batch["pi"]["detected"])
         self.assertEqual(batch["dots"]["files"], 0)
@@ -122,17 +113,16 @@ class SourceLogTests(unittest.TestCase):
         header = "[2026-11-28 10:25:10][INFO][local-model]"
         wrapped = lambda value: header + "\nFinal response: " + json.dumps(value, indent=2) + "\n"
         home = ".lmstudio/server-logs/2026-11"
-        log = write(self.home, home + "/one.log",
-                    wrapped(initial) + header + '\nFinal response: {"id":"truncated",\n' + wrapped(followup) + wrapped(empty))
+        write(self.home, home + "/one.log",
+              wrapped(initial) + header + '\nFinal response: {"id":"truncated",\n' + wrapped(followup) + wrapped(empty))
         # A mirror can add the server's actual conversation ID without creating another response.
         mirror = dict(initial, conversation={"id": "server-conversation"})
         write(self.home, home + "/mirror.log", wrapped(mirror))
-        rows = list(lmstudio_reader.read(log))
-        self.assertEqual([row["eventID"] for row in rows], ["chatcmpl-1", "resp_2"])
-        self.assertEqual(rows[1]["parentConversationID"], "chatcmpl-1")
-        self.assertEqual(rows[1]["tokens"],
-                         {"input": 15, "output": 9, "total": 24, "cachedInput": 4, "cacheWrite": 3, "reasoning": 4})
         stored = {row["eventID"]: row for row in self.scan("lmstudio", count=2)}
+        self.assertEqual(set(stored), {"chatcmpl-1", "resp_2"})
+        self.assertEqual(stored["resp_2"]["parentConversationID"], "chatcmpl-1")
+        self.assertEqual(stored["resp_2"]["tokens"],
+                         {"input": 15, "output": 9, "total": 24, "cachedInput": 4, "cacheWrite": 3, "reasoning": 4})
         self.assertEqual(stored["chatcmpl-1"]["conversationID"], "server-conversation")
         self.assertEqual(stored["chatcmpl-1"]["tokens"]["input"], 70)
         self.assertEqual([row["reportedCostUSD"] for row in stored.values()], [0, 0])
@@ -177,7 +167,7 @@ class SourceLogTests(unittest.TestCase):
         self.assertEqual(rows["branch-only"]["parentConversationID"], "pi-original")
         self.assertEqual(rows["shared"]["tokens"]["input"], 11)
         self.assertEqual(rows["shared"]["reportedCostUSD"], 0.1)
-        self.assertTrue(extended_logs.detect("dots", self.home, {}))
+        self.assertTrue(self.read_sources([{"id": "dots"}])["dots"]["detected"])
         dots, = self.scan("dots", count=2)
         self.assertEqual((dots["eventID"], dots["reportedCostUSD"]), ("dots-event", 0))
 
@@ -264,4 +254,8 @@ class SourceLogTests(unittest.TestCase):
 
 
 if __name__ == "__main__":
+    binary = sys.argv.pop(1) if len(sys.argv) > 1 else os.getenv("TOKEN_USAGE_FRONTEND")
+    if not binary:
+        sys.exit("Usage: python3 Tests/extended_logs_smoke.py path/to/token-usage")
+    BINARY = Path(binary).resolve()
     unittest.main()

@@ -1,9 +1,6 @@
 """Exercise the installed Terminal launcher with local, synthetic data only."""
 
 from contextlib import closing
-import base64
-import datetime as dt
-from decimal import Decimal
 from hashlib import sha256
 import json
 import os
@@ -13,32 +10,26 @@ import shutil
 import zipfile
 import sqlite3
 import subprocess
-import sys
 import tempfile
-from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def invoke(command, env=None):
-    result = subprocess.run(command, env=env, text=True, encoding="utf-8", capture_output=True)
+def invoke(command, env=None, *, input=None):
+    result = subprocess.run(command, env=env, input=input, text=True, encoding="utf-8", capture_output=True)
     if result.returncode:
         raise RuntimeError(f"{command!r} exited {result.returncode}\n{result.stdout}\n{result.stderr}")
     return result.stdout
 
 
-def check_session_lineage(agent, root):
+def check_session_lineage(read, scan, root):
     rollout = root / "codex-prefix.jsonl"
     prefix = b'{"timestamp":"2026-11-29T00:00:00Z","ordinal":1,'
     rollout.write_bytes(prefix + b'"type":"response_item","payload":"' + b"x" * 400000 + b'"}\n' +
                         b'{ "payload": {"id": "session"}, "type": "session_meta"}\n' +
                         prefix + b'"type":"token_usage_record","payload":{"response_id":"r","usage":{"input_tokens":4,"output_tokens":1}}}')
-    decode = json.loads
-    with mock.patch.object(agent, "rust_executable", return_value=None), \
-         mock.patch.object(agent.json, "loads", wraps=decode) as decoded:
-        (row,) = agent.codex_file(rollout, {})
-        assert row["tokens"]["input"] == 4 and row["eventID"] == "response:r"
-        assert decoded.call_count == 2
+    row, = read("codex", rollout)
+    assert row["tokens"]["input"] == 4 and row["eventID"] == "response:r"
 
     path = root / "open-code-lineage.db"
     with closing(sqlite3.connect(path)) as db, db:
@@ -57,7 +48,7 @@ def check_session_lineage(agent, root):
                 ('fork','copy',1800000001000,'assistant','{"tokens":{"input":8,"output":4}}'),
                 ('fork','fork-event',1800000010000,'assistant','{"tokens":{"input":8,"output":4}}');
         """)
-    rows = {row["eventID"]: row for row in agent.opencode_db(path)}
+    rows = {row["eventID"]: row for row in scan("opencode", root, path)["records"]}
     assert set(rows) == {"old-event", "new-event", "fork-event"}
     assert (rows["old-event"]["parentConversationID"], rows["old-event"]["parentTitle"]) == ("old-root", "Old root")
     assert (rows["new-event"]["parentConversationID"], rows["new-event"]["parentTitle"]) == ("new-root", "New root")
@@ -70,7 +61,7 @@ def check_session_lineage(agent, root):
         path = session / "agents" / stream / "wire.jsonl"
         path.parent.mkdir(parents=True)
         path.write_text('{"type":"usage.record","usage":{"inputOther":8,"output":4}}\n', encoding="utf-8")
-        row, = agent.kimi_current(path)
+        row, = read("kimi", path)
         assert row["conversationID"] == "kimi-owner"
         assert row.get("agentID") == (stream if stream == "agent-0" else None)
         assert row.get("parentTitle") == ("Kimi conversation" if stream == "agent-0" else None)
@@ -78,12 +69,12 @@ def check_session_lineage(agent, root):
     path.parent.mkdir(parents=True)
     path.write_text('{"message":{"type":"StatusUpdate","payload":{"token_usage":{"input_other":8,"output":4}}}}\n',
                     encoding="utf-8")
-    row, = agent.kimi_legacy(path)
+    row, = read("kimi", path)
     assert row["agentID"] == "legacy-child"
     assert row["conversationID"] == "kimi-owner"
 
 
-def check_conversation_labels(agent, root):
+def check_conversation_labels(read, scan, root):
     workspace = root / "Development Space"
     antigravity = root / "antigravity-workspace-fixture"
     transcript = antigravity / "brain" / "sample" / ".system_generated" / "logs" / "transcript.jsonl"
@@ -97,14 +88,7 @@ def check_conversation_labels(agent, root):
         """)
         db.execute("INSERT INTO conversation_summaries VALUES (?, ?, ?, ?)",
                    ("sample", "Stored Antigravity title", json.dumps([workspace.as_uri()]), "parent"))
-    scan_env = {"HOME": str(root / "isolated"), "USERPROFILE": str(root / "isolated"),
-                "ANTIGRAVITY_CLI_DIR": str(antigravity)}
-    scope = agent.SCAN_ENVIRONMENT.set(scan_env)
-    try:
-        (path, parse), = agent.antigravity_sources()
-        row, = parse(path)
-    finally:
-        agent.SCAN_ENVIRONMENT.reset(scope)
+    row, = scan("antigravity", root, antigravity)["records"]
     assert (row["conversationID"], row["eventID"], row["tokens"]["total"]) == ("sample", "3", 12)
     assert (row["title"], row["project"]) == ("Stored Antigravity title", str(workspace))
     assert (row["parentConversationID"], row["parentTitle"]) == ("parent", "Parent title")
@@ -122,11 +106,11 @@ def check_conversation_labels(agent, root):
                         "message": {"id": name + "-event", "model": "claude-test",
                                     "usage": {"input_tokens": 1, "output_tokens": 2}}})
     claude.write_text("".join(json.dumps(entry) + "\n" for entry in entries), encoding="utf-8")
-    titles = {row["conversationID"]: row.get("title") for row in agent.claude_file(claude)}
+    titles = {row["conversationID"]: row.get("title") for row in read("claude", claude)}
     assert titles == {"legacy": "Stored old summary", "custom": "Saved name", "generated": "AI-generated name", "unknown": None}
 
 
-def check_native_source_paths(agent, root):
+def check_native_source_paths(scan, root):
     home = root / "provider-path-fixture"
     custom = home / "combined-kimi"
     current = custom / ".kimi-code" / "sessions" / "workspace" / "modern" / "agents" / "main" / "wire.jsonl"
@@ -135,305 +119,22 @@ def check_native_source_paths(agent, root):
         path.parent.mkdir(parents=True)
     current.write_text('{"type":"usage.record","usage":{"inputOther":5,"output":2}}\n', encoding="utf-8")
     legacy.write_text('{"message":{"type":"StatusUpdate","payload":{"token_usage":{"input_other":6,"output":3}}}}\n', encoding="utf-8")
-    environment = {"HOME": str(home), "USERPROFILE": str(home)}
-    with mock.patch.dict(os.environ, {"TOKEN_USAGE_SKIP_MANAGED": "1"}):
-        status = {}
-        rows = agent.scan("kimi", status=status, environment=environment, override=str(custom))
-        assert status["kimi"]["files"] == 2 and status["kimi"]["failures"] == 0
-        assert {row["conversationID"]: row["tokens"]["total"] for row in rows} == {"modern": 7, "legacy": 9}
-        one = agent.scan("kimi", environment=environment, override=str(current))
-        assert one == [row for row in rows if row["conversationID"] == "modern"]
+    reading = scan("kimi", home, custom)
+    assert reading["files"] == 2 and reading["failures"] == 0
+    rows = reading["records"]
+    assert {row["conversationID"]: row["tokens"]["total"] for row in rows} == {"modern": 7, "legacy": 9}
+    one = scan("kimi", home, current)["records"]
+    assert one == [row for row in rows if row["conversationID"] == "modern"]
 
-        locations = [home / ".gemini" / "antigravity-insiders",
-                     home / ".t3" / "userdata" / "providers" / "antigravity" / "profile" / "antigravity-acp"]
-        for loc, conversation in zip(locations, ("insiders", "t3")):
-            logs = loc / "brain" / conversation / ".system_generated" / "logs"
-            logs.mkdir(parents=True)
-            (logs / "transcript.jsonl").write_text('{"type":"PLANNER_RESPONSE","step_index":2,"input_tokens":4,"output_tokens":1}\n', encoding="utf-8")
-        rows = agent.scan("antigravity", status=status, environment=environment)
-        assert status["antigravity"]["files"] == 2 and status["antigravity"]["failures"] == 0
-        assert {row["conversationID"]: row["tokens"]["total"] for row in rows} == {"insiders": 5, "t3": 5}
-
-
-def check_update_manifest(cli):
-    signature = bytes(range(64))
-    encoded = base64.b64encode(signature).decode()
-    def resolve(name, manifest=None, *, sidecar=False, wrong_digest=False):
-        payloads = {name: b"fixture archive"}
-        if manifest is not None:
-            payloads["update.json"] = json.dumps(manifest).encode()
-        if sidecar:
-            payloads[name + ".sig"] = (encoded + "\n").encode()
-        assets = [{"name": key, "state": "uploaded", "size": len(value),
-                   "digest": "sha256:" + ("0" * 64 if key == "update.json" and wrong_digest
-                                           else sha256(value).hexdigest())} for key, value in payloads.items()]
-        def fetch(url, maximum, strict):
-            assert url.startswith(cli.GITHUB + "/releases/download/v2.0.0/") and strict
-            data = payloads[url.rsplit("/", 1)[1]]
-            assert len(data) <= maximum
-            return data
-        with mock.patch.object(cli, "download", side_effect=fetch):
-            return cli.portable_release_package({"version": "2.0.0", "assets": assets})
-
-    name = cli.SERVER_ASSET
-    manifest = {"version": "2.0.0", "signatures": {name: encoded}}
-    assert resolve(name, manifest) == (name, signature)
-    assert resolve(cli.LEGACY_SERVER_ASSET, {"version": "2.0.0"}, sidecar=True) == (cli.LEGACY_SERVER_ASSET, signature)
-    assert resolve(name, sidecar=True) == (name, signature)
-    for invalid, wrong_digest in ((manifest, True), ({**manifest, "version": "1.0.0"}, False),
-                                  ({**manifest, "signatures": {name: "invalid"}}, False)):
-        try:
-            resolve(name, invalid, sidecar=True, wrong_digest=wrong_digest)
-        except ValueError:
-            pass
-        else:
-            raise AssertionError("Accepted an invalid release manifest")
-
-
-def check_openai_context_prices(prices, store):
-    page = """### Standard pricing data
-
-| Model | Short context input | Short context output | Short context cached input | Short context 30m write | Short context 12h write | Long context input | Long context output | Long context cached input | Long context 30m write | Long context 12h write |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| gpt-6.2-sol | $2 | $10 | $0.10 | $2.50 | $5 | $4 | $15 | $0.20 | $5 | $10 |
-| gpt-5.4 (<272K context length) | $2.50 | $15 | $0.25 | - | - | $5 | $22.50 | $0.50 | - | - |
-
-| Model | Input | Output | Cached input |
-| --- | --- | --- | --- |
-| gpt-5.4-mini | $0.75 | $4.50 | $0.075 |
-
-### Batch pricing data
-
-| Model | Input | Output | Cached input |
-| --- | --- | --- | --- |
-| gpt-6.2-sol | $1 | $5 | $0.05 |
-
-Short context: ≤272K input tokens. Long context: >272K input tokens.
-
-Specialized models
-
-### Grouped Pricing Table data
-
-| Category | Model | Input | Output | Cached input | 30m write | 12h write |
-| --- | --- | --- | --- | --- | --- | --- |
-| Healthcare | gpt-6.2-astra-healthcare (short context) | $8 | $40 | $0.40 | $10 | $20 |
-| Healthcare | gpt-6.2-astra-healthcare (long context) | $16 | $60 | $0.80 | $20 | $40 |
-"""
-    amounts = prices.parse_price_tables(page, "openai")
-    assert {(r["model"], r["minimumInput"], r["input"]) for r in amounts} == {
-        ("gpt-6.2-sol", 0, 2), ("gpt-6.2-sol", 272001, 4),
-        ("gpt-5.4", 0, 2.5), ("gpt-5.4", 272001, 5),
-        ("gpt-5.4-mini", 0, 0.75),
-        ("gpt-6.2-astra-healthcare", 0, 8), ("gpt-6.2-astra-healthcare", 272001, 16),
-    }
-    index = prices.PriceIndex({"sources": [{"id": "openai", "rates": amounts}]})
-    tokens = {"input": 272000, "output": 300, "cachedInput": 100000, "cacheWrite": 5000}
-    row = {"provider": "codex", "model": "gpt-6.2-sol", "cacheWriteLong": 1000, "tokens": tokens}
-    assert index.price(row) == Decimal("0.362")
-    assert index.price({**row, "tokens": {**tokens, "input": 272001}}) == Decimal("0.722504")
-
-    source = next(source for source in prices.PRICE_SOURCES if source["id"] == "openai")
-    fallback = """<table><tr><th>Model</th><th>Input</th><th>Output</th><th>Cached input</th></tr>
-<tr><td>gpt-6.2-sol</td><td>$2</td><td>$10</td><td>$0.10</td></tr></table>"""
-
-    def response(body):
-        reply = mock.MagicMock()
-        reply.__enter__.return_value = reply
-        reply.url = source["url"]
-        reply.read.return_value = body.encode()
-        return reply
-
-    with mock.patch.object(prices, "rust_executable", return_value=None), mock.patch.object(prices, "PRICE_SOURCES", [source]), mock.patch.object(
-            prices.request, "urlopen", side_effect=[response(page), OSError(), response(fallback)]) as fetch:
-        full, = prices.refresh_prices(store, prices.REFERENCE)["sources"]
-        cached, = prices.refresh_prices(store, prices.REFERENCE)["sources"]
-    assert [call.args[0].full_url for call in fetch.call_args_list] == [
-        source["url"] + ".md", source["url"] + ".md", source["url"]]
-    assert full["rates"] == amounts
-    assert cached["rates"] == amounts and cached["fetchedAt"] == full["fetchedAt"]
-
-
-def check_live_polling(root, target):
-    # Legacy wire-format fixtures live in the checkout. The installed app is Rust only.
-    sys.path.insert(0, str(ROOT / "Tests/reference"))
-    try:
-        import token_usage as cli
-    finally:
-        sys.path.pop(0)
-    check_update_manifest(cli)
-
-    # Compare standard tier and discounted prices from two formats that also list alternate rates.
-    prices = cli.accounts
-    check_openai_context_prices(prices, cli.Store(root / "pricing-context"))
-    page = """## LLM
-| **MiniMax-Example** | $3 | $8 | $1 |
-> [tab] Standard
-> | **MiniMax-Example** > 512k input tokens | ~~$6~~ $5 | ~~$14~~ $10 | $2 |
-> [tab] Priority
-> | **MiniMax-Example** | $100 | $200 | $50 |
-## Image
-| **MiniMax-Image** | $3 | $4 | $5 |
-"""
-    amounts = prices.parse_price_tables(page, "minimax")
-    assert [(r["model"], r["minimumInput"], r["input"]) for r in amounts] == [
-        ("minimax-example", 0, 3), ("minimax-example", 512001, 5)]
-    html = "<table><tr><th>Name</th><th>Input</th><th>Cache Read</th><th>Output</th></tr>" \
-           "<tr><td>Composer 9</td><td>$ 2</td><td>$ 1</td><td>$ 3</td></tr></table>"
-    assert prices.parse_price_tables(html, "cursor")[0]["cacheRead"] == 1
-    check_session_lineage(cli.agent, root)
-    check_conversation_labels(cli.agent, root)
-    check_native_source_paths(cli.agent, root)
-
-    plan = cli.accounts.parse_kimi({"usages": {"limit_5h": {"used_ratio": 0.12},
-                                             "limit_month_total": {"used_ratio": 0.5},
-                                             "limit_month_code": {"used_ratio": 0.2}}})
-    assert [row["name"] for row in plan[0]] == ["Five-hour limit", "Monthly membership credits"]
-    assert [row["usedPercent"] for row in plan[0]] == [12, 50]
-    assert plan[1:] == ("Kimi Membership", None)
-    units, _, _ = cli.accounts.parse_kimi({"limits": [{"window": {"duration": 5, "timeUnit": "HOUR"},
-        "detail": {"limit": 400, "remaining": 250, "unit": "requests"}}]})
-    assert units[0]["remainingAmount"] == 250 and units[0]["limitAmount"] == 400 and units[0]["unit"] == "requests"
-    ratio_only, _, _ = cli.accounts.parse_kimi({"limits": [{"window": {"duration": 5, "timeUnit": "HOUR"},
-        "detail": {"limit": 100, "remaining": 80}}]})
-    assert ratio_only[0]["usedPercent"] == 20 and "remainingAmount" not in ratio_only[0]
-    with mock.patch.object(cli.accounts, "get_json", return_value={"data": {"limits": [{
-        "type": "TOKENS_LIMIT", "unit": 3, "number": 5, "usage": 1000, "remaining": 750, "usageUnit": "credits"}]}}):
-        usage, _ = cli.accounts.zcode({"ZAI_CODING_PLAN_API_KEY": "fixture"})
-        assert usage[0]["usedPercent"] == 25 and usage[0]["remainingAmount"] == 750 and usage[0]["unit"] == "credits"
-    with mock.patch.object(cli.accounts, "get_json", return_value={"model_remains": [{"model_name": "general",
-        "current_interval_usage_count": 200, "current_interval_total_count": 400,
-        "current_weekly_remaining_percent": 42, "current_weekly_usage_count": 0, "current_weekly_total_count": 0}]}):
-        usage, _ = cli.accounts.minimax({"MINIMAX_API_KEY": "fixture"})
-        assert usage[0]["remainingAmount"] == 200 and usage[0]["limitAmount"] == 400 and usage[0]["unit"] == "requests"
-        assert usage[1]["usedPercent"] == 58 and "remainingAmount" not in usage[1]
-    with mock.patch.object(cli.accounts, "get_json", return_value={"individualUsage": {
-        "plan": {"used": 10, "limit": 100, "totalPercentUsed": 50, "unit": "credits"},
-        "onDemand": {"enabled": True, "used": 20, "limit": 100, "unit": "USD"}}}):
-        usage, _ = cli.accounts.cursor({"CURSOR_USAGE_COOKIE": "WorkosCursorSessionToken=fixture"})
-        assert usage[0]["usedPercent"] == 50 and "remainingAmount" not in usage[0]
-        assert usage[1]["remainingAmount"] == 80 and usage[1]["unit"] == "USD"
-    with mock.patch.object(cli.accounts, "get_json", return_value={"five_hour": {"utilization": 18}}) as request:
-        user_home = "USERPROFILE" if os.name == "nt" else "HOME"
-        gateway = {user_home: str(root), "ANTHROPIC_BASE_URL": "https://gateway.invalid", "ANTHROPIC_AUTH_TOKEN": "fixture"}
-        assert cli.accounts.claude(gateway, root)[2] == cli.accounts.CLAUDE_GATEWAY_MESSAGE
-        request.assert_not_called()
-        first_party = cli.accounts.claude({**gateway, "CLAUDE_CODE_OAUTH_TOKEN": "sk-ant-oat-fixture"}, root)
-        assert first_party[0][0]["usedPercent"] == 18
-        assert request.call_args.args[0] == "https://api.anthropic.com/api/oauth/usage"
-    kimi_home = root / "kimi-auth-fixture"
-    credentials = kimi_home / "credentials"
-    credentials.mkdir(parents=True)
-    expiry = dt.datetime.now(dt.timezone.utc) + dt.timedelta(minutes=2)
-    (credentials / "kimi-code.json").write_text(json.dumps({"access_token": "fixture-account-token",
-                                                          "expires_at": expiry.isoformat()}), encoding="utf-8")
-    with mock.patch.object(cli.accounts, "get_json", return_value={"usages": {"limit_5h": {"used_ratio": 0}}}) as request:
-        base = {"KIMI_CODE_HOME": str(kimi_home), "KIMI_CODE_API_KEY": "sk-kimi-fixture"}
-        assert cli.accounts.kimi({**base, "TOKEN_USAGE_PLAN_AUTHENTICATION": "account"})[0]
-        assert request.call_args.args[1]["Authorization"] == "Bearer fixture-account-token"
-        assert cli.accounts.kimi(base)[0]
-        assert request.call_args.args[1]["Authorization"] == "Bearer fixture-account-token"
-        assert cli.accounts.kimi({**base, "TOKEN_USAGE_PLAN_AUTHENTICATION": "apiKey"})[0]
-        assert request.call_args.args[1]["Authorization"] == "Bearer sk-kimi-fixture"
-
-    store = cli.Store(root / "watch-state")
-    collector = cli.Collector(store)
-    observed = []
-
-    def scan(name, status, environment=None):
-        observed.append("usage")
-        status[name] = {"provider": name, "files": 0, "failures": 0, "events": 0}
-        return []
-
-    def quota(store, secrets, refresh=False):
-        assert refresh
-        observed.append("quota")
-        return [{"id": "default", "isSelected": True, "status": {"provider": "codex", "windows": []}}]
-
-    def intervals(usage, quota):
-        store.mutate("settings.json", {}, lambda config: config.update(polling={
-            "codex": {"usageSeconds": usage, "quotaSeconds": quota},
-        }))
-
-    with mock.patch.object(cli.agent, "scan", side_effect=scan), \
-            mock.patch.object(cli.portable_profiles, "codex_quota_rows", side_effect=quota), \
-            mock.patch.object(cli.time, "monotonic", return_value=1_000) as clock:
-        collector.tick("codex", mode="all")
-        assert observed == ["usage", "quota"]
-        clock.return_value = 1_050
-        collector.tick("codex", mode="all")
-        assert observed == ["usage", "quota"]
-        intervals(30, None)
-        collector.tick("codex", mode="all")
-        assert observed == ["usage", "quota", "usage"]
-        intervals(180, 45)
-        collector.tick("codex", mode="all")
-        assert observed == ["usage", "quota", "usage", "quota"]
-        clock.return_value = 1_090
-        collector.tick("codex", mode="all")
-        assert observed == ["usage", "quota", "usage", "quota"]
-
-    quota_store = cli.Store(root / "scoped-quota-state")
-    quota_collector = cli.Collector(quota_store)
-    profile = {"id": "profile-1", "provider": "codex", "name": "Separate account", "loginMethod": "native"}
-    quota_store.mutate("accounts.json", {}, lambda state: state.update(profiles=[profile], active={}))
-    polled = []
-    fail_named = False
-
-    def isolated_quota(store, secrets, profile, base, executable):
-        identity = profile["id"] if profile else None
-        polled.append(identity)
-        status = {"provider": "codex", "windows": [{"name": "Weekly limit", "usedPercent": 20 if identity else 80}]}
-        if fail_named and identity:
-            status.update(windows=[], message="The selected account configuration is unavailable.")
-        return {"profileID": identity, "status": status}, None
-
-    with mock.patch.object(cli.portable_profiles, "_codex_read", side_effect=isolated_quota), \
-            mock.patch.object(cli.time, "monotonic", return_value=1_000) as clock:
-        default = quota_collector.tick("codex", mode="quota")
-        assert cli.account_rows(default, "codex", quota_store)[0]["windows"][0]["usedPercent"] == 80
-        cli.portable_profiles.select(quota_store, "codex", profile["id"])
-        assert cli.account_rows(default, "codex", quota_store)[0]["windows"] == []
-        clock.return_value += 1
-        named = quota_collector.tick("codex", mode="quota")
-        assert cli.account_rows(named, "codex", quota_store)[0]["windows"][0]["usedPercent"] == 20
-        assert named["accountSelection"] == {"codex": profile["id"]}
-        assert polled.count(None) == 2 and polled.count(profile["id"]) == 2
-        fail_named = True
-        failed = quota_collector.tick("codex", mode="quota", force=True)
-        assert cli.account_rows(failed, "codex", quota_store)[0]["message"] == "The selected account configuration is unavailable."
-        assert polled.count(None) == 3 and polled.count(profile["id"]) == 3
-
-    store = cli.Store(root / "remote-inventory-state")
-    store.mutate("settings.json", {}, lambda settings: settings.update(remoteHosts=[
-        {"destination": "alpha"}, {"destination": "beta"},
-    ]))
-    collector = cli.Collector(store)
-    primary = {"provider": "cursor", "source": "ide", "conversationID": "same-root"}
-    child = {"provider": "cursor", "source": "ide", "conversationID": "child", "parentConversationID": "same-root",
-             "origin": "untrusted", "timestamp": "2026-11-28T17:30:10.123Z"}
-    answers = {"alpha": [primary, child], "beta": [primary]}
-
-    def fake_ssh(host, command):
-        if "inventory" not in command:
-            return subprocess.CompletedProcess(command, 0, stdout=b"[]")
-        answer = answers[host]
-        return subprocess.CompletedProcess(command, 2 if answer is None else 0,
-                                           stdout=json.dumps(answer).encode())
-
-    with mock.patch.object(cli, "ssh_runner", return_value=["fixture-agent"]), \
-            mock.patch.object(cli, "ssh", side_effect=fake_ssh), \
-            mock.patch.object(cli.agent, "scan", side_effect=scan), \
-            mock.patch.object(cli.agent, "scan_cursor_ide", return_value=([primary], {"files": 0, "failures": 0})):
-        first = collector.tick("cursor", force=True)["inventory"]
-        assert {(row.get("origin"), row["conversationID"]) for row in first} == {
-            (None, "same-root"), ("alpha", "same-root"), ("alpha", "child"), ("beta", "same-root"),
-        }
-        assert next(row for row in first if row["conversationID"] == "child")["parentConversationID"] == "same-root"
-        answers.update(alpha=None, beta=[])
-        second = collector.tick("cursor", force=True)["inventory"]
-        assert {(row.get("origin"), row["conversationID"]) for row in second} == {
-            (None, "same-root"), ("alpha", "same-root"), ("alpha", "child"),
-        }
+    locations = [home / ".gemini" / "antigravity-insiders",
+                 home / ".t3" / "userdata" / "providers" / "antigravity" / "profile" / "antigravity-acp"]
+    for loc, conversation in zip(locations, ("insiders", "t3")):
+        logs = loc / "brain" / conversation / ".system_generated" / "logs"
+        logs.mkdir(parents=True)
+        (logs / "transcript.jsonl").write_text('{"type":"PLANNER_RESPONSE","step_index":2,"input_tokens":4,"output_tokens":1}\n', encoding="utf-8")
+    reading = scan("antigravity", home)
+    assert reading["files"] == 2 and reading["failures"] == 0
+    assert {row["conversationID"]: row["tokens"]["total"] for row in reading["records"]} == {"insiders": 5, "t3": 5}
 
 
 def run():
@@ -476,16 +177,28 @@ def run():
         else:
             invoke(["sh", str(installer / "install.sh"), str(target)], env)
             launcher = [str(target / "token-usage")]
-        env["TOKEN_USAGE_FRONTEND"] = launcher[0]
         env["CFFIXED_USER_HOME"] = str(root)
         installed_agent = target / ("token-usage-agent.cmd" if os.name == "nt" else "token-usage-agent")
         assert invoke([str(installed_agent), "protocol"], env).strip() == "ATU-WORKER-1"
         assert "inventory" in invoke([str(installed_agent), "--help"], env)
-        with mock.patch.dict(os.environ, env, clear=True):
-            check_live_polling(root, target)
 
         def terminal(*arguments):
             return invoke(launcher + list(arguments), env)
+
+        def native_request(arguments, payload):
+            return json.loads(invoke(launcher + arguments, env, input=json.dumps(payload)))
+
+        def read(provider, path):
+            return native_request(["__read-transcripts", provider], [str(path)])[0]["records"]
+
+        def scan(provider, home, path=None):
+            request = {"home": str(home), "environment": {}, "includeManaged": False,
+                       "sources": [{"id": provider, "path": str(path) if path is not None else None}]}
+            return native_request(["__scan-primary"], request)[provider]
+
+        check_session_lineage(read, scan, root)
+        check_conversation_labels(read, scan, root)
+        check_native_source_paths(scan, root)
 
         assert terminal("--version").startswith("token-usage ")
         assert "--provider" in terminal("help", "sessions")

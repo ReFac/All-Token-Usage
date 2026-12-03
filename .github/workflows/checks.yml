@@ -50,15 +50,8 @@ jobs:
           TOKEN_USAGE_CHECK_ARCH: ${{ matrix.arch }}
           TOKEN_USAGE_RUST_BINARY: terminal/target/release/token-usage${{ runner.os == 'Windows' && '.exe' || '' }}
       - run: python Tests/extended_sqlite_smoke.py terminal/target/release/token-usage${{ runner.os == 'Windows' && '.exe' || '' }}
-        env:
-          TOKEN_USAGE_FRONTEND: ${{ github.workspace }}/terminal/target/release/token-usage${{ runner.os == 'Windows' && '.exe' || '' }}
-      - run: python Tests/extended_logs_smoke.py
-        env:
-          TOKEN_USAGE_FRONTEND: ${{ github.workspace }}/terminal/target/release/token-usage${{ runner.os == 'Windows' && '.exe' || '' }}
-      - run: python Tests/extended_hooks_smoke.py
-        env:
-          TOKEN_USAGE_FRONTEND: ${{ github.workspace }}/terminal/target/release/token-usage${{ runner.os == 'Windows' && '.exe' || '' }}
-      - run: python Tests/portable_codex_accounts_smoke.py
+      - run: python Tests/extended_logs_smoke.py terminal/target/release/token-usage${{ runner.os == 'Windows' && '.exe' || '' }}
+      - run: python Tests/extended_hooks_smoke.py terminal/target/release/token-usage${{ runner.os == 'Windows' && '.exe' || '' }}
       - name: Package the Rust Terminal edition
         if: runner.os != 'macOS'
         shell: bash

@@ -298,15 +298,16 @@ npm run dist
 
 安装包输出在 `desktop/dist/`（详见 [desktop/README.zh-CN.md](desktop/README.zh-CN.md)）。
 
-### 便携采集器烟雾测试
+### Rust 采集器冒烟测试
 
 ```sh
-python3 Tests/portable_smoke.py
-python3 Tests/extended_sqlite_smoke.py
-python3 Tests/extended_logs_smoke.py
-python3 Tests/extended_hooks_smoke.py
-python3 Tests/portable_codex_accounts_smoke.py
-python3 Tests/desktop_bridge_smoke.py
+cargo build --locked --release --manifest-path terminal/Cargo.toml
+TOKEN_USAGE_RUST_BINARY=terminal/target/release/token-usage python3 Tests/portable_smoke.py
+python3 Tests/extended_sqlite_smoke.py terminal/target/release/token-usage
+python3 Tests/extended_logs_smoke.py terminal/target/release/token-usage
+python3 Tests/extended_hooks_smoke.py terminal/target/release/token-usage
+python3 Tests/rust_live_accounts.py terminal/target/release/token-usage
+python3 Tests/rust_desktop_reads.py terminal/target/release/token-usage
 ```
 
 ---
