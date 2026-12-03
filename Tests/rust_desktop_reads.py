@@ -26,7 +26,7 @@ def verify(binary, root):
     ]
     data_path = root / "usage.json"
     data_path.write_text(json.dumps({row["eventID"]: row for row in rows}), encoding="utf-8")
-    (root / "settings.json").write_text(json.dumps({"menuBarOptions": {"label": "tokensToday"}}), encoding="utf-8")
+    (root / "settings.json").write_text(json.dumps({"menuBarOptions": {"label": "tokensToday", "tokenTrend": "total"}}), encoding="utf-8")
     index = 0
     with subprocess.Popen([binary, "__desktop-rpc"], env=env, text=True, encoding="utf-8",
                           stdin=subprocess.PIPE, stdout=subprocess.PIPE) as child:
@@ -48,11 +48,16 @@ def verify(binary, root):
             ("root", 24), ("agent", 24)]
         assert rpc("conversations", origin="local", project="A", offset=1)["rows"] == []
         for host, tokens in [("local", 48), ("remote:runner", 24), ("all", 72)]:
-            result = rpc("tray", origin=host, trend="total")
+            result = rpc("tray", origin=host)
             assert result["cards"]["week"]["total"]["sum"] == tokens
-            assert sum(point["total"] or 0 for point in result["trend"]) == tokens
+            assert len(result["trend"]) == 30 and sum(point["total"] or 0 for point in result["trend"]) == tokens
             assert result["models"] == [{"name": "model", "tokens": tokens, "share": 1}]
             assert 145 <= len(result["activity"]) <= 155
+        assert len(rpc("tray", trend="total")["trend"]) == 30
+        assert len(rpc("tray", trend="week")["trend"]) == 7
+        assert rpc("settings")["menuBarOptions"]["tokenTrend"] == "month"
+        rpc("settings", patch={"menuBarOptions": {"tokenTrend": "day"}})
+        assert rpc("settings")["menuBarOptions"]["tokenTrend"] == "last24h"
         # The previous calendar day can contribute to a rolling period. The old four-day record cannot.
         for host in ["local", "remote:runner"]:
             rolling = rpc("tray", origin=host, trend="last24h")

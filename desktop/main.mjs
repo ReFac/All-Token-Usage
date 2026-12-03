@@ -604,9 +604,13 @@ async function smokeCheck() {
       const until = Date.now() + 12_000
       passed = false
       while (Date.now() < until) {
-        passed = await quickView.webContents.executeJavaScript(
-          'document.documentElement.dataset.ready === "true" && document.querySelector("main")?.textContent.includes("Activity calendar")'
-        )
+        passed = await quickView.webContents.executeJavaScript(`(() => {
+          const picker = document.querySelector('select[aria-label="Trend period"]')
+          const choices = [...(picker?.options || [])].map(option => option.value).join(',')
+          return document.documentElement.dataset.ready === 'true' && choices === 'last24h,week,month' &&
+            document.querySelector('main')?.textContent.includes('Activity calendar') &&
+            document.querySelector('.tray-summary')?.textContent.includes('Today')
+        })()`)
         if (passed) break
         await new Promise(resolve => setTimeout(resolve, 180))
       }

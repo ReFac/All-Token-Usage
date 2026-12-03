@@ -664,11 +664,7 @@ fn menu(store: &state::Object, patch: &Value, providers: &[&str]) -> Validation<
                 field
             )?),
             "menuTab" => json!(choice(value, &["plans", "tokens"], field)?),
-            "tokenTrend" => json!(choice(
-                value,
-                &["day", "last24h", "week", "month", "total"],
-                field
-            )?),
+            "tokenTrend" => json!(state::menu_trend(value).ok_or("Invalid tokenTrend.")?),
             "textLayout" => json!(choice(value, &["single", "double"], field)?),
             "showPlanQuota" => {
                 let enabled = boolean(value, field)?;

@@ -35,16 +35,17 @@ import Testing
     #expect(details.activity.first?.date == formatter.date(from: "2026-06-29T16:00:00Z"))
     #expect(details.activity.last?.tokens == 110)
     #expect(details.activity.dropLast().last?.tokens == 90)
-    #expect(details.trends[.day]?.count == 24)
-    #expect(details.trends[.day]?.first?.tokens == 110)
+    #expect(details.trends[.last24h]?.count == 24)
+    #expect(details.trends[.last24h]?.compactMap(\.tokens) == [90, 110])
     #expect(details.models[.week]?.map(\.name) == ["test-a", "test-b"])
     #expect(details.models[.week]?.first?.share == 0.55)
 }
 
-@Test func menuTokenTotalTrendBoundsBucketCountWithoutLosingUsage() throws {
+@Test func menuTokenTrendOffersOnlyThreeRecentRanges() throws {
+    #expect(MenuTokenTrendRange.allCases == [.last24h, .week, .month])
     let calendar = Calendar(identifier: .gregorian)
     let today = calendar.startOfDay(for: Date())
-    let first = try #require(calendar.date(byAdding: .day, value: -399, to: today))
+    let first = try #require(calendar.date(byAdding: .day, value: -30, to: today))
     var snapshot = UsageSnapshot()
     snapshot.records = [
         UsageRecord(provider: .codex, conversationID: "c", eventID: "old", model: "test", timestamp: first,
@@ -52,10 +53,10 @@ import Testing
         UsageRecord(provider: .codex, conversationID: "c", eventID: "new", model: "test", timestamp: today,
                     tokens: TokenCounts(total: 124)),
     ]
-    let analytics = MenuTokenAnalytics(snapshot: snapshot, now: today, calendar: calendar)
-    let trend = try #require(analytics.trends[.total])
-    #expect(trend.count <= 60)
-    #expect(trend.compactMap(\.tokens).reduce(0, +) == 754)
+    let analytics = MenuTokenAnalytics(snapshot: snapshot, now: today.addingTimeInterval(1), calendar: calendar)
+    #expect(analytics.trends.mapValues(\.count) == [.last24h: 24, .week: 7, .month: 30])
+    #expect(analytics.trends.values.allSatisfy { $0.compactMap(\.tokens) == [124] })
+    #expect(analytics.models.values.allSatisfy { $0.first?.tokens == 124 })
 }
 
 @Test func menuTokenHostFiltersCardsCalendarTrendAndModels() throws {
@@ -82,7 +83,7 @@ import Testing
     let settings = try JSONDecoder().decode(AppSettings.self, from: JSONEncoder().encode(snapshot.settings))
     #expect(settings.menuBar.tokenUsageHost == savedOrigin)
     let remote = MenuTokenAnalytics(snapshot: snapshot, now: now, calendar: calendar, origin: settings.menuBar.tokenUsageHost)
-    for range in [MenuTokenTrendRange.day, .last24h, .week, .month] {
+    for range in MenuTokenAnalytics.SummaryRange.allCases {
         #expect(remote.cards[range]?.total.sum == 50)
         #expect(remote.cards[range]?.cost.estimatedUSD == 2)
     }
@@ -125,7 +126,7 @@ import Testing
     #expect(withoutLeapDay.activity.count == 365)
 }
 
-@Test func threeMonthActivityExcludesOlderDaysWithoutChangingAllTimeTrend() throws {
+@Test func threeMonthActivityRetainsDaysOutsideMonthlyTrend() throws {
     var calendar = Calendar(identifier: .gregorian)
     calendar.timeZone = .gmt
     let formatter = ISO8601DateFormatter()
@@ -143,8 +144,22 @@ import Testing
     #expect(analytics.activity.count == 92)
     #expect(analytics.activity.first?.date == first)
     #expect(analytics.activity.compactMap(\.tokens) == [20])
-    #expect(analytics.trends[.total]?.compactMap(\.tokens).reduce(0, +) == 30)
-    #expect(analytics.models[.total]?.first?.tokens == 30)
+    #expect(analytics.trends[.month]?.compactMap(\.tokens) == [])
+    #expect(analytics.models.isEmpty)
+}
+
+@Test func menuTokenTrendReadsPreviouslySavedRanges() throws {
+    let baseline = try JSONEncoder().encode(MenuBarPreferences())
+    let fields = try #require(JSONSerialization.jsonObject(with: baseline) as? [String: Any])
+    for (value, expected) in [("day", MenuTokenTrendRange.last24h), ("total", .month), ("week", .week)] {
+        var stored = fields
+        stored["tokenTrend"] = value
+        let data = try JSONSerialization.data(withJSONObject: stored)
+        let preferences = try JSONDecoder().decode(MenuBarPreferences.self, from: data)
+        #expect(preferences.tokenTrendRange == expected)
+        let migrated = try JSONSerialization.jsonObject(with: JSONEncoder().encode(preferences)) as? [String: Any]
+        #expect(migrated?["tokenTrend"] as? String == expected.rawValue)
+    }
 }
 
 @Test func menuOrderAndTokenSectionsStayIndependentOfDashboardPreferences() throws {
@@ -156,7 +171,7 @@ import Testing
     settings.moveMenuBarProvider(.claude, toward: .codex)
     settings.menuBar.preferredTab = .tokens
     settings.menuBar.tokenSections.models = false
-    settings.menuBar.tokenTrendRange = .total
+    settings.menuBar.tokenTrendRange = .month
     settings.menuBar.showsMultipleAccountLabels = true
 
     let decoded = try JSONDecoder().decode(AppSettings.self, from: JSONEncoder().encode(settings))
@@ -164,7 +179,7 @@ import Testing
     #expect(decoded.orderedMenuBarProviders.prefix(4) == [.gemini, .claude, .codex, .cursor])
     #expect(decoded.menuBar.preferredTab == .tokens)
     #expect(!decoded.menuBar.tokenSections.models)
-    #expect(decoded.menuBar.tokenTrendRange == .total)
+    #expect(decoded.menuBar.tokenTrendRange == .month)
     #expect(decoded.menuBar.showsMultipleAccountLabels)
 }
 

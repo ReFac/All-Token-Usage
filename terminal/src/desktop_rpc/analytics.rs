@@ -598,13 +598,7 @@ impl Data {
             .get("trend")
             .filter(|v| !v.is_null() && v.as_str() != Some(""))
             .or_else(|| menu.get("tokenTrend"))
-            .map(|v| {
-                super::choice(
-                    v,
-                    &["day", "last24h", "week", "month", "total"],
-                    "tray period",
-                )
-            })
+            .map(|v| crate::state::menu_trend(v).ok_or("Invalid tray period."))
             .transpose()?
             .unwrap_or("week");
         let rolling_start = now - chrono::Duration::hours(24);
@@ -622,14 +616,14 @@ impl Data {
             .collect();
         let cutoffs = [today, today - Days::new(6), today - Days::new(29)];
         let mut recent = [Summary::default(), Summary::default(), Summary::default()];
-        let mut totals = BTreeMap::<NaiveDate, u128>::new();
+        let mut active_days = BTreeSet::new();
         let mut counts = BTreeMap::<&str, u128>::new();
         let mut selected = Vec::new();
-        let since = match trend {
-            "day" => Some(cutoffs[0]),
-            "week" => Some(cutoffs[1]),
-            "month" => Some(cutoffs[2]),
-            _ => None,
+        let hourly = trend == "last24h";
+        let since = if trend == "week" {
+            cutoffs[1]
+        } else {
+            cutoffs[2]
         };
         for row in &rows {
             let day = row
@@ -638,8 +632,8 @@ impl Data {
                 .map(|date| date.with_timezone(&Local).date_naive());
             let total = row.tokens.measures()[0];
             if let Some(day) = day {
-                if let Some(value) = total {
-                    *totals.entry(day).or_default() += u128::from(value);
+                if total.is_some_and(|value| value > 0) {
+                    active_days.insert(day);
                 }
                 if day >= cutoffs[2] {
                     let item = Priced::new(row, &mut self.prices, false);
@@ -653,15 +647,13 @@ impl Data {
                     }
                 }
             }
-            let included = if trend == "last24h" {
+            let included = if hourly {
                 row.stamp.is_some_and(|t| t >= rolling_start && t < now)
             } else {
-                since.is_none_or(|cutoff| day.is_some_and(|day| day >= cutoff))
+                day.is_some_and(|day| day >= since)
             };
             if included {
-                if trend != "total" {
-                    selected.push(*row);
-                }
+                selected.push(*row);
                 if let Some(tokens) = total {
                     *counts
                         .entry(row.model.as_deref().unwrap_or("Unknown model"))
@@ -671,36 +663,10 @@ impl Data {
         }
         let months = setting_months(&self.config, true);
         let activity = calendar::buckets(rows, None, None, "all", months, today, false).activity;
-        let active_days = totals.values().filter(|value| **value > 0).count();
         let bounded = |sum: u128| sum.min(i64::MAX as u128) as u64;
-        let points = if let Some(&first) = totals.keys().next().filter(|_| trend == "total") {
-            let days = (today - first).num_days().max(0) as u64 + 1;
-            let step = days.div_ceil(60).max(1);
-            let mut sums = vec![None::<u128>; days.div_ceil(step) as usize];
-            for (date, value) in totals {
-                *sums[(date - first).num_days() as usize / step as usize].get_or_insert(0) += value;
-            }
-            sums.into_iter().enumerate().map(|(i,sum)| json!({"date":(first+Days::new(i as u64*step)).to_string(),"total":sum.map(bounded)})).collect()
-        } else if trend == "total" {
-            vec![]
-        } else {
-            let period = if trend == "day" { "today" } else { trend };
-            let (lower, upper) = calendar::bounds(period, params, now)?;
-            let chart = calendar::buckets(
-                selected,
-                lower,
-                upper,
-                period,
-                months,
-                today,
-                matches!(trend, "day" | "last24h"),
-            );
-            if matches!(trend, "day" | "last24h") {
-                chart.hourly
-            } else {
-                chart.daily
-            }
-        };
+        let (lower, upper) = calendar::bounds(trend, params, now)?;
+        let chart = calendar::buckets(selected, lower, upper, trend, months, today, hourly);
+        let points = if hourly { chart.hourly } else { chart.daily };
         let total: u128 = counts.values().sum();
         let mut models: Vec<_> = counts.into_iter().filter(|(_, value)| *value > 0).collect();
         models.sort_by(|(an, av), (bn, bv)| {
@@ -709,7 +675,7 @@ impl Data {
         });
         let models: Vec<_> = models.into_iter().map(|(name,value)| json!({"name":name,"tokens":bounded(value),"share":value as f64 / total as f64})).collect();
         Ok(
-            json!({"cards":{"day":recent[0].json(false),"last24h":rolling.json(false),"week":recent[1].json(false),"month":recent[2].json(false)},"trend":points,"models":models,"activity":activity,"activeDays":active_days}),
+            json!({"cards":{"day":recent[0].json(false),"last24h":rolling.json(false),"week":recent[1].json(false),"month":recent[2].json(false)},"trend":points,"models":models,"activity":activity,"activeDays":active_days.len()}),
         )
     }
 }

@@ -183,7 +183,7 @@ function tokenPanels(ctx) {
     elements.push(panel(null,
       e('div', { class: 'panel-header' }, e('h2', {}, t('Trend', '趋势')),
         picker(t('Trend period', '趋势周期'), trend, [
-          ['day', t('Today', '今天')], ['last24h', t('24 hours','24 小时')], ['week', t('Week', '一周')], ['month', t('Month', '一月')], ['total', t('Total', '全部')]
+          ['last24h', t('24 hours', '24 小时')], ['week', t('Week', '周')], ['month', t('Month', '月')]
         ], value => ctx.perform(() => ctx.patch({ menuBarOptions: { tokenTrend: value } })))),
       smoothTrend(rows, ctx)))
   }

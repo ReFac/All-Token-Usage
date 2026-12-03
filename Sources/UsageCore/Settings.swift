@@ -102,8 +102,17 @@ public enum MenuBarTab: String, CaseIterable, Codable, Sendable, Identifiable {
 }
 
 public enum MenuTokenTrendRange: String, CaseIterable, Codable, Sendable, Identifiable {
-    case day, last24h, week, month, total
+    case last24h, week, month
     public var id: String { rawValue }
+
+    public init(from decoder: any Decoder) throws {
+        let value = try decoder.singleValueContainer().decode(String.self)
+        self = switch value {
+        case "day": .last24h
+        case "total": .month
+        default: Self(rawValue: value) ?? .week
+        }
+    }
 }
 
 public struct MenuTokenSections: Codable, Equatable, Sendable {

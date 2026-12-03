@@ -32,6 +32,15 @@ pub fn merged(parent: &Object, key: &str, mut base: Object) -> Object {
     base
 }
 
+pub(crate) fn menu_trend(value: &Value) -> Option<&'static str> {
+    match value.as_str()? {
+        "day" | "last24h" => Some("last24h"),
+        "week" => Some("week"),
+        "total" | "month" => Some("month"),
+        _ => None,
+    }
+}
+
 pub fn menu_options(fields: &Object) -> Object {
     let mut menu = merged(fields, "menuBarOptions", menu_defaults());
     if matches!(
@@ -39,6 +48,12 @@ pub fn menu_options(fields: &Object) -> Object {
         Some("tokensToday" | "spendToday")
     ) {
         menu.insert("label".into(), json!("quota"));
+    }
+    if let Some(trend) = menu.get("tokenTrend") {
+        menu.insert(
+            "tokenTrend".into(),
+            json!(menu_trend(trend).unwrap_or("week")),
+        );
     }
     menu
 }

@@ -152,7 +152,7 @@ const SETTINGS: &[(&str, &str)] = &[
     ("menu-tab", "plans|tokens"),
     ("menu-token-host", "all|local|remote:SSH_HOST"),
     ("menu-token-sections", "cards,heatmap,trend,models|all"),
-    ("menu-trend", "day|last24h|week|month|total"),
+    ("menu-trend", "last24h|week|month"),
     ("menu-order", "configured|mostUsed|nearestReset|name"),
     ("update-feed", "HTTPS_URL|off"),
     ("update-auto", "on|off"),

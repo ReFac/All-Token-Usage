@@ -90,7 +90,7 @@ struct MenuTokensDashboard: View {
 
     private func cards(_ data: MenuTokenAnalytics) -> some View {
         HStack(spacing: 6) {
-            ForEach([MenuTokenTrendRange.day, .last24h, .week, .month]) { range in
+            ForEach(MenuTokenAnalytics.SummaryRange.allCases) { range in
                 let summary = data.cards[range]
                 let total = summary.map { tokenLabel($0.total) } ?? "—"
                 VStack(alignment: .leading, spacing: 3) {
@@ -150,7 +150,7 @@ struct MenuTokensDashboard: View {
     }
 
     private func axisLabel(_ time: Date, range: MenuTokenTrendRange) -> String {
-        let style: Date.FormatStyle = (range == .day || range == .last24h) ? .dateTime.hour().minute() : .dateTime.month(.abbreviated).day()
+        let style: Date.FormatStyle = range == .last24h ? .dateTime.hour().minute() : .dateTime.month(.abbreviated).day()
         return time.formatted(style.locale(l.locale))
     }
 
@@ -201,21 +201,20 @@ struct MenuTokensDashboard: View {
 extension MenuTokenTrendRange {
     func title(_ l: AppLanguage) -> String {
         switch self {
-        case .day: l.text("Today", "今天")
         case .last24h: l.text("24h", "24 小时")
         case .week: l.text("Week", "周")
         case .month: l.text("Month", "月")
-        case .total: l.text("Total", "全部")
         }
     }
+}
 
+private extension MenuTokenAnalytics.SummaryRange {
     func cardTitle(_ l: AppLanguage) -> String {
         switch self {
         case .day: l.text("Today", "今天")
         case .last24h: l.text("24h", "24 小时")
         case .week: l.text("Last 7 days", "最近 7 天")
         case .month: l.text("Last 30 days", "最近 30 天")
-        case .total: title(l)
         }
     }
 }
