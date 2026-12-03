@@ -47,7 +47,7 @@ struct LiveOutputSpeedPanel: View {
                     }
                 }.labelsHidden().fixedSize()
                 Button(l.text("Update frequency", "更新频率"), systemImage: "gearshape") {
-                    model.settingsHost = .local
+                    model.settingsHost = selectedOrigin
                     model.settingsPage = .checks
                     model.page = .settings
                 }
@@ -61,10 +61,9 @@ struct LiveOutputSpeedPanel: View {
                 if reading.sessions.isEmpty {
                     Text(l.text("Waiting for a CLI to report output…", "等待 CLI 报告输出…")).foregroundStyle(.secondary)
                 } else {
-                    let seconds = reading.windowSeconds
                     HStack(alignment: .firstTextBaseline) {
                         Text(rate(reading.tokensPerSecond)).font(.title2.monospacedDigit().weight(.semibold))
-                        Text(l.text("Average over the last \(seconds) s", "近 \(seconds) 秒平均"))
+                        Text(averageLabel(reading))
                             .font(.caption).foregroundStyle(.secondary)
                     }
                     ForEach(reading.families) { family in
@@ -128,20 +127,33 @@ struct LiveOutputSpeedPanel: View {
             + l.text(" tokens/s", " Token/秒")
     }
 
+    private func averageLabel(_ reading: LiveOutputSpeed) -> String {
+        let windows = reading.averagingWindows
+        if windows.count > 1 {
+            return l.text("Combined device rates", "各主机平均速度合计")
+        }
+        let seconds = windows.first ?? reading.windowSeconds
+        return l.text("Average over the last \(seconds) s", "近 \(seconds) 秒平均")
+    }
+
     private func observe(_ selection: Selection) async {
         reading = nil
         failed = false
         expanded.removeAll()
         var observer = LiveOutputSpeed.Observer()
         while !Task.isCancelled {
+            var delay = selection.interval
             do {
-                var rows = try await model.liveOutputRecords(provider: selection.provider, origin: selection.origin)
+                let inspection = try await model.liveOutputInspection(provider: selection.provider, origin: selection.origin)
+                var rows = inspection.records
                 try Task.checkCancellation()
                 if let project = selection.project {
                     rows = rows.filter { $0.project == project.path && $0.origin == project.origin }
                 }
                 reading = observer.sample(rows, at: .now, interval: selection.interval,
-                                          inventory: model.snapshot.conversationInventory)
+                                          inventory: model.snapshot.conversationInventory,
+                                          originIntervals: inspection.originIntervals, includesLocal: selection.origin.includes(nil))
+                delay = inspection.checkInterval(local: selection.interval, for: selection.origin)
                 if let reading { expanded.formIntersection(reading.families.map(\.id)) }
                 failed = false
             } catch is CancellationError {
@@ -149,14 +161,29 @@ struct LiveOutputSpeedPanel: View {
             } catch {
                 failed = true
             }
-            try? await Task.sleep(for: .seconds(selection.interval), tolerance: .seconds(1))
+            try? await Task.sleep(for: .seconds(delay), tolerance: .seconds(1))
         }
     }
 }
 
 struct LiveOutputSpeedPreferences: View {
     let model: UsageAppModel
+    var host: UsageOrigin = .local
     @State private var minutes = ""
+
+    private var override: Int? {
+        if case .remote(let name) = host { return model.snapshot.remoteHostSettings[name]?.liveSpeedSeconds }
+        return model.settings.liveSpeedSeconds
+    }
+
+    private var recommended: Int {
+        if case .remote(let name) = host {
+            return model.snapshot.remoteHostSettings[name]?.defaultLiveSpeedSeconds ?? HostPerformance.standardSpeedSeconds
+        }
+        return LiveOutputSpeed.defaultInterval
+    }
+
+    private var saved: Int { override ?? recommended }
 
     var body: some View {
         let l = model.language
@@ -168,20 +195,18 @@ struct LiveOutputSpeedPreferences: View {
                     .monospacedDigit().frame(width: 125)
                 Text(l.text("min", "分钟")).foregroundStyle(.secondary)
                 Spacer()
-                Button(l.text("Save interval", "保存频率")) {
-                    if let interval { model.modifySettings { $0.liveSpeedSeconds = interval } }
-                }
-                .disabled(interval == nil || interval == model.settings.liveSpeedInterval)
+                Button(l.text("Save interval", "保存频率")) { model.saveLiveSpeed(on: host, seconds: interval) }
+                    .disabled(interval == nil || interval == saved || model.isRefreshing)
+                Button(l.text("Use default", "恢复默认")) { model.saveLiveSpeed(on: host, seconds: nil) }
+                    .disabled(override == nil || model.isRefreshing)
             }
-            Text(l.text("Enter 0.25–1 minute. Runs while the Output token speed page is open.",
-                        "可设为 0.25–1 分钟。在「输出 Token 速度」页面打开时更新。"))
+            let defaultMinutes = PollingInterval.format(minutesFrom: recommended)
+            Text(l.text("Enter 0.25–10 minutes. This host defaults to \(defaultMinutes) min.",
+                        "可设为 0.25–10 分钟。本主机默认 \(defaultMinutes) 分钟。"))
                 .font(.caption).foregroundStyle(.secondary)
         }
         .dashboardPanel()
-        .onAppear { minutes = PollingInterval.format(minutesFrom: model.settings.liveSpeedInterval) }
-        .onChange(of: model.settings.liveSpeedInterval) {
-            minutes = PollingInterval.format(minutesFrom: model.settings.liveSpeedInterval)
-        }
+        .onChange(of: saved, initial: true) { minutes = PollingInterval.format(minutesFrom: saved) }
     }
 }
 
@@ -193,9 +218,13 @@ struct OutputTokenSpeedView: View {
         VStack(alignment: .leading, spacing: 12) {
             if let average = speed.average, let peak = speed.peak,
                let first = speed.latestHour.first, let last = speed.latestHour.last {
-                HStack(spacing: 22) {
-                    metric(language.text("Average per active minute", "活跃分钟平均"), average)
-                    metric(language.text("Peak minute", "峰值分钟"), peak.tokens)
+                ViewThatFits(in: .horizontal) {
+                    HStack(alignment: .top, spacing: 22) {
+                        metrics(average: average, peak: peak)
+                    }
+                    VStack(alignment: .leading, spacing: 10) {
+                        metrics(average: average, peak: peak)
+                    }
                 }
                 Text(language.text("Latest recorded hour", "最近有记录的一小时"))
                     .font(.caption.weight(.medium)).foregroundStyle(.secondary)
@@ -261,10 +290,21 @@ struct OutputTokenSpeedView: View {
         .dashboardPanel()
     }
 
+    @ViewBuilder
+    private func metrics(average: Double, peak: OutputTokenSpeed.Minute) -> some View {
+        metric(language.text("Average per active minute", "活跃分钟平均"), average)
+        if let hourPeak = speed.latestHourPeak ?? speed.latestHour.max(by: { $0.tokens < $1.tokens }) {
+            metric(language.text("Latest hour peak", "该小时峰值"), hourPeak.tokens)
+                .help(hourPeak.start.formatted(.dateTime.hour().minute().locale(language.locale)))
+        }
+        metric(language.text("Selected range peak", "范围内峰值"), peak.tokens)
+    }
+
     private func metric(_ title: String, _ value: Double) -> some View {
         VStack(alignment: .leading, spacing: 4) {
             Text(TokenCountDisplay.compact(value) + " " + language.text("tokens/min", "Token/分钟"))
                 .font(.title3.monospacedDigit().weight(.semibold))
+                .fixedSize()
             Text(title).font(.caption).foregroundStyle(.secondary)
         }
     }

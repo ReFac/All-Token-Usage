@@ -331,9 +331,12 @@ impl Local<'_> {
             .iter()
             .filter_map(|r| Some((r["provider"].as_str()?.to_owned(), r.clone())))
             .collect();
-        hosts::clean(
-            &json!({"accounts":rows,"sources":sources,"polling":polling,"checkedAt":now()}),
-        )
+        hosts::clean(&json!({
+            "accounts":rows,"sources":sources,"polling":polling,"checkedAt":now(),
+            "defaultPollingSeconds": crate::performance::poll_seconds(),
+            "defaultLiveSpeedSeconds": crate::performance::live_seconds(),
+            "liveSpeedSeconds": self.config["liveSpeedSeconds"]
+        }))
     }
     fn views(
         &self,
@@ -580,8 +583,39 @@ pub fn snapshot(
     }))
 }
 
-/// Build the wire-format cached metadata for an SSH collector using only local files.
-pub(crate) fn local_host_metadata(root: &Path) -> Result<Value> {
+/// Reuse a host's usage and installation discovery while its quotas are being refreshed.
+pub(crate) struct LocalHostMetadata {
+    config: Value,
+    sources: Value,
+    usage: analytics::Revision,
+    settings: analytics::Revision,
+}
+
+impl LocalHostMetadata {
+    pub(crate) fn snapshot(&self, root: &Path, after_refresh: bool) -> Result<Value> {
+        // A quota refresh can also import Cursor usage, and settings may be changed separately.
+        if after_refresh
+            && (self.usage != analytics::revision(root, "usage.json")?
+                || self.settings != analytics::revision(root, "settings.json")?)
+        {
+            return local_host_metadata(root)?.snapshot(root, false);
+        }
+        snapshot(
+            root,
+            &self.config,
+            &json!({"origin":"local"}),
+            SourceView {
+                counts: &analytics::Counts::new(),
+                sources: self.sources.clone(),
+                order: &[],
+                revision: "",
+            },
+            View::LocalHost,
+        )
+    }
+}
+
+pub(crate) fn local_host_metadata(root: &Path) -> Result<LocalHostMetadata> {
     #[derive(Default)]
     struct LocalProviders(HashSet<String>);
     impl<'de> serde::Deserialize<'de> for LocalProviders {
@@ -617,6 +651,8 @@ pub(crate) fn local_host_metadata(root: &Path) -> Result<Value> {
             input.deserialize_map(Reader)
         }
     }
+    let usage = analytics::revision(root, "usage.json")?;
+    let settings = analytics::revision(root, "settings.json")?;
     let config = state::settings(root).map_err(|e| e.to_string())?;
     let state = read(root, "observations.json")?;
     let mut providers = store::read::<LocalProviders>(root, "usage.json")
@@ -650,16 +686,10 @@ pub(crate) fn local_host_metadata(root: &Path) -> Result<Value> {
             sources.push(Value::Object(s));
         }
     }
-    snapshot(
-        root,
-        &config,
-        &json!({"origin":"local"}),
-        SourceView {
-            counts: &analytics::Counts::new(),
-            sources: json!(sources),
-            order: &[],
-            revision: "",
-        },
-        View::LocalHost,
-    )
+    Ok(LocalHostMetadata {
+        config,
+        sources: Value::Array(sources),
+        usage,
+        settings,
+    })
 }

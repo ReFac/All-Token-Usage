@@ -1,7 +1,7 @@
 use super::{EXTENDED_IDS, columns, open, read_extended};
-use crate::extended::InstallationDiscovery;
-use serde_json::{Value, json};
-use std::collections::HashSet;
+use crate::{agent::SourceReading, extended::InstallationDiscovery};
+use serde_json::Value;
+use std::collections::{BTreeMap, HashSet};
 use std::ffi::OsStr;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -406,7 +406,7 @@ fn files(roots: &Roots, name: &str, override_path: Option<&Path>) -> Vec<PathBuf
     paths.retain(|p| p.is_file() && p.canonicalize().is_ok_and(|k| seen.insert(k)));
     paths
 }
-pub fn scan_extended(data: &Value) -> io::Result<Value> {
+pub fn scan_extended(data: &Value) -> io::Result<BTreeMap<String, SourceReading>> {
     let home = Path::new(
         data["home"]
             .as_str()
@@ -421,7 +421,7 @@ pub fn scan_extended(data: &Value) -> io::Result<Value> {
     });
     let roots = Roots::new(home, &data["environment"], platform);
     let mut discovery = InstallationDiscovery::new(home, roots.env);
-    let mut result = serde_json::Map::new();
+    let mut result = BTreeMap::new();
     for spec in data["sources"]
         .as_array()
         .ok_or_else(|| io::Error::other("Missing source list"))?
@@ -519,12 +519,22 @@ pub fn scan_extended(data: &Value) -> io::Result<Value> {
                 .unwrap_or_else(|| roots.path("KIRO_HOME", home.join(".kiro")))
                 .join("settings")
                 .exists();
-        let mut row = json!({"provider":name,"detected":!paths.is_empty()||config||discovery.has(name),"files":n,"failures":failures,"records":records,"note":note});
-        if matches!(name, "qoder" | "qoder-cn") && spec["quota"].as_bool() == Some(true) {
-            row["quota"] =
-                super::quota::read(&roots, name, override_path.as_deref()).unwrap_or_default();
-        }
-        result.insert(name.into(), row);
+        let quota = (matches!(name, "qoder" | "qoder-cn") && spec["quota"] == true).then(|| {
+            super::quota::read(&roots, name, override_path.as_deref()).unwrap_or_default()
+        });
+        result.insert(
+            name.into(),
+            SourceReading {
+                provider: name.into(),
+                detected: !paths.is_empty() || config || discovery.has(name),
+                files: n,
+                failures,
+                records,
+                note: Some(note),
+                quota,
+                turns: None,
+            },
+        );
     }
-    Ok(Value::Object(result))
+    Ok(result)
 }

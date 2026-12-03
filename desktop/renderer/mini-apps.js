@@ -55,10 +55,12 @@ export function renderSkillsManager(container, view) {
       }
     }
   }
-  const visibleTargets = state.targets.filter(target => !state.hiddenTargets.has(target.id))
+  const availableTargets = state.targets.filter(target => target.available !== false)
+  const visible = target => target.available !== false && !state.hiddenTargets.has(target.id)
+  const visibleTargets = state.targets.filter(visible)
   const configure = async () => {
     const hidden = new Set(state.hiddenTargets)
-    const controls = state.targets.map(target => {
+    const controls = availableTargets.map(target => {
       const control = checkbox(!hidden.has(target.id), on => on ? hidden.delete(target.id) : hidden.add(target.id))
       return { target, control }
     })
@@ -66,12 +68,15 @@ export function renderSkillsManager(container, view) {
       [['24', t('24 hours', '24 小时')], ['168', t('7 days', '7 天')], ['720', t('30 days', '30 天')]])
     const selection = await view.form(t('Skill CLI settings', 'Skill 栏设置'), [
       e('p', { class: 'muted' }, t('Choose the CLI tools available in the installation and uninstall lists.', '选择安装和卸载面板中显示的 CLI。')),
-      e('fieldset', { class: 'skill-target-options' }, e('legend', {}, 'CLI'),
-        controls.map(({target, control}) => e('label', {}, control, target.name))),
+      controls.length ? e('fieldset', { class: 'skill-target-options' }, e('legend', {}, 'CLI'),
+        controls.map(({target, control}) => e('label', {}, control, target.name)))
+        : e('p', { class: 'muted' }, t('No supported CLI tools detected on this host.', '此主机未检测到支持的 CLI。')),
       e('label', { class: 'form-row' }, t('Keep history', '记录保留时间'), retention),
       button(t('Select all', '全选'), () => {
-        hidden.clear()
-        for (const {control} of controls) control.checked = true
+        for (const {target, control} of controls) {
+          hidden.delete(target.id)
+          control.checked = true
+        }
       }, 'quiet')
     ], () => ({ targets: [...hidden], retentionHours: Number(retention.value) }), t('Save', '保存'))
     if (selection) await request('configure', selection)
@@ -82,27 +87,28 @@ export function renderSkillsManager(container, view) {
   const review = async (entry, localSource, targetId) => {
     const result = await request('inspect', { ...entryParams(entry), localSource })
     if (!result?.preview || container.dataset.page !== 'miniApps') return
+    const reviewTargets = state.targets.filter(visible)
     const skill = result.preview.entry
     const previous = installedForEntry(skill)
     const selected = new Set(previous?.enabled || [])
     const fixed = new Set([...(previous?.locked ?? []), ...(previous?.external ?? [])])
-    for (const id of targetId ? [targetId] : visibleTargets.map(target => target.id)) {
+    for (const id of targetId ? [targetId] : reviewTargets.map(target => target.id)) {
       if (!fixed.has(id)) selected.add(id)
     }
     const chosen = await view.form(skill.name, [
       skill.description && e('p', { class: 'muted' }, skill.description),
       e('pre', { class: 'skill-manifest', tabindex: 0 }, result.preview.manifest),
-      e('fieldset', { class: 'skill-target-options' }, e('legend', {}, t('Sync to', '同步到')),
-        visibleTargets.map(target => {
+      reviewTargets.length ? e('fieldset', { class: 'skill-target-options' }, e('legend', {}, t('Sync to', '同步到')),
+        reviewTargets.map(target => {
           const existing = fixed.has(target.id)
           const control = checkbox(selected.has(target.id) || existing, on => on ? selected.add(target.id) : selected.delete(target.id))
           control.disabled = existing
           control.setAttribute('aria-label', target.name)
           return e('label', { class: 'skill-review-target' }, control, mark(target, previous), target.name)
-        }))
+        })) : e('p', { class: 'muted' }, t('No CLI targets available.', '没有可用的 CLI 目标。'))
     ], () => [...selected], t('Install and sync', '安装并同步'))
     if (!chosen) return
-    if (visibleTargets.some(target => chosen.includes(target.id))) {
+    if (reviewTargets.some(target => chosen.includes(target.id))) {
       if (localSource && previous?.managed) await request('set', { slug: skill.slug, targets: chosen })
       else await request('install', { ...entryParams(skill), localSource, targets: chosen })
     }

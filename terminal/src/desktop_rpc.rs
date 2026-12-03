@@ -134,7 +134,7 @@ pub fn serve(root: &Path) -> io::Result<()> {
                     Err(error) => json!({"id":id,"error":report::safe(&error.to_string())}),
                 }
             } else if request["method"] == "liveSpeed" {
-                match live.read(root, &mut data, &request["params"]) {
+                match live.read(root, &request["params"]) {
                     Ok(result) => json!({"id":id,"result":result}),
                     Err(error) => json!({"id":id,"error":report::safe(&error.to_string())}),
                 }
@@ -358,7 +358,7 @@ fn read_desktop(
         let label = settings["menuBarOptions"]["label"].as_str();
         let value = if settings["showMenuBar"] == false || label == Some("iconOnly") {
             Value::Null
-        } else if matches!(label, Some("tokensToday" | "spendToday" | "spendTotal")) {
+        } else if label == Some("spendTotal") {
             data.update(root)?;
             data.read("trayLabel", &Value::Null)?
         } else {
@@ -447,10 +447,7 @@ fn read_desktop(
                     }
                 }
             }
-            if matches!(
-                data.config()["menuBarOptions"]["label"].as_str(),
-                Some("tokensToday" | "spendToday" | "spendTotal")
-            ) {
+            if data.config()["menuBarOptions"]["label"] == "spendTotal" {
                 metadata["trayLabel"] = data.read("trayLabel", &Value::Null)?;
             }
             metadata
@@ -614,7 +611,11 @@ pub(crate) fn apply(store: &mut state::Object, patch: &state::Object) -> Validat
             "claudeSwitchPreference" => json!(choice(value, &["ask", "nextLaunch"], field)?),
             "menuBarOptions" => Value::Object(menu(store, value, &providers)?),
             "liveSpeedSeconds" => {
-                json!(integers(&seconds(value)?, 15, 60, "Live output interval")?)
+                if value.is_null() || value == "default" {
+                    Value::Null
+                } else {
+                    json!(integers(&seconds(value)?, 15, 600, "Live output interval")?)
+                }
             }
             "polling" => Value::Object(polling(store, value, &providers)?),
             "dashboardOptions" => Value::Object(layout(store, value)?),
@@ -650,20 +651,10 @@ pub(crate) fn apply(store: &mut state::Object, patch: &state::Object) -> Validat
 }
 
 fn menu(store: &state::Object, patch: &Value, providers: &[&str]) -> Validation<state::Object> {
-    let mut menu = state::merged(store, "menuBarOptions", state::menu_defaults());
+    let mut menu = state::menu_options(store);
     for (field, value) in object(patch, "menu options")? {
         let value = match field.as_str() {
-            "label" => json!(choice(
-                value,
-                &[
-                    "iconOnly",
-                    "tokensToday",
-                    "spendToday",
-                    "spendTotal",
-                    "quota"
-                ],
-                field
-            )?),
+            "label" => json!(choice(value, &["iconOnly", "spendTotal", "quota"], field)?),
             "density" => json!(choice(value, &["compact", "detailed"], field)?),
             "measure" => json!(choice(value, &["used", "remaining"], field)?),
             "quotaWindowPreference" => json!(choice(value, &["fiveHour", "other"], field)?),
@@ -724,7 +715,7 @@ fn seconds(value: &Value) -> Validation<Value> {
         return Ok(Value::Null);
     }
     if text == "default" {
-        return Ok(json!(900));
+        return Ok(json!(crate::performance::poll_seconds()));
     }
     static QUOTED: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(r#"^([0-9]+)\s*["'“”″＂‘’′＇]\s*([0-9]+)["'“”″＂‘’′＇]?$"#).unwrap()
@@ -775,7 +766,7 @@ fn polling(store: &state::Object, patch: &Value, providers: &[&str]) -> Validati
             let initial = if polling.contains_key(provider) {
                 Value::Null
             } else {
-                json!(900)
+                json!(crate::performance::poll_seconds())
             };
             let mut fields = state::merged(
                 &polling,

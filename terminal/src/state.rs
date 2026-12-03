@@ -15,7 +15,7 @@ fn defaults() -> Object {
     .clone()
 }
 
-pub fn menu_defaults() -> Object {
+fn menu_defaults() -> Object {
     json!({
         "label": "quota", "density": "compact", "measure": "used", "order": "configured",
         "quotaWindowPreference": "fiveHour"
@@ -32,11 +32,23 @@ pub fn merged(parent: &Object, key: &str, mut base: Object) -> Object {
     base
 }
 
+pub fn menu_options(fields: &Object) -> Object {
+    let mut menu = merged(fields, "menuBarOptions", menu_defaults());
+    if matches!(
+        menu.get("label").and_then(Value::as_str),
+        Some("tokensToday" | "spendToday")
+    ) {
+        menu.insert("label".into(), json!("quota"));
+    }
+    menu
+}
+
 fn display(mut fields: Object) -> Object {
     fields.insert(
         "menuBarOptions".into(),
-        Value::Object(merged(&fields, "menuBarOptions", menu_defaults())),
+        Value::Object(menu_options(&fields)),
     );
+    crate::performance::describe(&mut fields);
     fields
 }
 
@@ -60,13 +72,59 @@ pub fn change_settings(
 pub fn update(
     root: &Path,
     name: &str,
-    mut fallback: Object,
+    fallback: Object,
     apply: impl FnOnce(&mut Object) -> Result<bool, String>,
 ) -> Result<Object, String> {
-    fn write(root: &Path, name: &str, value: &Object) -> io::Result<()> {
+    update_document(root, name, fallback, apply)
+}
+
+pub(crate) fn update_document<T: serde::de::DeserializeOwned + serde::Serialize + Default>(
+    root: &Path,
+    name: &str,
+    fallback: T,
+    apply: impl FnOnce(&mut T) -> Result<bool, String>,
+) -> Result<T, String> {
+    update_json(root, name, fallback, false, apply)
+}
+
+pub(crate) fn update_cache<T: serde::de::DeserializeOwned + serde::Serialize + Default>(
+    root: &Path,
+    name: &str,
+    apply: impl FnOnce(&mut T) -> Result<bool, String>,
+) -> Result<T, String> {
+    update_json(root, name, T::default(), true, apply)
+}
+
+pub(crate) fn lock(root: &Path, name: &str) -> io::Result<fs::File> {
+    let mut directory = DirBuilder::new();
+    directory.recursive(true);
+    let mut open = OpenOptions::new();
+    open.create(true).read(true).write(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+        directory.mode(0o700);
+        open.mode(0o600);
+    }
+    directory.create(root)?;
+    let file = open.open(root.join(name))?;
+    file.lock()?;
+    Ok(file)
+}
+
+fn update_json<T: serde::de::DeserializeOwned + serde::Serialize + Default>(
+    root: &Path,
+    name: &str,
+    mut fallback: T,
+    cache: bool,
+    apply: impl FnOnce(&mut T) -> Result<bool, String>,
+) -> Result<T, String> {
+    fn write(root: &Path, name: &str, value: &impl serde::Serialize) -> io::Result<()> {
         let mut temporary = tempfile::NamedTempFile::new_in(root)?;
-        serde_json::to_writer(&mut temporary, value)?;
-        temporary.flush()?;
+        let mut buffer = io::BufWriter::new(temporary.as_file_mut());
+        serde_json::to_writer(&mut buffer, value)?;
+        buffer.flush()?;
+        drop(buffer);
         let path = root.join(name);
         for attempt in 0..6 {
             match temporary.persist(&path) {
@@ -85,27 +143,14 @@ pub fn update(
         unreachable!()
     }
 
-    fn lock(root: &Path) -> io::Result<fs::File> {
-        let mut directory = DirBuilder::new();
-        directory.recursive(true);
-        let mut open = OpenOptions::new();
-        open.create(true).read(true).write(true).truncate(false);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
-            directory.mode(0o700);
-            open.mode(0o600);
-        }
-        directory.create(root)?;
-        let file = open.open(root.join(".lock"))?;
-        file.lock()?;
-        Ok(file)
-    }
-
     // All writers of the shared JSON store use this lock before replacing a document.
-    let _lock = lock(root).map_err(|error| error.to_string())?;
+    let _lock = lock(root, ".lock").map_err(|error| error.to_string())?;
     if root.join(name).is_file() {
-        fallback = crate::store::read(root, name).map_err(|error| error.to_string())?;
+        match crate::store::read(root, name) {
+            Ok(saved) => fallback = saved,
+            Err(error) if cache && error.kind() == io::ErrorKind::InvalidData => {}
+            Err(error) => return Err(error.to_string()),
+        }
     }
     if apply(&mut fallback)? {
         write(root, name, &fallback).map_err(|error| error.to_string())?;
@@ -119,9 +164,10 @@ fn mac_settings(fields: &Object) -> Object {
     result.remove("appIcon");
     result.extend(fields.clone());
     if fields.get("menuBarOptions").is_some_and(Value::is_object) {
-        let options = merged(fields, "menuBarOptions", menu_defaults());
+        let options = menu_options(fields);
         result.insert("menuBarOptions".into(), Value::Object(options));
     }
+    crate::performance::describe(&mut result);
     result
 }
 
@@ -202,12 +248,21 @@ pub fn macos_edit(root: &Path) -> Result<(), String> {
                 .map_err(|e| e.to_string())?;
         }
         // EOF without a complete pair aborts the transaction, including on GUI exit.
-        let [before, after]: [Object; 2] =
+        let [mut before, mut after]: [Object; 2] =
             serde_json::from_reader(io::stdin().lock()).map_err(|e| e.to_string())?;
+        for key in [
+            crate::performance::POLLING_KEY,
+            crate::performance::LIVE_KEY,
+        ] {
+            before.remove(key);
+            after.remove(key);
+        }
         if before == after {
             return Ok(false);
         }
         *fields = snapshot;
+        fields.remove(crate::performance::POLLING_KEY);
+        fields.remove(crate::performance::LIVE_KEY);
         apply_projection(fields, &before, &after);
         Ok(true)
     })?;

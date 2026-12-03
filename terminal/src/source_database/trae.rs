@@ -617,7 +617,7 @@ pub(super) fn scan(
     roots: &Roots,
     spec: &Value,
     discovery: &mut InstallationDiscovery,
-) -> Value {
+) -> crate::agent::SourceReading {
     // Only locally supplied process credentials authorize access. Serialized environment overrides are untrusted.
     let secret = |key| std::env::var(key).ok().filter(|s| !s.is_empty());
     let key = (name == "trae").then(|| secret(KEY)).flatten();
@@ -701,8 +701,15 @@ pub(super) fn scan(
         || (!installed_only
             && explicit.is_none()
             && (auth.is_some() || dirs.iter().any(|d| roots.desktop.join(d).is_dir())));
-    json!({"provider":name,"detected":detected,"files":if reading{paths.len()}else{0},"failures":failures,
-        "records":rows.into_iter().map(|r|r.0).collect::<Vec<_>>(),"note":reading.then_some(note)})
+    crate::agent::SourceReading {
+        provider: name.into(),
+        detected,
+        files: if reading { paths.len() } else { 0 },
+        failures,
+        records: rows.into_iter().map(|row| row.0).collect(),
+        note: Some(reading.then_some(note)),
+        ..Default::default()
+    }
 }
 
 #[cfg(test)]

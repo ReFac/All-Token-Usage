@@ -49,8 +49,13 @@ public enum AppIconStyle: String, CaseIterable, Codable, Identifiable, Sendable 
 }
 
 public enum MenuBarLabelStyle: String, CaseIterable, Codable, Sendable, Identifiable {
-    case iconOnly, tokensToday, spendToday, spendTotal, quota
+    case iconOnly, spendTotal, quota
     public var id: String { rawValue }
+
+    public init(from decoder: any Decoder) throws {
+        let value = try decoder.singleValueContainer().decode(String.self)
+        self = Self(rawValue: value) ?? .quota
+    }
 }
 
 public enum MenuBarTextLayout: String, CaseIterable, Codable, Identifiable, Sendable {
@@ -62,6 +67,12 @@ public enum MenuBarTextLayout: String, CaseIterable, Codable, Identifiable, Send
         guard self == .double, items.count > 1 else { return [items[...]] }
         let split = (items.count + 1) / 2
         return [items.prefix(split), items.dropFirst(split)]
+    }
+
+    public static func quotaColumns<Item>(_ items: [Item]) -> [ArraySlice<Item>] {
+        stride(from: 0, to: items.count, by: 2).map { index in
+            items[index..<Swift.min(index + 2, items.count)]
+        }
     }
 }
 
@@ -104,8 +115,24 @@ public struct MenuTokenSections: Codable, Equatable, Sendable {
     public init() {}
 }
 
+public enum SidebarHandleSize: String, Codable, CaseIterable, Sendable {
+    case small, medium, large
+}
+
+public enum SidebarEdge: String, Codable, CaseIterable, Sendable {
+    case left, right
+}
+
 public struct SidebarPreferences: Codable, Equatable, Sendable {
     public var isVisible = false
+    private var autoHide: Bool?
+    public var autoHides: Bool {
+        get { autoHide ?? false }
+        set { autoHide = newValue }
+    }
+    public var handleSize: SidebarHandleSize?
+    public var edge: SidebarEdge?
+    public var display: String?
     public var origin: UsageOrigin = .local
     public var quotaProviders: [Provider] = [.codex, .claude, .antigravity, .cursor]
     public var showsTokens = true
@@ -199,9 +226,24 @@ public enum PollingKind: String, Sendable {
     case usage, quota
 }
 
+public enum HostPerformance {
+    public static let gibibyte: UInt64 = 1_073_741_824
+    public static let standardPollingSeconds = 900
+    public static let standardSpeedSeconds = 15
+    public static let local = defaults(memory: ProcessInfo.processInfo.physicalMemory)
+
+    public static func defaults(memory: UInt64) -> (polling: Int, speed: Int) {
+        switch memory {
+        case 1..<(2 * gibibyte): (2700, 60)
+        case (2 * gibibyte)...(4 * gibibyte): (1800, 30)
+        default: (standardPollingSeconds, standardSpeedSeconds)
+        }
+    }
+}
+
 public struct PollingSettings: Codable, Equatable, Sendable {
     public static let allowedSeconds = 15...86_400
-    public static let defaultIntervalSeconds = 15 * 60
+    public static let defaultIntervalSeconds = HostPerformance.local.polling
     public var usageSeconds: Int?
     public var quotaSeconds: Int?
 
@@ -386,7 +428,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
 
     func validate() throws {
         if let liveSpeedSeconds, !LiveOutputSpeed.allowedIntervals.contains(liveSpeedSeconds) {
-            throw UsageError.invalidData("Enter 0.25–1 minute for live output updates.")
+            throw UsageError.invalidData("Enter 0.25–10 minutes for live output updates.")
         }
         for option in (sourceOptions ?? [:]).values {
             if let path = option.path { _ = try Self.validSourcePath(path) }

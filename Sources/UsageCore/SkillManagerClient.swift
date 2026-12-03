@@ -27,6 +27,7 @@ public enum SkillManagerClient {
     public struct Target: Decodable, Sendable, Identifiable {
         public let id: String
         public let name: String
+        public let available: Bool?
     }
 
     public struct Preview: Decodable, Sendable, Identifiable {

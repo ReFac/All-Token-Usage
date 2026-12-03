@@ -39,6 +39,34 @@ import UsageCore
     #expect(!SettingsLocation.activity.matches("菜单栏 活动日历"))
 }
 
+@MainActor
+@Test func sidebarHandleUsesSelectedSizeAndDisplayEdge() throws {
+    var settings = SidebarPreferences()
+    settings.autoHides = true
+    let display = CGRect(x: -1_440, y: 40, width: 1_440, height: 900)
+    #expect(SidebarLayout.frame(in: display, settings: settings, expanded: false, quotaCount: 0).size
+            == CGSize(width: 7, height: 82))
+    for (size, width, height) in [(SidebarHandleSize.small, 7, 82), (.medium, 10, 118), (.large, 14, 154)] {
+        settings.handleSize = size
+        settings.edge = .left
+        let left = SidebarLayout.frame(in: display, settings: settings, expanded: false, quotaCount: 0)
+        #expect(left.size == CGSize(width: width, height: height))
+        #expect(left.minX == display.minX && left.midY == display.midY)
+        settings.edge = .right
+        let right = SidebarLayout.frame(in: display, settings: settings, expanded: false, quotaCount: 0)
+        #expect(right.size == left.size && right.maxX == display.maxX)
+    }
+    let expanded = SidebarLayout.frame(in: display, settings: settings, expanded: true, quotaCount: 2)
+    #expect(expanded.width == SidebarLayout.width && expanded.maxX == display.maxX)
+    #expect(SidebarWindowController.selectedDisplayIDs(["primary", "external"], selection: "all") == ["primary", "external"])
+    #expect(SidebarWindowController.selectedDisplayIDs(["primary", "external"], selection: "external") == ["external"])
+    #expect(SidebarWindowController.selectedDisplayIDs(["primary"], selection: "external") == ["primary"])
+
+    settings.display = "all"
+    let saved = try JSONDecoder().decode(SidebarPreferences.self, from: JSONEncoder().encode(settings))
+    #expect(saved.handleSize == .large && saved.edge == .right && saved.display == "all")
+}
+
 @Test func statusQuotaLabelUsesCommandAndPercentageWithoutPeriod() {
     let quota = QuotaWindow(name: "Five-hour limit", usedPercent: 37.2, resetsAt: nil)
     let english = QuotaPresentation(language: .english)

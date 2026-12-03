@@ -9,12 +9,8 @@ use std::path::Path;
 use std::sync::LazyLock;
 
 struct Pending {
-    thread: String,
-    event: String,
+    usage: Usage,
     turn: Option<String>,
-    model: Option<String>,
-    stamp: Option<Value>,
-    tokens: Tokens,
 }
 
 pub fn read(path: &Path) -> io::Result<Rollout> {
@@ -69,6 +65,18 @@ fn parse(mut input: impl BufRead) -> io::Result<Rollout> {
         };
         let payload = &message["payload"];
         let stamp = message.get("timestamp").filter(|value| !value.is_null());
+        let entry = |thread, event, turn, model, tokens| Pending {
+            turn,
+            usage: Usage {
+                provider: "codex",
+                thread,
+                event,
+                model,
+                timestamp: stamp.and_then(timestamp),
+                tokens,
+                ..Usage::default()
+            },
+        };
         match message["type"].as_str() {
             Some("session_meta") if thread.is_none() => {
                 thread = string(payload, "id");
@@ -114,18 +122,17 @@ fn parse(mut input: impl BufRead) -> io::Result<Rollout> {
                 ));
                 if let Some(older) = pending
                     .take()
-                    .filter(|entry| entry.turn != current_turn || entry.tokens != counts)
+                    .filter(|entry| entry.turn != current_turn || entry.usage.tokens != counts)
                 {
                     entries.push(older);
                 }
-                entries.push(Pending {
-                    thread: identity,
-                    event: format!("response:{response}"),
-                    turn: current_turn,
-                    model: model.clone(),
-                    stamp: stamp.cloned(),
-                    tokens: counts,
-                });
+                entries.push(entry(
+                    identity,
+                    format!("response:{response}"),
+                    current_turn,
+                    model.clone(),
+                    counts,
+                ));
                 if let (Some((true, _)), Some(stamp)) = (&latest_turn, stamp) {
                     latest_turn = Some((true, stamp.clone()));
                 }
@@ -186,13 +193,14 @@ fn parse(mut input: impl BufRead) -> io::Result<Rollout> {
                             .as_str()
                             .map_or_else(|| value.to_string(), str::to_owned)
                     });
-                    pending = thread.clone().map(|thread| Pending {
-                        thread,
-                        event: format!("legacy:{stamp_id}:{amounts}"),
-                        turn: turn.clone(),
-                        model: model.clone(),
-                        stamp: stamp.cloned(),
-                        tokens: delta,
+                    pending = thread.clone().map(|thread| {
+                        entry(
+                            thread,
+                            format!("legacy:{stamp_id}:{amounts}"),
+                            turn.clone(),
+                            model.clone(),
+                            delta,
+                        )
                     });
                 }
                 _ => {}
@@ -204,23 +212,15 @@ fn parse(mut input: impl BufRead) -> io::Result<Rollout> {
     entries.extend(pending);
     let records = entries
         .into_iter()
-        .map(|row| Usage {
-            provider: "codex",
-            model: row
-                .turn
-                .as_ref()
-                .and_then(|key| models.get(key))
-                .cloned()
-                .or(row.model),
-            timestamp: row.stamp.as_ref().and_then(timestamp),
-            event: row.event,
-            tokens: row.tokens,
-            parent: parent.as_ref().filter(|id| **id != row.thread).cloned(),
-            thread: row.thread,
-            project: project.clone(),
-            model_vendor: vendor.clone(),
-            is_automatic_review: automatic_review.then_some(true),
-            ..Usage::default()
+        .map(|Pending { mut usage, turn }| {
+            if let Some(model) = turn.as_ref().and_then(|key| models.get(key)) {
+                usage.model = Some(model.clone());
+            }
+            usage.parent = parent.as_ref().filter(|id| **id != usage.thread).cloned();
+            usage.project = project.clone();
+            usage.model_vendor = vendor.clone();
+            usage.is_automatic_review = automatic_review.then_some(true);
+            usage
         })
         .collect();
     let turn = thread

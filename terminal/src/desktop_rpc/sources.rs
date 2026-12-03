@@ -126,10 +126,7 @@ pub fn list(root: &Path, data: &super::analytics::Data) -> Result<Value, String>
             .cloned()
             .unwrap_or_else(|| json!({"mode":"automatic"}));
         row["supportsHooks"] = json!(crate::source_hooks::PROVIDERS.contains(&id));
-        row["polling"] = config["polling"]
-            .get(id)
-            .map(|v| json!({"usageSeconds":v["usageSeconds"],"quotaSeconds":v["quotaSeconds"]}))
-            .unwrap_or_else(|| json!({"usageSeconds":900,"quotaSeconds":900}));
+        row["polling"] = super::quotas::polling(config, id);
         rows.push(row);
     }
     Ok(Value::Array(rows))

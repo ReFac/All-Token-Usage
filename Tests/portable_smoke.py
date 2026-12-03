@@ -494,7 +494,12 @@ def run():
         assert "--region" in terminal("help", "plan", "configure")
         assert "PROVIDER|all usage|quota|both MINUTES|off|default" in " ".join(
             terminal("help", "settings", "polling").split())
-        assert "Codex · Usage 15 min · Quota 15 min" in terminal("settings")
+        defaults = json.loads(terminal("settings", "--json"))
+        interval = defaults["defaultPollingSeconds"]
+        assert interval in {900, 1800, 2700}
+        assert defaults["defaultLiveSpeedSeconds"] == {900: 15, 1800: 30, 2700: 60}[interval]
+        minutes = interval // 60
+        assert f"Codex · Usage {minutes} min · Quota {minutes} min" in terminal("settings")
         terminal("settings", "polling", "CoDeX", "QuOtA", "4.5")
         terminal("settings", "polling", "grok", "usage", "off")
         terminal("settings", "polling", "devin", "usage", "7")
@@ -512,8 +517,10 @@ def run():
         assert settings["polling"]["devin"]["usageSeconds"] == 195
         terminal("settings", "polling", "ALL", "BOTH", "DEFAULT")
         settings = json.loads(terminal("settings", "--json"))
-        assert settings["polling"]["codex"] == {"usageSeconds": 900, "quotaSeconds": 900}
-        assert settings["polling"]["devin"] == {"usageSeconds": 900, "quotaSeconds": 900}
+        assert settings["polling"]["codex"] == {"usageSeconds": interval, "quotaSeconds": interval}
+        assert settings["polling"]["devin"] == {"usageSeconds": interval, "quotaSeconds": interval}
+        saved = json.loads(settings_file.read_bytes())
+        assert "defaultPollingSeconds" not in saved and "defaultLiveSpeedSeconds" not in saved
         terminal("settings", "polling", "codex", "quota", "4.5")
         terminal("settings", "provider-order", "cursor,codex")
         terminal("settings", "menu-providers", "codex,cursor")

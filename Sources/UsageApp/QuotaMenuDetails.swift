@@ -1,6 +1,7 @@
 import AppKit
 import SwiftUI
 import UsageCore
+import WidgetData
 
 struct QuotaPresentation {
     let language: AppLanguage
@@ -44,7 +45,7 @@ struct QuotaPresentation {
     private func formatAmount(_ value: Double, unit: String?) -> String {
         let unit = unit?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         if unit.lowercased() == "usd" {
-            return value.formatted(.currency(code: "USD").locale(language.locale))
+            return USDDisplay.format(value, locale: language.locale)
         }
         let amount = value.formatted(.number.precision(.fractionLength(0...2)).locale(language.locale))
         let label: String = switch unit.lowercased() {

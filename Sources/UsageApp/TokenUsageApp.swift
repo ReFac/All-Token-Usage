@@ -89,6 +89,8 @@ private final class AppLifecycle: NSObject, NSApplicationDelegate {
         guard let window = notification.object as? NSWindow, window === dashboardWindow else { return }
         if notification.name == NSWindow.willCloseNotification {
             model?.dashboardWillClose()
+        } else if notification.name == NSWindow.didBecomeKeyNotification || notification.name == NSWindow.didDeminiaturizeNotification {
+            model?.setDashboardWindow(window)
         } else {
             model?.updateDock()
         }
@@ -366,8 +368,8 @@ final class UsageAppModel {
         runManualCheck(provider: provider, fetch: .all, origin: origin)
     }
 
-    func liveOutputRecords(provider: Provider?, origin: UsageOrigin) async throws -> [UsageRecord] {
-        try await engine.liveOutputRecords(provider: provider, origin: origin)
+    func liveOutputInspection(provider: Provider?, origin: UsageOrigin) async throws -> LiveOutputInspection {
+        try await engine.liveOutputInspection(provider: provider, origin: origin, refreshRemote: true)
     }
 
     func releaseLiveOutputCache() async {
@@ -400,7 +402,7 @@ final class UsageAppModel {
         let selection = interactive || speedWidgetInstalled
             ? LiveSpeedSelection(menuOrigin: menuOrigin, sidebarOrigin: sidebarOrigin, historyOrigin: historyOrigin,
                                  tracksConversations: tracksConversations,
-                                 publishesWidget: speedWidgetInstalled, interval: interactive ? settings.liveSpeedInterval : 60,
+                                 publishesWidget: speedWidgetInstalled, interval: settings.liveSpeedInterval,
                                  switches: settings.hostCLISwitches, sources: settings.sourceOptions,
                                  remoteHosts: settings.remoteHosts) : nil
         guard selection != liveSpeedSelection else { return }
@@ -423,8 +425,11 @@ final class UsageAppModel {
                 let remote = selection.publishesWidget || places.contains { $0 != .local }
                 let inspection = try? await self?.engine.liveOutputInspection(origin: origin, refreshRemote: remote)
                 guard self != nil, !Task.isCancelled else { return }
+                var delay = selection.interval
                 if let inspection {
-                    let sample = observer.sample(inspection.records, at: .now, interval: selection.interval)
+                    let sample = observer.sample(inspection.records, at: .now, interval: selection.interval,
+                                                 originIntervals: inspection.originIntervals, includesLocal: origin.includes(nil))
+                    delay = inspection.checkInterval(local: selection.interval, for: origin)
                     if let menuOrigin = selection.menuOrigin {
                         let filtered = sample.matching(origin: menuOrigin)
                         self?.menuOutputSpeed = filtered.sessions.isEmpty ? nil : filtered
@@ -437,7 +442,7 @@ final class UsageAppModel {
                     self?.sidebarOutputSpeed = nil
                     if selection.tracksConversations { self?.activeSessions = [] }
                 }
-                try? await Task.sleep(for: .seconds(selection.interval), tolerance: .seconds(1))
+                try? await Task.sleep(for: .seconds(delay), tolerance: .seconds(1))
             }
         }
     }
@@ -463,6 +468,24 @@ final class UsageAppModel {
             }
             return
         }
+        saveRemoteIntervals(on: destination) { engine in
+            try await engine.setRemotePolling(destination: destination, provider: provider, changes: changes)
+        }
+    }
+
+    func saveLiveSpeed(on host: UsageOrigin, seconds: Int?) {
+        if case .remote(let destination) = host {
+            saveRemoteIntervals(on: destination) { engine in
+                try await engine.setRemoteLiveSpeed(destination: destination, seconds: seconds)
+            }
+        } else {
+            modifySettings { $0.liveSpeedSeconds = seconds }
+        }
+    }
+
+    private func saveRemoteIntervals(
+        on destination: String, apply: @escaping @Sendable (UsageEngine) async throws -> UsageSnapshot
+    ) {
         guard !isRefreshing else { return }
         isRefreshing = true
         checkRefreshMessage = nil
@@ -472,8 +495,7 @@ final class UsageAppModel {
             await automaticScan?.value
             let revision = settingsRevision
             do {
-                accept(try await engine.setRemotePolling(destination: destination, provider: provider, changes: changes),
-                       readingRevision: revision)
+                accept(try await apply(engine), readingRevision: revision)
                 checkRefreshMessage = language.text("Polling intervals saved on \(destination).", "已保存 \(destination) 的检测频率。")
             } catch {
                 checkRefreshMessage = language.text("Could not save polling intervals on \(destination).",
@@ -728,21 +750,19 @@ final class UsageAppModel {
     }
 
     func showDashboard(using open: OpenWindowAction) {
-        if NSApp.activationPolicy() != .regular { NSApp.setActivationPolicy(.regular) }
-        if let dashboardWindow, dashboardIsOpen || dashboardWindow.isVisible || dashboardWindow.isMiniaturized {
-            if NSApp.isHidden { NSApp.unhide(nil) }
-            if dashboardWindow.isMiniaturized { dashboardWindow.deminiaturize(nil) }
-            dashboardWindow.makeKeyAndOrderFront(nil)
-        } else {
+        if let dashboardWindow { DashboardWindowObserver.useActiveSpace(dashboardWindow) }
+        guard let dashboardWindow, dashboardIsOpen || dashboardWindow.isMiniaturized else {
+            // Let SwiftUI present the scene before activating an application with no visible dashboard.
             open(id: "dashboard")
+            return
         }
+        if NSApp.isHidden { NSApp.unhide(nil) }
+        if dashboardWindow.isMiniaturized { dashboardWindow.deminiaturize(nil) }
+        dashboardWindow.makeKeyAndOrderFront(nil)
         NSApp.activate()
     }
 
     func updateDock() {
-        if let dashboardWindow, dashboardWindow.isVisible || dashboardWindow.isMiniaturized {
-            dashboardIsOpen = true
-        }
         let keepIcon = settings.showDock || (dashboardIsOpen && dashboardWindow != nil)
         let desired: NSApplication.ActivationPolicy = keepIcon ? .regular : .accessory
         if NSApp.activationPolicy() != desired { NSApp.setActivationPolicy(desired) }
@@ -930,9 +950,7 @@ final class UsageAppModel {
     }
 
     func costText(_ cost: CostSummary) -> String {
-        guard cost.pricedEvents > 0 else { return "—" }
-        return cost.estimatedUSD.formatted(.currency(code: "USD").precision(.fractionLength(2...6)).locale(language.locale))
-            + (cost.unpricedEvents > 0 ? " +" : "")
+        cost.formatted(locale: language.locale)
     }
 }
 

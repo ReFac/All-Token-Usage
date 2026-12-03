@@ -366,6 +366,12 @@ fn describe(settings: &Value, zh: bool) {
         text(("Update feed", "更新源"), zh),
         val("updateManifestURL", "GitHub Releases")
     );
+    println!(
+        "{} · {} {}",
+        text(("Live output interval", "实时输出检测间隔"), zh),
+        crate::live::interval(settings),
+        text(("s", "秒"), zh)
+    );
     let configured: crate::store::Settings =
         serde_json::from_value(settings.clone()).unwrap_or_default();
     let order = configured.provider_order().collect::<Vec<_>>();
@@ -376,8 +382,7 @@ fn describe(settings: &Value, zh: bool) {
     );
     for id in order {
         let duration = |field: &str| {
-            let value = settings["polling"].get(id);
-            let Some(s) = value.map_or(Some(900), |p| p[field].as_u64()) else {
+            let Some(s) = desktop_rpc::quotas::polling_seconds(settings, id, field) else {
                 return status(false).to_owned();
             };
             let value = if s % 3 == 0 {
@@ -448,18 +453,27 @@ pub fn remote_polling(root: &Path, args: &[OsString], native: bool) -> Result<()
             _ => values.push(arg),
         }
     }
-    let ["polling", provider, mode, time] = values.as_slice() else {
-        return Err("Run token-usage help settings polling.".into());
-    };
-    let mut request = json!({"origin":format!("remote:{}",host.ok_or("Choose an SSH host.")?),"provider":provider});
-    match mode.to_ascii_lowercase().as_str() {
-        "usage" => request["usageMinutes"] = json!(time),
-        "quota" => request["quotaMinutes"] = json!(time),
-        "both" => {
-            request["usageMinutes"] = json!(time);
-            request["quotaMinutes"] = json!(time);
+    let mut request = json!({"origin":format!("remote:{}",host.ok_or("Choose an SSH host.")?)});
+    match values.as_slice() {
+        ["polling", provider, mode, time] => {
+            request["provider"] = json!(provider);
+            let mode = mode.to_ascii_lowercase();
+            if !matches!(mode.as_str(), "usage" | "quota" | "both") {
+                return Err("Choose usage, quota or both.".into());
+            }
+            if mode != "quota" {
+                request["usageMinutes"] = json!(time);
+            }
+            if mode != "usage" {
+                request["quotaMinutes"] = json!(time);
+            }
         }
-        _ => return Err("Choose usage, quota or both.".into()),
+        ["live-speed", time] => request["liveMinutes"] = json!(time),
+        _ => {
+            return Err(
+                "Run token-usage help settings for remote polling and live-speed options.".into(),
+            );
+        }
     };
     let reply = crate::desktop_rpc::hosts::fetch(root, &request, true)?;
     if json_out {

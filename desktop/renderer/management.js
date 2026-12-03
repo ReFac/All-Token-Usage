@@ -409,12 +409,14 @@ function pollingPanel(ctx) {
     choice.addEventListener('change', () => ctx.update({ ui: { pollingProvider: choice.value } }, true))
     const details = selectedHostViews(ctx).map(view => {
       const selected = view.reading?.polling?.[choice.value] || {}
-      const minutes = seconds => seconds === null ? 'off' : String((seconds ?? 900) / 60)
+      const recommended = view.reading?.defaultPollingSeconds ?? (view.origin === 'local' ? ctx.settings.defaultPollingSeconds : undefined) ?? 900
+      const minutes = seconds => seconds === null ? 'off' : String((seconds ?? recommended) / 60)
       const usageField = input(t('Usage interval in minutes', '用量间隔（分钟）'))
       const quotaField = input(t('Quota interval in minutes', '配额间隔（分钟）'))
       usageField.value = minutes(selected.usageSeconds)
       quotaField.value = minutes(selected.quotaSeconds)
       return panel(hostLabel(view.origin, t), hostNotice(ctx, view),
+        liveSpeedPreferences(ctx, view.origin, view.reading),
         formRow(t('Token usage · minutes', 'Token 用量 · 分钟'), usageField),
         formRow(t('Account quotas · minutes', '账户配额 · 分钟'), quotaField),
         action(ctx, t('Save intervals', '保存频率'), () => view.origin === 'local'
@@ -430,10 +432,11 @@ function pollingPanel(ctx) {
   }
   const usageField = input(t('Usage interval in minutes', '用量间隔（分钟）'))
   const quotaField = input(t('Quota interval in minutes', '配额间隔（分钟）'))
+  const defaultMinutes = (ctx.settings.defaultPollingSeconds ?? 900) / 60
   const value = id => ctx.settings.polling?.[id] || {}
   function reset() {
     const selected = value(choice.value)
-    const minutes = seconds => seconds === null ? 'off' : seconds === undefined ? '15' : String(seconds / 60)
+    const minutes = seconds => seconds === null ? 'off' : String(seconds === undefined ? defaultMinutes : seconds / 60)
     usageField.value = minutes(selected.usageSeconds)
     quotaField.value = minutes(selected.quotaSeconds)
   }
@@ -444,7 +447,8 @@ function pollingPanel(ctx) {
     formRow(t('CLI', 'CLI'), choice),
     formRow(t('Token usage · minutes', 'Token 用量 · 分钟'), usageField),
     formRow(t('Account quotas · minutes', '账户配额 · 分钟'), quotaField),
-    e('p', { class: 'muted' }, t('Default 15 minutes. Enter 4.5 or 4"30 for 4 minutes 30 seconds, or off.', '默认 15 分钟。输入 4.5 或 4"30 表示 4 分 30 秒，输入 off 可停用。')),
+    e('p', { class: 'muted' }, t(`Default ${defaultMinutes} minutes. Enter 4.5 or 4"30 for 4 minutes 30 seconds, or off.`,
+      `默认 ${defaultMinutes} 分钟。输入 4.5 或 4"30 表示 4 分 30 秒，输入 off 可停用。`)),
     e('div', { class: 'form-actions' },
       action(ctx, t('Save intervals', '保存频率'), () => ctx.patch({ polling: { [choice.value]: {
         usageSeconds: usageField.value.trim(), quotaSeconds: quotaField.value.trim()
@@ -475,16 +479,21 @@ function appearancePanel(ctx) {
       value => ctx.perform(() => ctx.patch({ calendarMonths: Number(value) }))))
 }
 
-function liveSpeedPreferences(ctx) {
+function liveSpeedPreferences(ctx, origin = 'local', reading) {
   const t = ctx.t
-  const seconds = ctx.settings.liveSpeedSeconds || 15
-  const minutes = seconds % 3 ? Math.floor(seconds / 60) + '"' + String(seconds % 60).padStart(2, '0') : String(seconds / 60)
-  const interval = input(t('Update interval in minutes', '更新间隔（分钟）'), minutes)
+  const settings = origin === 'local' ? ctx.settings : reading
+  const recommended = settings?.defaultLiveSpeedSeconds ?? 15
+  const format = seconds => seconds % 3 ? Math.floor(seconds / 60) + '"' + String(seconds % 60).padStart(2, '0') : String(seconds / 60)
+  const interval = input(t('Update interval in minutes', '更新间隔（分钟）'), format(settings?.liveSpeedSeconds ?? recommended))
+  const save = liveMinutes => origin === 'local' ? ctx.patch({liveSpeedSeconds: liveMinutes})
+    : ctx.request('remotePolling', {origin, liveMinutes})
   return panel(t('Live CLI output updates', 'CLI 实时输出更新'),
     formRow(t('Update interval · minutes', '更新间隔 · 分钟'), interval),
-    e('p', {class:'muted'}, t('Enter 0.25–1 minute. Runs while the Output token speed page is open.',
-      '可设为 0.25–1 分钟。在「输出 Token 速度」页面打开时更新。')),
-    action(ctx, t('Save interval', '保存频率'), () => ctx.patch({liveSpeedSeconds:interval.value.trim()})))
+    e('p', {class:'muted'}, t(`Enter 0.25–10 minutes. This host defaults to ${format(recommended)} min.`,
+      `可设为 0.25–10 分钟。本主机默认 ${format(recommended)} 分钟。`)),
+    e('div', {class:'form-actions'},
+      action(ctx, t('Save interval', '保存频率'), () => save(interval.value.trim())),
+      action(ctx, t('Use default', '恢复默认'), () => save(null))))
 }
 
 function layoutPanel(ctx) {
@@ -537,8 +546,7 @@ function trayPanel(ctx) {
     selectRow(t('Preferred quota window', '优先显示的配额周期'), menu.quotaWindowPreference || 'fiveHour',
       [['fiveHour', t('5 hours', '5 小时')], ['other', t('Other periods', '其他周期')]], menuPreference(ctx, 'quotaWindowPreference')),
     selectRow(t('Tray tooltip', '托盘提示'), label, [
-      ['iconOnly', t('Icon only', '仅图标')], ['tokensToday', t('Tokens today', '今日 Token')],
-      ['spendToday', t('Cost today', '今日费用')], ['spendTotal', t('All-time cost', '累计费用')], ['quota', t('Quota', '配额')]
+      ['iconOnly', t('Icon only', '仅图标')], ['spendTotal', t('All-time cost', '累计费用')], ['quota', t('Account quota', '账户配额')]
     ], value => ctx.perform(() => ctx.patch({ menuBarOptions: value === 'quota' ? { label: value, showStatusQuota: true } : { label: value } }))),
     selectRow(t('Tooltip text layout', '托盘提示文字布局'), menu.textLayout || 'single',
       [['single', t('Single line', '单行')], ['double', t('Two lines', '双行')]], menuPreference(ctx, 'textLayout')),
@@ -609,7 +617,7 @@ function settingsPage(ctx) {
   const sections = [
     ['general', t('General', '通用'), () => [appearancePanel(ctx), ...maintenance(ctx)]],
     ['layout', t('Layout', '布局'), () => [layoutPanel(ctx)]],
-    ['polling', t('Polling', '检测频率'), () => [liveSpeedPreferences(ctx), pollingPanel(ctx)]],
+    ['polling', t('Polling', '检测频率'), () => [hostOrigin(ctx) === 'local' && liveSpeedPreferences(ctx), pollingPanel(ctx)]],
     ['tray', t('Tray', '托盘'), () => [trayPanel(ctx)]]
   ]
   const search = input(t('Search settings', '搜索设置'), '', 'search')

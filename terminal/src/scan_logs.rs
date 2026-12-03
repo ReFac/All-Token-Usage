@@ -1,8 +1,7 @@
 use super::discovery::{InstallationDiscovery, at, catalog, variable};
-use crate::transcript::Usage;
+use crate::{agent::SourceReading as Reading, transcript::Usage};
 use glob::Pattern;
 use regex::Regex;
-use serde::Serialize;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::OsString;
@@ -261,16 +260,6 @@ fn prefer(name: &str, new: &Usage, prior: &Usage) -> bool {
     }
 }
 
-#[derive(Serialize, Default)]
-pub struct Reading {
-    provider: String,
-    files: usize,
-    failures: usize,
-    detected: bool,
-    records: Vec<Usage>,
-    note: Option<String>,
-}
-
 fn read(name: &str, paths: Vec<PathBuf>) -> Reading {
     let paths = if name == "dsh" {
         revisions(paths)
@@ -285,6 +274,7 @@ fn read(name: &str, paths: Vec<PathBuf>) -> Reading {
     let mut reading = Reading {
         provider: name.into(),
         files: paths.len(),
+        note: Some(None),
         ..Reading::default()
     };
     let mut indexes = HashMap::<(String, String), usize>::new();
@@ -352,6 +342,7 @@ pub fn scan_logs(request: &Value) -> io::Result<BTreeMap<String, Reading>> {
         } else {
             Reading {
                 provider: name.into(),
+                note: Some(None),
                 ..Reading::default()
             }
         };

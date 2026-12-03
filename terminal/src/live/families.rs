@@ -1,5 +1,5 @@
 //! Keep the per-model readings for existing clients and derive conversation totals from the same deltas.
-use super::{SessionKey, display_title, key};
+use super::{Periods, SessionKey, display_title, key, window};
 use crate::store::Inventory;
 use serde_json::{Value, json};
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
@@ -135,7 +135,7 @@ pub(super) fn summarize(
     events: &Deltas,
     quiet: &[Value],
     inventory: &[Inventory],
-    window: u64,
+    periods: &Periods,
     selected: Option<&str>,
 ) -> (Vec<Value>, Vec<Value>, f64) {
     let mut index = Lineage::new(events, quiet, inventory);
@@ -152,36 +152,45 @@ pub(super) fn summarize(
 
     let mut sessions = Vec::with_capacity(models.len());
     let mut groups = HashMap::<SessionKey, Family>::new();
-    let mut total = 0_u128;
+    let host_window = |host: &str| window(periods.for_host((!host.is_empty()).then_some(host)));
     for ((k, model), (output, project)) in models {
         if selected.is_some_and(|target| !index.includes(&k, target)) {
             continue;
         }
         let root = index.root(&k);
-        total += u128::from(output);
+        let window = host_window(&k.2);
         let rate = output as f64 / window as f64;
         sessions.push(json!({"provider":k.0,"conversationID":k.1,"origin":(!k.2.is_empty()).then_some(&k.2),
             "model":(!model.is_empty()).then_some(&model),"project":project,"parentConversationID":(root!=k).then_some(&root.1),
-            "title":index.titles.get(&root),"output":output,"tokensPerSecond":rate}));
+            "title":index.titles.get(&root),"output":output,"windowSeconds":window,"tokensPerSecond":rate}));
         let family = groups.entry(root).or_default();
         family.total.add(&model, output);
         family.members.entry(k).or_default().add(&model, output);
     }
     sessions.sort_unstable_by(|a, b| {
-        b["output"]
-            .as_u64()
-            .cmp(&a["output"].as_u64())
+        b["tokensPerSecond"]
+            .as_f64()
+            .unwrap_or_default()
+            .total_cmp(&a["tokensPerSecond"].as_f64().unwrap_or_default())
             .then_with(|| key(a).cmp(&key(b)))
             .then_with(|| a["model"].as_str().cmp(&b["model"].as_str()))
     });
 
+    let total = sessions
+        .iter()
+        .filter_map(|row| row["tokensPerSecond"].as_f64())
+        .fold(0.0, |sum, rate| sum + rate);
     let mut families: Vec<_> = groups.into_iter().collect();
     families.sort_unstable_by(|(a, x), (b, y)| {
-        y.total.output.cmp(&x.total.output).then_with(|| a.cmp(b))
+        let rate = |key: &SessionKey, family: &Family| {
+            family.total.output as f64 / host_window(&key.2) as f64
+        };
+        rate(b, y).total_cmp(&rate(a, x)).then_with(|| a.cmp(b))
     });
     let rows = families
         .into_iter()
         .map(|(root, group)| {
+            let window = host_window(&root.2);
             let mut members: Vec<_> = group.members.into_iter().collect();
             members.sort_unstable_by(|(a, x), (b, y)| {
                 (b == &root)
@@ -201,7 +210,7 @@ pub(super) fn summarize(
             row
         })
         .collect();
-    (sessions, rows, total as f64 / window as f64)
+    (sessions, rows, total)
 }
 
 #[cfg(test)]
@@ -242,10 +251,15 @@ mod tests {
             json!({"provider":"codex","conversationID":"inactive","parentConversationID":"worker",
                             "title":"Coordinator","tokens":{"output":0}}),
         ];
-        let (flat, families, total) = summarize(&events, &quiet, &inventory, 30, None);
+        let periods = Periods {
+            local: 15,
+            remote: [("other".into(), 60)].into(),
+            includes_local: true,
+        };
+        let (flat, families, total) = summarize(&events, &quiet, &inventory, &periods, None);
         assert_eq!(flat.len(), 6);
         assert_eq!(families.len(), 3);
-        assert_eq!(total, 9.5);
+        assert_eq!(total, 9.0);
         let main = &families[0];
         assert_eq!(main["title"], "Main");
         assert_eq!(main["tokensPerSecond"], 8.0);
@@ -260,9 +274,21 @@ mod tests {
             contributors,
             vec![("Main", 60), ("Worker", 120), ("Nested", 60)]
         );
-        assert_eq!(families[1]["title"], "Remote main");
-        assert!(families[2]["title"].is_null());
-        let (_, selected, rate) = summarize(&events, &quiet, &inventory, 30, Some("inactive"));
+        let remote = families
+            .iter()
+            .find(|row| row["origin"] == "other")
+            .unwrap();
+        assert_eq!(remote["title"], "Remote main");
+        assert_eq!(remote["tokensPerSecond"], 0.5);
+        assert!(
+            families
+                .iter()
+                .find(|row| row["provider"] == "claude")
+                .unwrap()["title"]
+                .is_null()
+        );
+        let (_, selected, rate) =
+            summarize(&events, &quiet, &inventory, &periods, Some("inactive"));
         assert_eq!(selected.len(), 1);
         assert_eq!(selected[0]["title"], "Main");
         assert_eq!(selected[0]["members"][0]["title"], "Nested");

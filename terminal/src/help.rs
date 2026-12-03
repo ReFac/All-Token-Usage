@@ -133,7 +133,7 @@ const SETTINGS: &[(&str, &str)] = &[
         "polling",
         "PROVIDER|all usage|quota|both MINUTES|off|default [--host SSH_HOST]",
     ),
-    ("live-speed", "MINUTES (0.25–1)"),
+    ("live-speed", "MINUTES (0.25–10)|default [--host SSH_HOST]"),
     ("provider-order", "ID,ID,…|default"),
     ("model-columns", "FIELD,FIELD,…|default"),
     ("menu-bar", "on|off"),
@@ -145,10 +145,7 @@ const SETTINGS: &[(&str, &str)] = &[
     ("menu-providers", "ID,ID,…|all|none"),
     ("menu-status-providers", "ID,ID,…|default|none"),
     ("menu-custom-order", "ID,ID,…|default"),
-    (
-        "menu-label",
-        "iconOnly|tokensToday|spendToday|spendTotal|quota",
-    ),
+    ("menu-label", "iconOnly|spendTotal|quota"),
     ("quota-window", "fiveHour|other"),
     ("menu-layout", "compact|detailed"),
     ("menu-account-labels", "on|off"),
@@ -340,8 +337,15 @@ pub fn display(args: &[OsString], chinese: bool) -> crate::Result<()> {
         ("settings", Some("polling")) => println!(
             "{}\n  token-usage settings polling codex quota 4.5\n  token-usage settings polling all both default",
             label(
-                "The default is 15 minutes. Both 4.5 and '4\"30' mean 4 minutes 30 seconds.",
-                "默认间隔为 15 分钟。4.5 和 '4\"30' 均表示 4 分 30 秒。"
+                "The default is 15 minutes, 30 minutes on hosts with up to 4 GiB of memory, and 45 minutes below 2 GiB. Both 4.5 and '4\"30' mean 4 minutes 30 seconds.",
+                "默认间隔为 15 分钟，内存不高于 4 GiB 时为 30 分钟，低于 2 GiB 时为 45 分钟。4.5 和 '4\"30' 均表示 4 分 30 秒。"
+            )
+        ),
+        ("settings", Some("live-speed")) => println!(
+            "{}\n  token-usage settings live-speed 0.75\n  token-usage settings live-speed default --host build-host",
+            label(
+                "Live output defaults to 15 seconds, 30 seconds on hosts with up to 4 GiB of memory, and 60 seconds below 2 GiB.",
+                "实时输出默认每 15 秒采样。内存不超过 4 GiB 的主机默认为 30 秒，低于 2 GiB 默认为 60 秒。",
             )
         ),
         ("plan", _) => println!("  PLAN = opencode | kimi | glm | minimax | cursor"),

@@ -226,6 +226,19 @@ import Testing
     #expect(QuotaMenuData.statusGroups(snapshot: snapshot, settings: restored, now: now).isEmpty)
 }
 
+@Test func statusQuotaColumnsPairConsecutiveSelections() throws {
+    let expected = [[1], [1, 2], [1, 2, 3], [1, 2, 3, 4], [1, 2, 3, 4, 5]]
+    let columns = [[[1]], [[1, 2]], [[1, 2], [3]], [[1, 2], [3, 4]], [[1, 2], [3, 4], [5]]]
+    for (selection, pairs) in zip(expected, columns) {
+        #expect(MenuBarTextLayout.quotaColumns(selection).map(Array.init) == pairs)
+    }
+    for obsolete in ["tokensToday", "spendToday"] {
+        let saved = Data("\"\(obsolete)\"".utf8)
+        #expect(try JSONDecoder().decode(MenuBarLabelStyle.self, from: saved) == .quota)
+    }
+    #expect(MenuBarLabelStyle.allCases == [.iconOnly, .spendTotal, .quota])
+}
+
 @Test func quotaAccountAliasTracksProfileAndMergesIndependentChanges() async throws {
     let home = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
     defer { try? FileManager.default.removeItem(at: home) }

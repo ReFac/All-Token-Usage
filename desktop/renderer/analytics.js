@@ -1,4 +1,4 @@
-import { compactTokens, reorderList } from './dom.js';
+import { compactTokens, reorderList, usd } from './dom.js';
 
 const chartSeries = {
   input: ['Input', '输入', '#4d9dff'],
@@ -110,7 +110,6 @@ function createContext(ctx, state) {
   const zh = /^(zh|simplifiedChinese)/i.test(language);
   const loc = zh ? 'zh-CN' : 'en-US';
   const n = new Intl.NumberFormat(loc);
-  const usd = new Intl.NumberFormat(loc, {style: 'currency', currency: 'USD', minimumFractionDigits: 2, maximumFractionDigits: 6});
   const pct = new Intl.NumberFormat(loc, {style: 'percent', maximumFractionDigits: 2});
   const date = new Intl.DateTimeFormat(loc, {month: 'short', day: 'numeric'});
   const precise = new Intl.DateTimeFormat(loc, {month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit'});
@@ -125,7 +124,7 @@ function createContext(ctx, state) {
   };
   const compactRequests = (count) => Number.isFinite(count)
     ? new Intl.NumberFormat(loc, {notation: 'compact', maximumFractionDigits: 2}).format(count) : '—';
-  const cost = (entry) => entry?.pricedEvents ? usd.format(entry.estimatedUSD) + (entry.unpricedEvents > 0 ? ' +' : '') : '—';
+  const cost = (entry) => entry?.pricedEvents ? usd(entry.estimatedUSD, loc) : '—';
   const percent = (amount) => Number.isFinite(amount) ? pct.format(amount) : '—';
   const formatDate = (raw, withTime = false) => {
     if (!raw) return '—';
@@ -849,7 +848,7 @@ function queryPage(view, extra={}) {
 
 function observeLiveOutput(view, draw, refreshRemote = false) {
   const {filters, state} = view;
-  const interval = (view.settings.liveSpeedSeconds || 15) * 1000;
+  const interval = (view.settings.liveSpeedSeconds ?? view.settings.defaultLiveSpeedSeconds ?? 15) * 1000;
   const query = {origin: filters.origin || 'all', provider: filters.provider || undefined,
     project: filters.project, projectOrigin: filters.projectOrigin, refreshRemote};
   const key = JSON.stringify([query, interval]);
@@ -868,7 +867,7 @@ function observeLiveOutput(view, draw, refreshRemote = false) {
           reading.error = true;
         }).finally(() => {
           reading.pending = null;
-          reading.due = Date.now() + interval;
+          reading.due = Date.now() + (reading.result?.intervalSeconds * 1000 || interval);
         });
       }
       await reading.pending;
@@ -934,13 +933,17 @@ function liveOutputPanel(view) {
         : l('Waiting for a CLI to report output…','等待 CLI 报告输出…')));
       return;
     }
-    const {windowSeconds: seconds, tokensPerSecond, families} = reading.result;
+    const {windowSeconds: seconds, tokensPerSecond, families, sessions} = reading.result;
+    const windows = new Set(sessions.map(session => session.windowSeconds ?? seconds));
+    const window = windows.values().next().value ?? seconds;
+    const label = windows.size > 1 ? l('Combined device rates', '各主机平均速度合计')
+      : l(`Average over the last ${window} s`, `近 ${window} 秒平均`);
     const focused = document.activeElement?.dataset.speedFamily;
     const active = new Set(families.map(family => JSON.stringify([family.origin, family.provider, family.conversationID])));
     for (const id of expanded) if (!active.has(id)) expanded.delete(id);
     target.replaceChildren(
       e('div',{class:'row'},e('strong',{class:'mono'},rate(tokensPerSecond)),
-        e('small',{class:'muted'},l(`Average over the last ${seconds} s`,`近 ${seconds} 秒平均`))),
+        e('small',{class:'muted'},label)),
       ...families.map(familyRow));
     if (focused) Array.from(target.querySelectorAll('[data-speed-family]'))
       .find(header => header.dataset.speedFamily === focused)?.focus({preventScroll:true});
@@ -961,15 +964,18 @@ function outputSpeedPage(view) {
     return [heading, live, panel(null, empty(view, message))];
   }
   const unit = l('tokens/min', 'Token/分钟');
-  const metric = (label, value) => e('div', {},
+  const metric = (label, value, title) => e('div', {title},
     e('strong', { class: 'mono' }, view.value(value, true) + ' ' + unit),
     e('div', { class: 'muted' }, label));
-  const largest = Math.max(1, ...speed.latestHour.map(minute => minute.tokens));
+  const hourPeak = speed.latestHourPeak;
+  const hourPeakTokens = hourPeak?.tokens ?? Math.max(0, ...speed.latestHour.map(minute => minute.tokens));
+  const largest = Math.max(1, hourPeakTokens);
   const caption = l('Latest recorded hour', '最近有记录的一小时');
   return [heading, live, panel(null,
     e('div', { class: 'an-speed-summary' },
       metric(l('Average per active minute', '活跃分钟平均'), speed.average),
-      metric(l('Peak minute', '峰值分钟'), speed.peak.tokens)),
+      metric(l('Latest hour peak', '该小时峰值'), hourPeakTokens, hourPeak && view.formatDate(hourPeak.start, true)),
+      metric(l('Selected range peak', '范围内峰值'), speed.peak.tokens)),
     e('small', { class: 'muted' }, caption),
     e('div', { class: 'an-speed-chart', role: 'img', 'aria-label': caption },
       speed.latestHour.map(minute => e('span',

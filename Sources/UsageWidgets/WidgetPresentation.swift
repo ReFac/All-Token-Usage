@@ -4,23 +4,21 @@ struct WidgetPeriodSummary {
     let total: Int64?
     let totalIsPartial: Bool
     let cost: Double?
-    let costIsPartial: Bool
 
     init(_ values: [UsageWidgetDay]) {
-        self.init(values, total: \.total, cost: \.cost, events: \.events, measured: \.totalEvents, priced: \.pricedEvents)
+        self.init(values, total: \.total, cost: \.cost, events: \.events, measured: \.totalEvents)
     }
 
     init(_ values: [UsageWidgetModelDay]) {
-        self.init(values, total: \.total, cost: \.cost, events: \.events, measured: \.totalEvents, priced: \.pricedEvents)
+        self.init(values, total: \.total, cost: \.cost, events: \.events, measured: \.totalEvents)
     }
 
     private init<Row>(_ rows: [Row], total: KeyPath<Row, Int64?>, cost: KeyPath<Row, Double?>,
-                      events: KeyPath<Row, Int>, measured: KeyPath<Row, Int>, priced: KeyPath<Row, Int>) {
+                      events: KeyPath<Row, Int>, measured: KeyPath<Row, Int>) {
         self.total = widgetTokenSum(rows.compactMap { $0[keyPath: total] })
         totalIsPartial = rows.contains { $0[keyPath: measured] < $0[keyPath: events] }
         let amounts = rows.compactMap { $0[keyPath: cost] }
         self.cost = amounts.isEmpty ? nil : amounts.reduce(0, +)
-        costIsPartial = rows.contains { $0[keyPath: priced] < $0[keyPath: events] }
     }
 }
 

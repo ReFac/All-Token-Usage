@@ -43,6 +43,7 @@ jobs:
       - run: python Tests/rust_backend_smoke.py terminal/target/release/token-usage${{ runner.os == 'Windows' && '.exe' || '' }}
       - run: python Tests/rust_ssh_smoke.py terminal/target/release/token-usage${{ runner.os == 'Windows' && '.exe' || '' }}
       - run: python Tests/rust_desktop_reads.py terminal/target/release/token-usage${{ runner.os == 'Windows' && '.exe' || '' }}
+      - run: python Tests/rust_codex_incremental.py terminal/target/release/token-usage${{ runner.os == 'Windows' && '.exe' || '' }}
       - run: python Tests/rust_live_accounts.py terminal/target/release/token-usage${{ runner.os == 'Windows' && '.exe' || '' }}
       - run: python Tests/portable_smoke.py
         env:

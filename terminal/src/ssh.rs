@@ -1,6 +1,8 @@
 mod payload;
 pub(crate) use payload::{VARIANTS, bin_name};
 mod readings;
+pub(crate) const CODEX_CHECKPOINTS: &str = "codex-remote-checkpoints.json";
+pub(crate) use readings::Collected;
 
 use crate::state;
 use glob::glob;
@@ -9,7 +11,7 @@ use serde_json::{Value, json};
 use std::collections::{BTreeSet, HashSet};
 use std::env;
 use std::fs::File;
-use std::io::{self, Read, Seek, SeekFrom};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::LazyLock;
@@ -235,9 +237,9 @@ pub(crate) fn valid_args(args: &[String]) -> bool {
     };
     let args: Vec<_> = rest.iter().map(String::as_str).collect();
     match cmd.as_str() {
-        "live" => args.is_empty(),
+        "live" => args.is_empty() || args == ["--sampling"],
         "scan" => matches!(args.as_slice(),["--provider",p] if provider(p)),
-        "batch" => {
+        "batch" | "batch-delta" => {
             !args.is_empty()
                 && args.len() <= crate::providers::ALL.len()
                 && args.iter().all(|p| provider(p))
@@ -266,7 +268,7 @@ pub(crate) fn valid_args(args: &[String]) -> bool {
                         target |= flag == "--polling-provider";
                     }
                     "--usage-seconds" | "--quota-seconds"
-                        if value == "off"
+                        if matches!(value, "off" | "default")
                             || value.bytes().all(|c| c.is_ascii_digit())
                                 && value
                                     .parse::<u32>()
@@ -274,6 +276,12 @@ pub(crate) fn valid_args(args: &[String]) -> bool {
                     {
                         interval = true;
                     }
+                    "--live-seconds"
+                        if value == "default"
+                            || value.bytes().all(|c| c.is_ascii_digit())
+                                && value
+                                    .parse::<u64>()
+                                    .is_ok_and(|n| crate::live::INTERVALS.contains(&n)) => {}
                     _ => return false,
                 }
             }
@@ -363,11 +371,32 @@ fn execute(
     args: &[String],
     timeout: u64,
 ) -> Result<(i32, Value)> {
+    execute_request(remote, runner, args, timeout, None)
+}
+
+fn execute_request(
+    remote: &Remote,
+    runner: &[String],
+    args: &[String],
+    timeout: u64,
+    request: Option<&Value>,
+) -> Result<(i32, Value)> {
     if !valid_args(args) {
         return Err("Invalid remote collector operation.".into());
     }
     let command = payload::invocation(runner, args)?;
-    let (status, bytes) = remote.run(&command, None, Duration::from_secs(timeout))?;
+    let input = request
+        .map(|request| -> Result<File> {
+            let mut input = tempfile::tempfile().map_err(|e| e.to_string())?;
+            let mut write = std::io::BufWriter::new(&mut input);
+            serde_json::to_writer(&mut write, request).map_err(|e| e.to_string())?;
+            write.flush().map_err(|e| e.to_string())?;
+            drop(write);
+            input.rewind().map_err(|e| e.to_string())?;
+            Ok(input)
+        })
+        .transpose()?;
+    let (status, bytes) = remote.run(&command, input, Duration::from_secs(timeout))?;
     if status != 0 {
         return Ok((status, Value::Null));
     }
@@ -403,44 +432,116 @@ pub(crate) fn skills(host: &str, request: &Value) -> Result<Value> {
     Ok(reply["result"].take())
 }
 
-pub(crate) fn live(host: &str) -> Result<Value> {
+fn with_worker<T>(host: &str, run: impl FnOnce(&Remote<'_>, &[String]) -> Result<T>) -> Result<T> {
     let raw = env::var("TOKEN_USAGE_SSH_CONFIG").ok();
     let remote = Remote::new(host, config(raw.as_deref())?)?;
     let runner = payload::prepare(&remote, None)?;
-    let (status, output) = execute(&remote, &runner, &["live".into()], 12)?;
-    if status != 0 || !output.is_array() {
-        return Err("Remote live output is unavailable.".into());
-    }
-    Ok(output)
+    run(&remote, &runner)
 }
 
-pub(crate) fn scan_host(host: &str, names: &[String]) -> Result<Value> {
-    let raw = env::var("TOKEN_USAGE_SSH_CONFIG").ok();
-    let remote = Remote::new(host, config(raw.as_deref())?)?;
-    let runner = payload::prepare(&remote, None)?;
-    readings::fetch(&remote, &runner, names)
+pub(crate) struct LiveReading {
+    pub interval_seconds: Option<u64>,
+    pub records: Vec<Value>,
 }
 
-pub(crate) fn metadata(host: &str, flags: &[String]) -> Result<Value> {
+pub(crate) fn live(host: &str, legacy: bool) -> Result<LiveReading> {
+    with_worker(host, |remote, runner| {
+        if !legacy {
+            let (status, mut reply) =
+                execute(remote, runner, &["live".into(), "--sampling".into()], 12)?;
+            if status == 0 {
+                if let Some(interval) = reply["intervalSeconds"]
+                    .as_u64()
+                    .filter(|n| crate::live::INTERVALS.contains(n))
+                    && let Some(Value::Array(records)) = reply.get_mut("records").map(Value::take)
+                {
+                    return Ok(LiveReading {
+                        interval_seconds: Some(interval),
+                        records,
+                    });
+                }
+                if let Value::Array(records) = reply {
+                    return Ok(LiveReading {
+                        interval_seconds: None,
+                        records,
+                    });
+                }
+            } else if !matches!(status, 1 | 2) {
+                return Err("Remote live output is unavailable.".into());
+            }
+        }
+        if let (0, Value::Array(records)) = execute(remote, runner, &["live".into()], 12)? {
+            return Ok(LiveReading {
+                interval_seconds: None,
+                records,
+            });
+        }
+        Err("Remote live output is unavailable.".into())
+    })
+}
+
+pub(crate) fn scan_host(
+    host: &str,
+    names: &[String],
+    checkpoint: Option<&Value>,
+) -> Result<Collected> {
+    with_worker(host, |remote, runner| {
+        readings::fetch(remote, runner, names, checkpoint)
+    })
+}
+
+fn metadata_args(flags: &[String]) -> Result<Vec<String>> {
     let mut args = vec!["metadata".to_owned()];
     args.extend_from_slice(flags);
     if !valid_args(&args) {
         return Err("Invalid remote metadata options.".into());
     }
-    let raw = env::var("TOKEN_USAGE_SSH_CONFIG").ok();
-    let remote = Remote::new(host, config(raw.as_deref())?)?;
-    let runner = payload::prepare(&remote, None)?;
-    let (mut status, mut output) = execute(&remote, &runner, &args, 90)?;
+    Ok(args)
+}
+
+pub(crate) fn metadata(host: &str, flags: &[String]) -> Result<Value> {
+    let args = metadata_args(flags)?;
+    with_worker(host, |remote, runner| read_metadata(remote, runner, args))
+}
+
+fn read_metadata(remote: &Remote<'_>, runner: &[String], mut args: Vec<String>) -> Result<Value> {
+    let (mut status, mut output) = execute(remote, runner, &args, 90)?;
     if status == 2
         && let Some(pos) = args.iter().position(|s| s == "--force-quota")
     {
         args.drain(pos..=pos + 1);
-        (status, output) = execute(&remote, &runner, &args, 90)?;
+        (status, output) = execute(remote, runner, &args, 90)?;
     }
     if status != 0 {
         return Err(format!("Remote metadata request failed (exit {status})."));
     }
     Ok(output)
+}
+
+pub(crate) struct Refresh {
+    pub scan: Option<Result<Collected>>,
+    pub metadata: Option<Result<Value>>,
+}
+
+pub(crate) fn refresh_host(
+    host: &str,
+    sources: &[String],
+    flags: Option<&[String]>,
+    checkpoint: Option<&Value>,
+) -> Refresh {
+    // Prepare the worker once when usage and quota are due on the same host.
+    with_worker(host, |remote, runner| {
+        Ok(Refresh {
+            scan: (!sources.is_empty())
+                .then(|| readings::fetch(remote, runner, sources, checkpoint)),
+            metadata: flags
+                .map(|f| metadata_args(f).and_then(|args| read_metadata(remote, runner, args))),
+        })
+    })
+    .unwrap_or_else(|error| Refresh {
+        scan: (!sources.is_empty()).then(|| Err(error.clone())),
+        metadata: flags.map(|_| Err(error)),
+    })
 }
 
 pub(crate) fn cli(root: &Path, argv: &[std::ffi::OsString], native: bool) -> Result<()> {
@@ -552,7 +653,9 @@ fn request(input: &Value) -> Result<Value> {
             &remote,
             &params(&input["runner"])?,
             &params(&input["providers"])?,
-        ),
+            None,
+        )
+        .map(|batch| batch.rows),
         "execute" => {
             let args = params(&input["args"])?;
             let runner = params(&input["runner"])?;

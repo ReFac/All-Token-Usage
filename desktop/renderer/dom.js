@@ -50,6 +50,7 @@ export function input(label, value = '', type = 'text') {
 export function empty(text) { return element('p', { class: 'empty' }, text) }
 
 const numberFormats = new Map()
+const usdFormats = new Map()
 const compactTokenFormats = new Map()
 const dateFormats = new Map()
 
@@ -64,6 +65,17 @@ export function number(value, language) {
   if (!Number.isFinite(value)) return '—'
   if (!numberFormats.has(language)) numberFormats.set(language, new Intl.NumberFormat(language, { maximumFractionDigits: 1 }))
   return numberFormats.get(language).format(value)
+}
+
+export function usd(value, language) {
+  if (!Number.isFinite(value)) return '—'
+  if (!usdFormats.has(language)) {
+    usdFormats.set(language, new Intl.NumberFormat(language, {
+      style: 'currency', currency: 'USD', currencyDisplay: 'narrowSymbol',
+      minimumFractionDigits: 2, maximumFractionDigits: 2
+    }))
+  }
+  return usdFormats.get(language).format(value)
 }
 
 export function compactTokens(value, maximumFractionDigits = 1) {

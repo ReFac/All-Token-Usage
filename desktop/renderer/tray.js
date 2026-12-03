@@ -1,5 +1,5 @@
 import { providerMark } from './analytics.js'
-import { button, checkbox, compactTokens, element as e, empty, number, panel, picker, quotaWindows, reorderList } from './dom.js'
+import { button, checkbox, compactTokens, element as e, empty, number, panel, picker, quotaWindows, reorderList, usd } from './dom.js'
 import { hostAccountPicker, hostLabel, hostOrigin, hostPicker, refreshHostView, selectedHostViews } from './host-ui.js'
 
 function widthFor(window) {
@@ -174,7 +174,7 @@ function tokenPanels(ctx) {
         const cost = summary?.cost
         return panel(null, e('small', { class: 'muted' }, title), e('strong', { class: 'mono' }, compactTokens(total)),
           e('small', { class: 'muted' }, cost?.pricedEvents
-            ? new Intl.NumberFormat(ctx.language, { style: 'currency', currency: 'USD' }).format(cost.estimatedUSD)
+            ? usd(cost.estimatedUSD, ctx.language)
             : id === 'last24h' ? '' : history.filter(day => day.total > 0).length + ' ' + t('active days', '个活跃日')))
       })))
   }

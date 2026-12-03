@@ -161,7 +161,7 @@ struct WidgetQuotaView: View {
         guard let amount = window.remainingAmount else { return nil }
         let value: String
         if window.unit?.lowercased() == "usd" {
-            value = amount.formatted(.currency(code: "USD").locale(language.locale))
+            value = USDDisplay.format(amount, locale: language.locale)
         } else {
             let number = amount.formatted(.number.precision(.fractionLength(0...2)).locale(language.locale))
             let unit: String? = switch window.unit?.lowercased() {

@@ -242,18 +242,19 @@ struct UsageWidgetView: View {
     }
 
     private func metric(_ title: String, _ summary: WidgetPeriodSummary, emphasized: Bool = false) -> some View {
-        VStack(alignment: .leading, spacing: 2) {
+        let cost = summary.cost.map { USDDisplay.format($0, locale: l.locale) } ?? "—"
+        return VStack(alignment: .leading, spacing: 2) {
             Text(title).font(.system(size: compact ? 9 : 10, weight: .medium)).foregroundStyle(palette.secondary)
             Text(tokenLabel(summary.total, partial: summary.totalIsPartial))
                 .font(.system(size: emphasized ? (compact ? 21 : 25) : 15, weight: .semibold, design: .rounded))
                 .monospacedDigit()
                 .lineLimit(1).minimumScaleFactor(0.68)
                 .accessibilityLabel(l.text("Tokens", "Token") + " " + tokenLabel(summary.total, partial: summary.totalIsPartial))
-            Text(costLabel(summary.cost, partial: summary.costIsPartial))
+            Text(cost)
                 .font(.system(size: compact ? 9 : 10, weight: .medium))
                 .lineLimit(1).minimumScaleFactor(0.72)
                 .foregroundStyle(palette.secondary)
-                .accessibilityLabel(l.text("Estimated USD cost", "估算美元成本") + " " + costLabel(summary.cost, partial: summary.costIsPartial))
+                .accessibilityLabel(l.text("Estimated cost", "估算成本") + " " + cost)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .privacySensitive()
@@ -263,11 +264,6 @@ struct UsageWidgetView: View {
     private func tokenLabel(_ total: Int64?, partial: Bool) -> String {
         guard let total else { return "—" }
         return TokenCountDisplay.compact(total) + (partial ? "+" : "")
-    }
-
-    private func costLabel(_ cost: Double?, partial: Bool) -> String {
-        guard let cost else { return "—" }
-        return cost.formatted(.currency(code: "USD").locale(l.locale)) + (partial ? "+" : "")
     }
 
     private var emptyUsage: some View {

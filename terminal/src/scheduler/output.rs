@@ -128,12 +128,16 @@ pub(crate) fn account_text(rows: &[Value], native: bool, zh: bool, allowance: bo
                 format!("{}% {}", number(used), if zh { "已用" } else { "used" }),
             ];
             if let Some(amount) = w["remainingAmount"].as_f64() {
-                parts.push(format!(
-                    "{} {} {}",
-                    amount,
-                    w["unit"].as_str().unwrap_or(""),
-                    if zh { "剩余" } else { "remaining" }
-                ));
+                let unit = w["unit"].as_str().unwrap_or("");
+                let value = if unit.eq_ignore_ascii_case("USD") {
+                    w["remainingAmount"]
+                        .to_string()
+                        .parse()
+                        .map_or_else(|_| format!("${amount:.2}"), report::usd)
+                } else {
+                    format!("{amount} {unit}")
+                };
+                parts.push(format!("{value} {}", if zh { "剩余" } else { "remaining" }));
             }
             if let Some(date) = w["resetsAt"].as_str() {
                 parts.push(format!(

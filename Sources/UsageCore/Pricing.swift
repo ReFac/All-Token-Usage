@@ -1,4 +1,5 @@
 import Foundation
+import WidgetData
 
 public struct OfficialRate: Codable, Equatable, Identifiable, Sendable {
     public let vendor: String
@@ -167,10 +168,11 @@ public struct CostSummary: Codable, Sendable {
         }
     }
 
-    public var text: String {
+    public var text: String { formatted(locale: .current) }
+
+    public func formatted(locale: Locale) -> String {
         guard pricedEvents > 0 else { return "—" }
-        return estimatedUSD.formatted(.currency(code: "USD").precision(.fractionLength(2...6)))
-            + (unpricedEvents > 0 ? " +" : "")
+        return USDDisplay.format(estimatedUSD, locale: locale)
     }
 }
 

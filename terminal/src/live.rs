@@ -1,14 +1,12 @@
 //! Short rolling windows of observed output increments, isolated by device and conversation.
 mod families;
-use crate::{
-    Result, agent,
-    desktop_rpc::{self, analytics::Data},
-    merge, store,
-};
+mod inputs;
+use crate::{Result, agent, desktop_rpc, merge, store};
 use chrono::{DateTime, Utc};
+pub(crate) use inputs::recent_records;
 use serde_json::{Value, json};
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{BTreeMap, HashMap, VecDeque},
     ffi::OsString,
     path::Path,
     thread,
@@ -17,11 +15,24 @@ use std::{
 
 struct Remote {
     rows: Vec<Value>,
-    job: Option<thread::JoinHandle<std::result::Result<Value, String>>>,
+    interval: Option<u64>,
+    interval_hint: Option<u64>,
+    legacy: bool,
+    job: Option<thread::JoinHandle<std::result::Result<crate::ssh::LiveReading, String>>>,
     after: Instant,
 }
+
+struct Local {
+    rows: Vec<Value>,
+    path: Value,
+    period: u64,
+    after: Instant,
+}
+
 #[derive(Default)]
 pub struct Monitor {
+    inputs: inputs::Inputs,
+    local: HashMap<String, Local>,
     scopes: HashMap<bool, Observer>,
     remotes: HashMap<String, Remote>,
 }
@@ -46,11 +57,78 @@ fn key(row: &Value) -> SessionKey {
     )
 }
 
+pub(crate) const INTERVALS: std::ops::RangeInclusive<u64> = 15..=600;
+const LEGACY_INTERVAL: u64 = 15;
+
 pub fn interval(config: &Value) -> u64 {
     config["liveSpeedSeconds"]
         .as_u64()
-        .filter(|n| (15..=60).contains(n))
-        .unwrap_or(15)
+        .filter(|n| INTERVALS.contains(n))
+        .unwrap_or_else(crate::performance::live_seconds)
+}
+
+pub(crate) fn window(period: u64) -> u64 {
+    match period {
+        ..=30 => 30,
+        31..=60 => 60,
+        61..=120 => 120,
+        121..=240 => 240,
+        _ => 600,
+    }
+}
+
+struct Periods {
+    local: u64,
+    remote: BTreeMap<String, u64>,
+    includes_local: bool,
+}
+
+impl Periods {
+    fn for_host(&self, host: Option<&str>) -> u64 {
+        host.and_then(|host| self.remote.get(host))
+            .copied()
+            .unwrap_or(self.local)
+    }
+
+    fn host_periods(&self) -> impl Iterator<Item = (&str, u64)> {
+        self.includes_local
+            .then_some(("", self.local))
+            .into_iter()
+            .chain(
+                self.remote
+                    .iter()
+                    .map(|(host, &period)| (host.as_str(), period)),
+            )
+    }
+
+    fn windows_by_host(&self) -> BTreeMap<String, u64> {
+        self.host_periods()
+            .map(|(host, period)| {
+                let name = if host.is_empty() {
+                    "local".into()
+                } else {
+                    format!("remote:{host}")
+                };
+                (name, window(period))
+            })
+            .collect()
+    }
+
+    fn fastest(&self) -> u64 {
+        self.host_periods()
+            .map(|(_, p)| p)
+            .min()
+            .unwrap_or(self.local)
+    }
+
+    fn window_seconds(&self) -> u64 {
+        let first = self
+            .host_periods()
+            .next()
+            .map(|(_, p)| p)
+            .unwrap_or(self.local);
+        window(first)
+    }
 }
 fn matches(scope: &str, host: Option<&str>) -> bool {
     match (scope, host) {
@@ -61,61 +139,157 @@ fn matches(scope: &str, host: Option<&str>) -> bool {
 }
 
 impl Monitor {
-    fn remote_rows(&mut self, config: &Value, scope: &str, allow: bool) -> Vec<Value> {
-        let hosts: Vec<_> = config["remoteHosts"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|r| r["destination"].as_str())
-            .collect();
+    fn poll_remotes(&mut self, scope: &str, allow: bool, now: Instant) -> bool {
+        let hosts = self.inputs.settings.hosts().collect::<Vec<_>>();
         self.remotes
-            .retain(|name, _| hosts.contains(&name.as_str()));
-        // Completed reads must release their slot even if the user has since selected another host.
+            .retain(|host, _| hosts.contains(&host.as_str()));
+        let mut result_changed = false;
         for (host, entry) in &mut self.remotes {
             if entry.job.as_ref().is_none_or(|job| !job.is_finished()) {
                 continue;
             }
-            let response = entry
-                .job
-                .take()
-                .and_then(|job| job.join().ok())
-                .and_then(|r| r.ok());
-            entry.after =
-                Instant::now() + Duration::from_secs(if response.is_some() { 1 } else { 30 });
-            entry.rows = response
-                .and_then(|mut v| v.as_array_mut().map(std::mem::take))
-                .unwrap_or_default();
-            for row in &mut entry.rows {
-                if row.is_object() {
-                    row["origin"] = json!(host);
+            let Some(job) = entry.job.take() else {
+                continue;
+            };
+            result_changed |= matches(scope, Some(host));
+            match job.join().ok().and_then(std::result::Result::ok) {
+                Some(reading) => {
+                    entry.legacy = reading.interval_seconds.is_none();
+                    entry.interval = reading.interval_seconds;
+                    entry.rows = reading.records;
+                    entry.rows.retain(Value::is_object);
+                    for row in &mut entry.rows {
+                        row["origin"] = json!(host);
+                    }
+                    let period = entry
+                        .interval
+                        .or(entry.interval_hint)
+                        .unwrap_or(LEGACY_INTERVAL);
+                    entry.after += Duration::from_secs(period);
+                }
+                None => {
+                    entry.rows.clear();
+                    let period = entry.interval.or(entry.interval_hint).unwrap_or(30);
+                    entry.after = now + Duration::from_secs(period.max(30));
                 }
             }
         }
-        let mut running = self.remotes.values().filter(|r| r.job.is_some()).count();
-        let mut rows = vec![];
-        for host in hosts
-            .into_iter()
-            .filter(|h| allow && matches(scope, Some(h)))
-        {
-            let entry = self.remotes.entry(host.into()).or_insert_with(|| Remote {
-                rows: vec![],
-                job: None,
-                after: Instant::now(),
-            });
-            if entry.job.is_none() && running < 4 && Instant::now() >= entry.after {
-                let name = host.to_owned();
-                entry.job = Some(thread::spawn(move || crate::ssh::live(&name)));
-                running += 1;
+
+        if allow {
+            let running = self.remotes.values().filter(|r| r.job.is_some()).count();
+            let capacity = crate::performance::ssh_poll_workers().saturating_sub(running);
+            let mut due = Vec::new();
+            for host in hosts.into_iter().filter(|host| matches(scope, Some(host))) {
+                let hint = self.inputs.host(host).and_then(inputs::Host::interval);
+                let entry = self.remotes.entry(host.into()).or_insert_with(|| Remote {
+                    rows: Vec::new(),
+                    interval: None,
+                    interval_hint: hint,
+                    legacy: false,
+                    job: None,
+                    after: now,
+                });
+                if entry.job.is_none() && entry.interval_hint != hint {
+                    entry.interval = None;
+                    entry.interval_hint = hint;
+                    entry.after = now;
+                    result_changed = true;
+                }
+                if entry.job.is_none() && now >= entry.after {
+                    due.push((entry.after, host));
+                }
             }
-            rows.extend(entry.rows.iter().filter(|r| r.is_object()).cloned());
+            // Keep older pending checks ahead of devices that have just come due again.
+            due.sort_unstable();
+            for (_, host) in due.into_iter().take(capacity) {
+                let entry = self.remotes.get_mut(host).expect("host was just added");
+                let name = host.to_owned();
+                let legacy = entry.legacy;
+                entry.after = now;
+                entry.job = Some(thread::spawn(move || crate::ssh::live(&name, legacy)));
+            }
         }
-        rows
+
+        result_changed
     }
 
-    pub fn read(&mut self, root: &Path, data: &mut Data, p: &Value) -> Result<Value> {
-        data.update(root)?;
-        let config = data.config();
-        let scope = desktop_rpc::origin(p.get("origin").unwrap_or(&json!("all")))?.to_owned();
+    fn poll_local(
+        &mut self,
+        root: &Path,
+        provider: Option<&str>,
+        period: u64,
+        since: i64,
+        now: Instant,
+    ) -> Result<Vec<Value>> {
+        let tools: Vec<_> = [
+            "codex",
+            "claude",
+            "antigravity",
+            "grok",
+            "cursor",
+            "opencode",
+            "zcode",
+            "kimi",
+        ]
+        .into_iter()
+        .filter(|tool| self.inputs.settings.visible(tool) && self.inputs.settings.used(tool, None))
+        .collect();
+        self.local.retain(|id, local| {
+            tools.contains(&id.as_str())
+                && local.after + Duration::from_secs(window(local.period)) > now
+        });
+        let requested = tools
+            .into_iter()
+            .filter(|tool| provider.is_none_or(|p| p == *tool))
+            .collect::<Vec<_>>();
+        let mut due = Vec::new();
+        let config = &self.inputs.config;
+        for &tool in &requested {
+            let path = &config["sourceOptions"][tool]["path"];
+            if self.local.get(tool).is_none_or(|local| {
+                local.after <= now || local.period != period || local.path != *path
+            }) {
+                due.push(json!({"id": tool, "path": path}));
+            }
+        }
+        if !due.is_empty() {
+            let scans = agent::scan_readings(&json!({
+                "home": store::home()?, "dataDirectory": root, "environment": agent::process_environment(),
+                "includeManaged": true, "sources": due, "recentSince": since,
+            }))?;
+            for (id, scan) in scans {
+                let rows = scan
+                    .records
+                    .into_iter()
+                    .map(serde_json::to_value)
+                    .collect::<std::result::Result<_, _>>()?;
+                let path = config["sourceOptions"][&id]["path"].clone();
+                self.local.insert(
+                    id,
+                    Local {
+                        rows,
+                        path,
+                        period,
+                        after: now + Duration::from_secs(period),
+                    },
+                );
+            }
+        }
+        Ok(requested
+            .into_iter()
+            .filter_map(|tool| self.local.get(tool))
+            .flat_map(|local| local.rows.iter().cloned())
+            .collect())
+    }
+
+    pub fn read(&mut self, root: &Path, p: &Value) -> Result<Value> {
+        let now = Utc::now();
+        let clock = Instant::now();
+        self.inputs.update(root, now.timestamp() - 600)?;
+        let scope = match p.get("origin") {
+            Some(origin) => desktop_rpc::origin(origin)?,
+            None => "all",
+        };
         let project_scope = desktop_rpc::origin(
             p.get("projectOrigin")
                 .filter(|v| !v.is_null())
@@ -141,7 +315,29 @@ impl Monitor {
             .map(|v| v.as_bool().ok_or("Invalid remote speed flag."))
             .transpose()?
             .unwrap_or(false);
+        let remote_changed = self.poll_remotes(scope, remote, clock);
+        let config = &self.inputs.config;
         let period = interval(config);
+        let periods = Periods {
+            local: period,
+            remote: self
+                .inputs
+                .settings
+                .hosts()
+                .filter(|host| matches(scope, Some(host)))
+                .map(|host| {
+                    let configured = self.inputs.host(host).and_then(inputs::Host::interval);
+                    let interval = self
+                        .remotes
+                        .get(host)
+                        .and_then(|entry| entry.interval)
+                        .or(configured)
+                        .unwrap_or(LEGACY_INTERVAL);
+                    (host.to_owned(), interval)
+                })
+                .collect(),
+            includes_local: matches(scope, None),
+        };
         let opts = json!([
             scope,
             provider,
@@ -150,57 +346,45 @@ impl Monitor {
             p["project"],
             project_scope,
             period,
+            periods.remote,
             config["hostCLISwitches"],
             config["sourceOptions"],
-            config["remoteHosts"],
             remote
         ]);
-        if let Some(previous) = self
-            .scopes
-            .values()
-            .find(|o| o.key == opts && o.next.is_some_and(|t| t > Instant::now()))
+        if !remote_changed
+            && let Some(previous) = self
+                .scopes
+                .values()
+                .find(|o| o.key == opts && o.next.is_some_and(|t| t > clock))
         {
             return Ok(previous.sample.clone());
         }
-        let now = Utc::now();
-        let floor = now.timestamp() - 180;
-        let mut incoming = self.remote_rows(config, &scope, remote);
-        for record in data
-            .recent()
-            .filter(|r| r.stamp.is_some_and(|s| s.timestamp() >= floor))
-        {
-            let mut r = serde_json::to_value(record)?;
-            r["timestamp"] = json!(record.stamp);
-            incoming.push(r);
+
+        let mut incoming = if periods.includes_local {
+            self.poll_local(
+                root,
+                provider,
+                period,
+                now.timestamp() - window(period).max(180) as i64,
+                clock,
+            )?
+        } else {
+            Vec::new()
+        };
+        if remote {
+            incoming.extend(
+                periods
+                    .remote
+                    .keys()
+                    .filter_map(|host| self.remotes.get(host))
+                    .flat_map(|entry| entry.rows.iter().cloned()),
+            );
         }
-        if scope == "local" || scope == "all" {
-            let tools: Vec<_> = [
-                "codex",
-                "claude",
-                "antigravity",
-                "grok",
-                "cursor",
-                "opencode",
-                "zcode",
-                "kimi",
-            ]
-            .into_iter()
-            .filter(|t| {
-                provider.is_none_or(|s| s == *t)
-                    && data.settings().visible(t)
-                    && data.settings().used(t, None)
-            })
-            .map(|id| json!({"id":id,"path":config["sourceOptions"][id]["path"]}))
-            .collect();
-            let scan = agent::scan(
-                &json!({"home":store::home()?,"dataDirectory":root,"environment":agent::process_environment(),"includeManaged":true,"sources":tools,"recentSince":floor}),
-            )?;
-            if let Value::Object(scans) = scan {
-                for (_, mut provider) in scans {
-                    if let Some(rows) = provider["records"].as_array_mut() {
-                        incoming.append(rows);
-                    }
-                }
+        for record in self.inputs.recent() {
+            if matches(scope, record.location.origin.as_deref()) {
+                let mut row = serde_json::to_value(record)?;
+                row["timestamp"] = json!(record.stamp);
+                incoming.push(row);
             }
         }
         let mut events: HashMap<String, Value> = HashMap::new();
@@ -209,11 +393,12 @@ impl Monitor {
             let Some(tool) = row["provider"].as_str() else {
                 continue;
             };
-            if !matches(&scope, host)
+            if !matches(scope, host)
                 || provider.is_some_and(|s| s != tool)
-                || !data.settings().used(tool, host)
-                || host.map_or(!data.settings().visible(tool), |h| {
-                    !data.settings().has_host(h) || data.removed(h, tool)
+                || !self.inputs.settings.used(tool, host)
+                || host.map_or(!self.inputs.settings.visible(tool), |h| {
+                    !self.inputs.settings.has_host(h)
+                        || self.inputs.host(h).is_some_and(|host| host.removed(tool))
                 })
                 || row["eventID"]
                     .as_str()
@@ -232,7 +417,8 @@ impl Monitor {
             let Some(t) = crate::transcript::stamp(&row["timestamp"]) else {
                 continue;
             };
-            if t.timestamp() < floor || t > now {
+            let period = periods.for_host(host);
+            if t.timestamp() < now.timestamp() - window(period).max(180) as i64 || t > now {
                 continue;
             }
             let old = events.entry(merge::identity(&row)).or_default();
@@ -263,16 +449,26 @@ impl Monitor {
         if state.key != opts
             || state
                 .next
-                .is_some_and(|t| t + Duration::from_secs(period * 2) < Instant::now())
+                .is_some_and(|t| t + Duration::from_secs(window(periods.fastest()).max(30)) < clock)
         {
             *state = Observer {
                 key: opts,
                 ..Default::default()
             };
         }
-        let result = state.sample(events, data.inventory(), now, period, p["session"].as_str());
+        let result = state.sample(
+            events,
+            self.inputs
+                .observations
+                .inventory
+                .as_deref()
+                .unwrap_or_default(),
+            now,
+            &periods,
+            p["session"].as_str(),
+        );
         state.sample = result.clone();
-        state.next = Some(Instant::now() + Duration::from_secs(period));
+        state.next = Some(clock + Duration::from_secs(periods.fastest()));
         Ok(result)
     }
 }
@@ -282,14 +478,23 @@ impl Observer {
         events: HashMap<String, Value>,
         inventory: &[store::Inventory],
         now: DateTime<Utc>,
-        period: u64,
+        periods: &Periods,
         selected: Option<&str>,
     ) -> Value {
-        let window = (period * 2).max(30);
         let ms = now.timestamp_millis();
-        let floor = ms - window as i64 * 1000;
-        self.seen.retain(|_, (_, seen)| ms - *seen < 300_000);
-        self.deltas.retain(|(t, _, _)| *t > floor && *t <= ms);
+        let lookback = periods
+            .host_periods()
+            .map(|(_, period)| window(period) + period)
+            .max()
+            .unwrap_or(periods.local);
+        let floor = |row: &Value| {
+            let period = periods.for_host(row["origin"].as_str());
+            ms - window(period) as i64 * 1000
+        };
+        self.seen
+            .retain(|_, (_, seen)| ms.saturating_sub(*seen) < lookback.max(300) as i64 * 1000);
+        self.deltas
+            .retain(|(t, row, _)| *t > floor(row) && *t <= ms);
         let mut quiet = Vec::new();
         for (id, row) in events {
             // An idle coordinator can still identify the parent of an active worker.
@@ -304,15 +509,16 @@ impl Observer {
             let delta = count.saturating_sub(old.unwrap_or(0));
             self.seen.insert(id, (count.max(old.unwrap_or(0)), ms));
             let at = if old.is_some() { ms } else { stamp };
-            if delta > 0 && at > floor {
+            if delta > 0 && at > floor(&row) {
                 self.deltas.push_back((at, row, delta));
             } else {
                 quiet.push(row);
             }
         }
         let (sessions, families, rate) =
-            families::summarize(&self.deltas, &quiet, inventory, window, selected);
-        json!({"sampledAt":store::wire_date(now,false,false),"windowSeconds":window,
+            families::summarize(&self.deltas, &quiet, inventory, periods, selected);
+        json!({"sampledAt":store::wire_date(now,false,false),"windowSeconds":periods.window_seconds(),
+               "windowsByHost":periods.windows_by_host(),"intervalSeconds":periods.fastest(),
                "tokensPerSecond":rate,"sessions":sessions,"families":families})
     }
 }
@@ -326,8 +532,23 @@ pub(crate) fn sample_for_ui(mut request: Value) -> Result<Value> {
     let now = crate::transcript::stamp(&request["now"]).ok_or("Invalid sample timestamp.")?;
     let period = request["period"]
         .as_u64()
-        .filter(|n| (15..=60).contains(n))
+        .filter(|n| INTERVALS.contains(n))
         .ok_or("Invalid sampling interval.")?;
+    let periods = Periods {
+        local: period,
+        remote: request["originIntervals"]
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter_map(|(host, value)| {
+                value
+                    .as_u64()
+                    .filter(|n| INTERVALS.contains(n))
+                    .map(|n| (host.clone(), n))
+            })
+            .collect(),
+        includes_local: request["includesLocal"].as_bool().unwrap_or(true),
+    };
     let mut state: Observer = request["state"]
         .as_str()
         .map(serde_json::from_str)
@@ -349,7 +570,7 @@ pub(crate) fn sample_for_ui(mut request: Value) -> Result<Value> {
             *old = row;
         }
     }
-    let reading = state.sample(rows, &inventory, now, period, None);
+    let reading = state.sample(rows, &inventory, now, &periods, None);
     Ok(json!({"state":serde_json::to_string(&state)?,"reading":reading}))
 }
 pub fn cli(root: &Path, args: &[OsString], native: bool) -> Result<()> {
@@ -385,9 +606,8 @@ pub fn cli(root: &Path, args: &[OsString], native: bool) -> Result<()> {
     }
     params["refreshRemote"] = json!(follow);
     let mut monitor = Monitor::default();
-    let mut data = Data::default();
     loop {
-        let sample = monitor.read(root, &mut data, &params)?;
+        let sample = monitor.read(root, &params)?;
         if json_out {
             if follow {
                 use std::io::Write;
@@ -399,7 +619,7 @@ pub fn cli(root: &Path, args: &[OsString], native: bool) -> Result<()> {
                 crate::write_json(std::io::stdout().lock(), &sample)?;
             }
         } else {
-            let zh = data.settings().chinese(native);
+            let zh = monitor.inputs.settings.chinese(native);
             if let Some(rows) = sample["families"].as_array().filter(|r| !r.is_empty()) {
                 for row in rows {
                     let name = row["provider"].as_str().unwrap_or("");
@@ -446,7 +666,73 @@ pub fn cli(root: &Path, args: &[OsString], native: bool) -> Result<()> {
         if !follow {
             break;
         }
-        thread::sleep(Duration::from_secs(interval(data.config())));
+        thread::sleep(Duration::from_secs(
+            sample["intervalSeconds"]
+                .as_u64()
+                .unwrap_or(LEGACY_INTERVAL),
+        ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::TimeDelta;
+
+    #[test]
+    fn averaging_windows_follow_sampling_interval_boundaries() {
+        let cases = [
+            (15, 30),
+            (30, 30),
+            (31, 60),
+            (60, 60),
+            (61, 120),
+            (120, 120),
+            (121, 240),
+            (240, 240),
+            (241, 600),
+            (600, 600),
+        ];
+        for (interval, expected) in cases {
+            assert_eq!(window(interval), expected);
+        }
+    }
+
+    #[test]
+    fn averages_normalize_each_host_and_do_not_repeat_an_observation() {
+        let now = DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+        let row = |id, host: Option<&str>, age, count| {
+            let date = now - TimeDelta::seconds(age);
+            json!({"provider": "codex", "conversationID": id, "origin": host,
+                   "eventID": id, "timestamp": date, "tokens": {"output": count}})
+        };
+        let mut request = json!({
+            "now": now,
+            "period": 15,
+            "originIntervals": {"server": 300},
+            "inventory": [],
+            "records": [
+                row("local-recent", None, 25, 60),
+                row("local-old", None, 31, 400),
+                row("remote-recent", Some("server"), 420, 600),
+                row("remote-old", Some("server"), 601, 900)
+            ]
+        });
+        let result = sample_for_ui(request.clone()).unwrap();
+        let reading = &result["reading"];
+        assert_eq!(reading["windowSeconds"], 30);
+        assert_eq!(
+            reading["windowsByHost"],
+            json!({"local": 30,"remote:server": 600})
+        );
+        assert_eq!(reading["tokensPerSecond"], 3.0);
+        assert_eq!(reading["sessions"].as_array().unwrap().len(), 2);
+        assert_eq!(reading["sessions"][1]["windowSeconds"], 600);
+
+        request["state"] = result["state"].clone();
+        request["now"] = json!(now + TimeDelta::seconds(15));
+        let later = sample_for_ui(request).unwrap();
+        assert_eq!(later["reading"]["tokensPerSecond"], 1.0);
+    }
 }

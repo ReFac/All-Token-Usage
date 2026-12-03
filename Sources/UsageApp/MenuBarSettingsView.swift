@@ -20,7 +20,6 @@ struct MenuBarSettingsView: View {
                     Text(l.text("Menu bar appearance", "菜单栏外观")).font(.headline)
                     Spacer()
                     MenuBarStatusLabel(model: model)
-                        .font(.system(.callout, design: .monospaced))
                         .padding(.vertical, 5).padding(.horizontal, 9)
                         .background(.quaternary.opacity(0.65), in: RoundedRectangle(cornerRadius: 7))
                         .help(l.text("Menu bar preview", "菜单栏预览"))
@@ -36,6 +35,7 @@ struct MenuBarSettingsView: View {
                     Text(l.text("Single line", "单行")).tag(MenuBarTextLayout.single)
                     Text(l.text("Two lines", "双行")).tag(MenuBarTextLayout.double)
                 }
+                .help(l.text("Multiple account quotas are always stacked in pairs.", "同时显示多个账户配额时，每两个叠成一列。"))
                 if statusUsesQuota { statusQuotaChoices }
                 MenuLiveSpeedToggle(model: model)
 
@@ -267,7 +267,6 @@ struct MenuBarStatusLabel: View {
 
     private struct SpendKey: Equatable {
         let revision: Int
-        let interval: DateInterval?
         let origin: UsageOrigin
         let exclusions: UsageSourceExclusions
     }
@@ -277,58 +276,67 @@ struct MenuBarStatusLabel: View {
 
     var body: some View {
         let key = spendKey
-        let lines = prefs.statusTextLayout.rows(segments)
+        let quotas = prefs.label == .quota ? quotaSegments : []
+        let paired = quotas.count > 1
+        let compact = paired || prefs.statusTextLayout == .double
         HStack(spacing: 5) {
             Image(nsImage: AppIconAsset.menuBarImage)
                 .renderingMode(.template)
                 .accessibilityLabel(l.text("Token Usage", "Token 用量"))
-            VStack(alignment: .leading, spacing: 0) {
-                ForEach(Array(lines.enumerated()), id: \.offset) { _, line in
-                    Text(line.map(\.text).joined(separator: " · "))
-                        .lineLimit(1)
-                        .fixedSize()
-                        .accessibilityLabel(line.map(\.detail).joined(separator: ", "))
-                        .help(line.map(\.detail).joined(separator: ", "))
+            HStack(spacing: 8) {
+                if paired {
+                    ForEach(Array(MenuBarTextLayout.quotaColumns(quotas).enumerated()), id: \.offset) { _, column in
+                        statusColumn(Array(column))
+                    }
+                    if let speedSegment { statusLine(speedSegment) }
+                } else {
+                    let items = quotas + [spendSegment, speedSegment].compactMap { $0 }
+                    statusColumn(prefs.statusTextLayout.rows(items).map { line in
+                        Segment(text: line.map(\.text).joined(separator: " · "),
+                                detail: line.map(\.detail).joined(separator: ", "))
+                    })
                 }
             }
-            .font(.system(size: prefs.statusTextLayout == .double ? 9 : 12).monospacedDigit())
+            .font(.system(size: compact ? 9 : 12).monospacedDigit())
         }
         .accessibilityElement(children: .combine)
         .task(id: key) {
             guard let key else { spend = nil; return }
             let snapshot = model.snapshot
             let work = Task.detached(priority: .utility) {
-                snapshot.estimatedSpend(origin: key.origin, exclusions: key.exclusions, interval: key.interval)
+                snapshot.estimatedSpend(origin: key.origin, exclusions: key.exclusions, interval: nil)
             }
             let total = await withTaskCancellationHandler { await work.value } onCancel: { work.cancel() }
             if !Task.isCancelled { spend = (key, total) }
         }
     }
 
-    private var segments: [Segment] {
-        var items: [Segment]
-        switch prefs.label {
-        case .iconOnly: items = []
-        case .tokensToday:
-            let host = prefs.tokenUsageHost
-            let total = Self.todayTokens(model, compact: true, origin: host)
-            let exact = Self.todayTokens(model, compact: false, origin: host)
-            items = [Segment(text: total, detail: l.text("Today's tokens", "今日 Token") + " " + exact)]
-        case .spendToday, .spendTotal:
-            if let spend, spend.0 == spendKey, spend.1.pricedEvents > 0 {
-                let amount = spend.1.estimatedUSD.formatted(.currency(code: "USD").precision(.fractionLength(2...6)).locale(l.locale))
-                let value = "≈" + amount + (spend.1.unpricedEvents > 0 ? "+" : "")
-                let title = prefs.label == .spendTotal ? l.text("Total estimated token spend", "累计估算 Token 成本")
-                    : l.text("Today's estimated token spend", "今日估算 Token 成本")
-                items = [Segment(text: value, detail: title + " " + value)]
-            } else { items = [] }
-        case .quota: items = quotaSegments
+    private func statusColumn(_ lines: [Segment]) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            ForEach(Array(lines.enumerated()), id: \.offset) { _, line in
+                statusLine(line)
+            }
         }
-        if prefs.showsLiveSpeed, let speed = model.menuOutputSpeed {
-            let total = speed.tokensPerSecond.formatted(.number.grouping(.never).precision(.fractionLength(1)).locale(l.locale))
-            items.append(Segment(text: total + "/s", detail: l.text("Live CLI output \(total) tokens per second", "CLI 实时输出每秒 \(total) 个 Token")))
-        }
-        return items
+    }
+
+    private func statusLine(_ line: Segment) -> some View {
+        Text(line.text)
+            .lineLimit(1)
+            .fixedSize()
+            .accessibilityLabel(line.detail)
+            .help(line.detail)
+    }
+
+    private var spendSegment: Segment? {
+        guard let spend, spend.0 == spendKey, spend.1.pricedEvents > 0 else { return nil }
+        let amount = spend.1.formatted(locale: l.locale)
+        return Segment(text: amount, detail: l.text("Total estimated token spend", "累计估算 Token 成本") + " " + amount)
+    }
+
+    private var speedSegment: Segment? {
+        guard prefs.showsLiveSpeed, let speed = model.menuOutputSpeed else { return nil }
+        let total = speed.tokensPerSecond.formatted(.number.grouping(.never).precision(.fractionLength(1)).locale(l.locale))
+        return Segment(text: total + "/s", detail: l.text("Live CLI output \(total) tokens per second", "CLI 实时输出每秒 \(total) 个 Token"))
     }
 
     private var quotaSegments: [Segment] {
@@ -347,9 +355,8 @@ struct MenuBarStatusLabel: View {
     }
 
     private var spendKey: SpendKey? {
-        guard prefs.label == .spendToday || prefs.label == .spendTotal else { return nil }
+        guard prefs.label == .spendTotal else { return nil }
         return SpendKey(revision: model.snapshot.usageRevision ?? model.tokenMenuRevision,
-                        interval: prefs.label == .spendToday ? Calendar.current.dateInterval(of: .day, for: .now) : nil,
                         origin: prefs.tokenUsageHost,
                         exclusions: UsageSourceExclusions(snapshot: model.snapshot, settings: model.settings))
     }
@@ -379,8 +386,6 @@ extension MenuBarLabelStyle {
     func title(_ l: AppLanguage) -> String {
         switch self {
         case .iconOnly: l.text("Icon only", "仅图标")
-        case .tokensToday: l.text("Today's tokens", "今日 Token")
-        case .spendToday: l.text("Today's estimated spend", "今日估算成本")
         case .spendTotal: l.text("Total estimated spend", "累计估算成本")
         case .quota: l.text("Account quota", "账户配额")
         }

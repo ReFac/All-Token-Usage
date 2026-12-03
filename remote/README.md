@@ -28,6 +28,10 @@ token-usage remote scan --provider codex
 
 For a manually installed collector, `ssh build-host token-usage-agent scan --provider codex` returns normalized JSON. Make sure its launcher directory is on the non-interactive SSH PATH. Set the optional `TOKEN_USAGE_SSH_CONFIG` environment variable to an absolute path to use a separate OpenSSH configuration.
 
+Scheduled Codex collection checks the last 7 days and consults Codex's session index for older conversations that have become active again. It checks 8–30 day directories every four usage intervals and older archives every 96 intervals. The default usage and quota interval is 15 minutes, 30 minutes on hosts with at most 4 GiB of memory, and 45 minutes below 2 GiB. The first sync fills history in batches, newest files first. Manual refresh checks older directories immediately. Unchanged transcripts stay out of the results. SSH collection progresses after the receiving device has saved the records.
+
+Live output speed samples every 15 seconds by default, every 30 seconds with at most 4 GiB of memory, and every 60 seconds below 2 GiB. Run `token-usage settings live-speed 0.75 --host build-host` to make a remote collector sample every 45 seconds, or use `default` to restore its recommended interval.
+
 ## Sources and display preferences
 
 Run `token-usage sources --all --search NAME` to search the catalog. Use `sources add ID [PATH]`, `sources remove ID` and `sources restore ID` to edit the shared selection. Model reports accept `--from` and `--until` as local dates or timestamps with offsets. Run `token-usage settings --help` for surface, menu, display columns and polling settings. [Collection formats and limitations](SOURCE_FORMATS.md)

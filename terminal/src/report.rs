@@ -1,7 +1,7 @@
 use crate::pricing::Prices;
 use crate::providers;
 use crate::store::{Conversation, Inventory, Record, Stamp, wire_date};
-use rust_decimal::Decimal;
+use rust_decimal::{Decimal, RoundingStrategy};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::cmp::Ordering;
@@ -222,6 +222,10 @@ impl Summary {
     fn rate(&self) -> Option<f64> {
         (self.inputs > 0 && self.inputs <= u128::from(MAX_COUNT))
             .then(|| self.hits as f64 / self.inputs as f64)
+    }
+
+    pub(crate) fn formatted_cost(&self) -> Option<String> {
+        (self.cost.priced_events > 0).then(|| usd(self.cost.estimated_usd))
     }
 
     pub(crate) fn json(&self, native: bool) -> Value {
@@ -617,7 +621,10 @@ pub fn safe(text: &str) -> String {
 }
 
 pub fn grouped(number: u64) -> String {
-    let digits = number.to_string();
+    grouped_digits(&number.to_string())
+}
+
+fn grouped_digits(digits: &str) -> String {
     let mut text = String::new();
     for (i, digit) in digits.chars().enumerate() {
         if i > 0 && (digits.len() - i).is_multiple_of(3) {
@@ -626,6 +633,14 @@ pub fn grouped(number: u64) -> String {
         text.push(digit);
     }
     text
+}
+
+pub(crate) fn usd(amount: Decimal) -> String {
+    let rounded = amount.round_dp_with_strategy(2, RoundingStrategy::MidpointAwayFromZero);
+    let digits = format!("{:.2}", rounded.abs());
+    let (whole, fraction) = digits.split_once('.').unwrap_or((&digits, "00"));
+    let sign = if rounded < Decimal::ZERO { "-" } else { "" };
+    format!("{sign}${}.{}", grouped_digits(whole), fraction)
 }
 
 fn metric_name(column: &str, zh: bool) -> &str {
@@ -650,33 +665,13 @@ fn metric_name(column: &str, zh: bool) -> &str {
         .map_or(column, |(_, en, cn)| if zh { cn } else { en })
 }
 
-fn metric(summary: &Summary, column: &str, zh: bool, native: bool) -> Option<String> {
+fn metric(summary: &Summary, column: &str, zh: bool) -> Option<String> {
     let unavailable = "—";
     let value = match column {
         "name" | "recent" => return None,
-        "cost" if summary.cost.priced_events == 0 => unavailable.to_owned(),
-        "cost" => {
-            let mut amount = format!("{:.6}", summary.cost.estimated_usd);
-            while amount.ends_with('0')
-                && (!native
-                    || amount
-                        .split_once('.')
-                        .is_some_and(|(_, fraction)| fraction.len() > 2))
-            {
-                amount.pop();
-            }
-            if amount.ends_with('.') {
-                amount.pop();
-            }
-            format!(
-                "${amount}{}",
-                if summary.cost.unpriced_events > 0 && native {
-                    " +"
-                } else {
-                    ""
-                }
-            )
-        }
+        "cost" => summary
+            .formatted_cost()
+            .unwrap_or_else(|| unavailable.to_owned()),
         "cacheHitRate" => summary.rate().map_or_else(
             || unavailable.to_owned(),
             |rate| {
@@ -738,7 +733,7 @@ fn print_row(row: &Row<'_>, indent: &str, columns: &[&str], custom: bool, native
                     row.latest
                         .map_or_else(|| "—".to_owned(), |date| wire_date(date, native, false))
                 )),
-                _ => metric(&row.usage, column, zh, native),
+                _ => metric(&row.usage, column, zh),
             })
             .collect::<Vec<_>>()
             .join(" · ");
@@ -790,7 +785,7 @@ fn print_row(row: &Row<'_>, indent: &str, columns: &[&str], custom: bool, native
         "{indent}  {}",
         columns
             .iter()
-            .filter_map(|id| metric(&row.usage, id, zh, native))
+            .filter_map(|id| metric(&row.usage, id, zh))
             .collect::<Vec<_>>()
             .join(" · ")
     );
@@ -843,7 +838,7 @@ pub fn print(
     let columns = if custom { &selected } else { &default };
     let line = columns
         .iter()
-        .filter_map(|id| metric(summary, id, zh, native))
+        .filter_map(|id| metric(summary, id, zh))
         .collect::<Vec<_>>()
         .join(" · ");
     if !line.is_empty() {
@@ -861,5 +856,30 @@ pub fn print(
     }
     for row in rows {
         print_row(row, "  ", columns, custom, native, zh);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn usd_displays_two_decimals_without_changing_the_raw_cost() {
+        let amount = Decimal::new(1234505, 3);
+        let summary = Summary {
+            cost: Cost {
+                estimated_usd: amount,
+                priced_events: 1,
+                unpriced_events: 1,
+            },
+            ..Default::default()
+        };
+        assert_eq!(summary.formatted_cost().as_deref(), Some("$1,234.51"));
+        assert_eq!(usd(Decimal::ONE), "$1.00");
+        assert_eq!(
+            metric(&Summary::default(), "cost", false).as_deref(),
+            Some("Estimated cost —")
+        );
+        assert_eq!(summary.json(false)["cost"]["estimatedUSD"], 1234.505);
     }
 }

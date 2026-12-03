@@ -7,7 +7,7 @@ pub(crate) use native::serve;
 use crate::{
     agent,
     desktop_rpc::{PROVIDER_QUOTA, hosts, quotas},
-    merge, providers, state, store,
+    merge, performance, providers, state, store,
 };
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -33,7 +33,10 @@ struct Readings {
     accounts: state::Object,
     remote: state::Object,
     inventories: BTreeMap<Option<String>, Vec<Value>>,
-    records: Vec<Value>,
+    records: merge::UsageUpdates,
+    codex: Option<agent::codex_cursor::Cursor>,
+    remote_codex: state::Object,
+    codex_lock: Option<std::fs::File>,
     cursor_credential: Option<String>,
 }
 
@@ -59,6 +62,16 @@ struct RemotePlan<'a> {
     mode: &'a str,
     origin: &'a str,
     force: bool,
+}
+
+fn remote_quota_interval(cached: &Value) -> f64 {
+    cached["polling"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(id, _)| PROVIDER_QUOTA.contains(&id.as_str()))
+        .filter_map(|(_, r)| r["quotaSeconds"].as_f64().filter(|s| *s >= 15.))
+        .fold(hosts::default_poll_seconds(cached) as f64, f64::min)
 }
 
 impl Scheduler {
@@ -182,7 +195,6 @@ impl Scheduler {
             let mut usage = vec![];
             let mut accounts = vec![];
             for &id in ids.iter().filter(|id| settings.visible(id)) {
-                let poll = quotas::polling(&config, id);
                 if mode != "quota"
                     && id != "minimax"
                     && settings.used(id, None)
@@ -191,7 +203,7 @@ impl Scheduler {
                         "local",
                         id,
                         Meter::Usage,
-                        poll["usageSeconds"].as_f64(),
+                        quotas::polling_seconds(&config, id, "usageSeconds").map(|s| s as f64),
                         force,
                     )
                 {
@@ -209,7 +221,7 @@ impl Scheduler {
                             profile: &registry["active"][id],
                             plans_changed,
                         },
-                        poll["quotaSeconds"].as_f64(),
+                        quotas::polling_seconds(&config, id, "quotaSeconds").map(|s| s as f64),
                         force,
                     )
                 {
@@ -221,7 +233,7 @@ impl Scheduler {
                 && provider.is_none()
                 && self
                     .installation
-                    .is_none_or(|t| t.elapsed() >= Duration::from_secs(900))
+                    .is_none_or(|t| t.elapsed() >= Duration::from_secs(performance::poll_seconds()))
             {
                 self.installation = Some(Instant::now());
                 let unscanned: Vec<_> = ids.iter().copied().filter(|id| settings.visible(id) && !crate::agent::is_primary(id) && *id != "minimax" && !usage.iter().any(|r|r["id"]==*id)).map(|id|json!({"id":id,"installedOnly":true,"read":false,"path":config["sourceOptions"][id]["path"]})).collect();
@@ -252,10 +264,19 @@ impl Scheduler {
                 })
             });
             if !usage.is_empty() {
-                let batch = agent::scan(
+                if usage.iter().any(|source| source["id"] == "codex") {
+                    readings.lock_codex(root)?;
+                    let interval = quotas::polling_seconds(&config, "codex", "usageSeconds")
+                        .unwrap_or_else(performance::poll_seconds);
+                    readings.codex = Some(agent::codex_cursor::Cursor::open(
+                        root, "local", force, interval,
+                    ));
+                }
+                let batch = agent::scan_readings_with_cursor(
                     &json!({"home":home,"dataDirectory":root,"environment":env,"native":native,"includeManaged":std::env::var_os("TOKEN_USAGE_SKIP_MANAGED").is_none(),"sources":usage}),
+                    readings.codex.as_mut(),
                 )?;
-                readings.local(batch);
+                readings.local(batch, &old["sources"])?;
             }
             let cursor_usage = usage.iter().any(|s| s["id"] == "cursor");
             if cursor_usage {
@@ -302,7 +323,7 @@ impl Scheduler {
                 } else {
                     crate::cursor_billing::refresh(root, &ids)?
                 };
-                readings.records.extend(events);
+                readings.records.extend(events)?;
             }
         }
         if origin != "local" {
@@ -330,13 +351,15 @@ impl Scheduler {
             && mode == "all"
             && provider.is_none()
             && config["refreshPricesAutomatically"] == true
-            && self
-                .price_attempt
-                .is_none_or(|t| t.elapsed() >= Duration::from_secs(86400))
+            && self.price_attempt.is_none_or(|t| {
+                t.elapsed() >= Duration::from_secs(96 * performance::poll_seconds())
+            })
         {
             self.price_attempt = Some(Instant::now());
             let prices: Value = store::read(root, "prices.json").map_err(|e| e.to_string())?;
-            if quotas::now() - prices["lastAttemptAt"].as_f64().unwrap_or(0.) >= 86400. {
+            if quotas::now() - prices["lastAttemptAt"].as_f64().unwrap_or(0.)
+                >= (96 * performance::poll_seconds()) as f64
+            {
                 begin(&[])?;
                 crate::price_catalog::catalog(root, true).map_err(|e| e.to_string())?;
             }
@@ -377,22 +400,14 @@ impl Scheduler {
                     {
                         continue;
                     }
-                    let seconds = cached["polling"]
-                        .get(id)
-                        .map_or(Some(900.), |r| r["usageSeconds"].as_f64());
+                    let seconds = hosts::poll_seconds(cached, id, "usageSeconds").map(|s| s as f64);
                     if self.due(root, &key, id, Meter::Usage, seconds, force) {
                         names.push(id.to_owned());
                     }
                 }
             }
             if mode != "usage" {
-                let interval = cached["polling"]
-                    .as_object()
-                    .into_iter()
-                    .flatten()
-                    .filter(|(k, _)| PROVIDER_QUOTA.contains(&k.as_str()))
-                    .filter_map(|(_, r)| r["quotaSeconds"].as_f64().filter(|s| *s >= 15.))
-                    .fold(900., f64::min);
+                let interval = remote_quota_interval(cached);
                 if force
                     || self
                         .metadata
@@ -414,19 +429,36 @@ impl Scheduler {
         if !jobs.is_empty() {
             begin(&[])?;
         }
+        let mut codex_checkpoints = if jobs.iter().any(|(_, names, _)| has_codex(names)) {
+            readings.lock_codex(root)?;
+            remote_codex_checkpoints(root)
+        } else {
+            state::Object::new()
+        };
+        let jobs: Vec<_> = jobs
+            .into_iter()
+            .map(|(host, names, flags)| {
+                let checkpoint = has_codex(&names)
+                    .then(|| json!({"checkpoint": codex_checkpoints.remove(host), "force": force}));
+                (host, names, flags, checkpoint)
+            })
+            .collect();
         let mut metadata = BTreeMap::new();
-        for batch in jobs.chunks(4) {
+        for batch in jobs.chunks(performance::ssh_poll_workers()) {
             let fetched = std::thread::scope(|scope| {
                 let workers: Vec<_> = batch
                     .iter()
-                    .map(|(host, names, flags)| {
+                    .map(|(host, names, flags, checkpoint)| {
                         scope.spawn(|| {
-                            let scan =
-                                (!names.is_empty()).then(|| crate::ssh::scan_host(host, names));
-                            let meta = flags.as_ref().map(|f| {
-                                crate::ssh::metadata(host, f).and_then(|v| hosts::clean(&v))
-                            });
-                            (*host, scan, meta)
+                            (
+                                *host,
+                                crate::ssh::refresh_host(
+                                    host,
+                                    names,
+                                    flags.as_deref(),
+                                    checkpoint.as_ref(),
+                                ),
+                            )
                         })
                     })
                     .collect();
@@ -439,16 +471,16 @@ impl Scheduler {
                     })
                     .collect::<Result<Vec<_>>>()
             })?;
-            for (host, scan, meta) in fetched {
-                if let Some(rows) = scan {
+            for (host, result) in fetched {
+                if let Some(rows) = result.scan {
                     let status = match rows {
-                        Ok(rows) => readings.host(host, rows),
+                        Ok(rows) => readings.host(host, rows)?,
                         Err(message) => message,
                     };
                     readings.remote.insert(host.into(), json!(status));
                 }
-                if let Some(row) = meta {
-                    metadata.insert(host.to_owned(), row);
+                if let Some(row) = result.metadata {
+                    metadata.insert(host.to_owned(), row.and_then(|v| hosts::clean(&v)));
                 }
             }
         }
@@ -460,32 +492,51 @@ impl Scheduler {
 }
 
 impl Readings {
-    fn local(&mut self, batch: Value) {
-        let Value::Object(map) = batch else { return };
-        for (id, mut scan) in map {
-            let Some(Value::Array(records)) = scan.get_mut("records").map(Value::take) else {
-                continue;
-            };
-            let count = records
+    fn lock_codex(&mut self, root: &Path) -> Result<()> {
+        if self.codex_lock.is_none() {
+            self.codex_lock =
+                Some(state::lock(root, ".codex-scan.lock").map_err(|e| e.to_string())?);
+        }
+        Ok(())
+    }
+
+    fn local(
+        &mut self,
+        batch: BTreeMap<String, agent::SourceReading>,
+        previous: &Value,
+    ) -> Result<()> {
+        for (id, scan) in batch {
+            let count = scan
+                .records
                 .iter()
-                .map(merge::identity)
+                .map(|row| (row.provider, &row.thread, &row.event))
                 .collect::<HashSet<_>>()
                 .len();
-            self.records.extend(records);
-            let mut status = json!({"provider":id,"files":scan["files"].as_u64().unwrap_or(0),"events":count,"failures":scan["failures"].as_u64().unwrap_or(0)});
-            for key in ["detected", "note"] {
-                if !scan[key].is_null() {
-                    status[key] = scan[key].take();
-                }
+            for record in scan.records {
+                self.records
+                    .push(serde_json::to_value(record).map_err(|error| error.to_string())?)?;
+            }
+            let events = if id == "codex" && self.codex.is_some() {
+                (count as u64).max(previous[&id]["events"].as_u64().unwrap_or_default())
+            } else {
+                count as u64
+            };
+            let mut status = json!({"provider": id, "files": scan.files, "events": events, "failures": scan.failures, "detected": scan.detected});
+            if let Some(note) = scan.note.flatten() {
+                status["note"] = json!(note);
             }
             self.sources.insert(id, status);
         }
+        Ok(())
     }
-    fn host(&mut self, host: &str, rows: Value) -> String {
+    fn host(&mut self, host: &str, scan: crate::ssh::Collected) -> Result<String> {
         let mut status = None;
-        for mut row in rows.as_array().into_iter().flatten().cloned() {
+        let Value::Array(batch) = scan.rows else {
+            return Err("Invalid remote scan result.".into());
+        };
+        for mut row in batch {
             if let Some(Value::Array(events)) = row.get_mut("records").map(Value::take) {
-                self.records.extend(events);
+                self.records.extend(events)?;
             }
             if let Some(Value::Array(entries)) = row.get_mut("inventory").map(Value::take) {
                 self.inventories.insert(Some(host.into()), entries);
@@ -494,10 +545,33 @@ impl Readings {
                 status = row["error"].as_str().map(str::to_owned);
             }
         }
-        status.unwrap_or_else(|| "Connected".into())
+        if scan.codex_checkpoint.is_object() {
+            self.remote_codex.insert(host.into(), scan.codex_checkpoint);
+        }
+        Ok(status.unwrap_or_else(|| "Connected".into()))
     }
     fn commit(self, root: &Path, native: bool, registry: &Value) -> Result<()> {
-        merge::records(root, self.records, native)?;
+        let new_history = !agent::codex_cursor::has_history(root);
+        self.records.commit(root, native)?;
+        if let Some(cursor) = self.codex {
+            cursor.commit(root)?;
+        }
+        if !self.remote_codex.is_empty()
+            || new_history && root.join(crate::ssh::CODEX_CHECKPOINTS).is_file()
+        {
+            state::update_cache(
+                root,
+                crate::ssh::CODEX_CHECKPOINTS,
+                |saved: &mut state::Object| {
+                    if new_history {
+                        saved.clear();
+                    }
+                    saved.extend(self.remote_codex);
+                    Ok(true)
+                },
+            )?;
+        }
+        drop(self.codex_lock);
         if self.sources.is_empty()
             && self.accounts.is_empty()
             && self.installation.is_empty()
@@ -613,14 +687,18 @@ impl Readings {
     }
 }
 
-pub(crate) fn refresh_local_quotas(root: &Path, force_quota: Option<&str>) -> Result<()> {
+pub(crate) fn refresh_local_quotas(
+    root: &Path,
+    metadata: &Value,
+    force_quota: Option<&str>,
+) -> Result<bool> {
     if force_quota.is_some_and(|s| s != "all" && !PROVIDER_QUOTA.contains(&s)) {
         return Err("Invalid forced quota provider.".into());
     }
-    let metadata = crate::desktop_rpc::local_host_metadata(root)?;
     let registry = crate::profiles::registry(root).map_err(|e| e.to_string())?;
     let previous: Value = store::read(root, "observations.json").map_err(|e| e.to_string())?;
     let mut scheduler = Scheduler::default();
+    let mut refreshed = false;
     for &id in PROVIDER_QUOTA {
         let known = metadata["sources"][id]["detected"] == true
             || quotas::array(&metadata["accounts"])
@@ -638,15 +716,22 @@ pub(crate) fn refresh_local_quotas(root: &Path, force_quota: Option<&str>) -> Re
             })
         {
             scheduler.tick(root,&json!({"provider":id,"kind":"quota","origin":"local","force":true,"pricing":false}),false)?;
+            refreshed = true;
         }
     }
-    Ok(())
+    Ok(refreshed)
 }
 
 pub(crate) fn scan_remote_once(root: &Path, host: &str, names: &[String]) -> Result<Value> {
     let mut readings = Readings::default();
-    let status = match crate::ssh::scan_host(host, names) {
-        Ok(rows) => readings.host(host, rows),
+    let checkpoint = if has_codex(names) {
+        readings.lock_codex(root)?;
+        Some(json!({"checkpoint": remote_codex_checkpoints(root).remove(host), "force": true}))
+    } else {
+        None
+    };
+    let status = match crate::ssh::scan_host(host, names, checkpoint.as_ref()) {
+        Ok(rows) => readings.host(host, rows)?,
         Err(message) => message,
     };
     let count = readings.records.len();
@@ -654,4 +739,16 @@ pub(crate) fn scan_remote_once(root: &Path, host: &str, names: &[String]) -> Res
     let registry = crate::profiles::registry(root).map_err(|e| e.to_string())?;
     readings.commit(root, false, &registry)?;
     Ok(json!({"destination":host, "status":status, "count":count}))
+}
+
+fn has_codex(names: &[String]) -> bool {
+    names.iter().any(|name| name == "codex")
+}
+
+fn remote_codex_checkpoints(root: &Path) -> state::Object {
+    if agent::codex_cursor::has_history(root) {
+        store::read(root, crate::ssh::CODEX_CHECKPOINTS).unwrap_or_default()
+    } else {
+        state::Object::new()
+    }
 }

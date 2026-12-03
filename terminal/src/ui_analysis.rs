@@ -82,6 +82,12 @@ pub fn command(args: &[OsString]) -> Result<()> {
             crate::write_json(io::stdout().lock(), &crate::live::sample_for_ui(request)?)?;
             Ok(())
         }
+        ("recent", 1) => {
+            let since = serde_json::from_reader(io::BufReader::new(io::stdin().lock()))?;
+            let rows = crate::live::recent_records(&store::directory()?, since)?;
+            crate::write_records(io::stdout().lock(), rows.iter(), false)?;
+            Ok(())
+        }
         ("prices", 1) => {
             let input: PricesRequest =
                 serde_json::from_reader(io::BufReader::new(io::stdin().lock()))?;
@@ -130,6 +136,8 @@ fn inspection(mut request: Value) -> Result<Value> {
         .as_array()
         .is_some_and(|tools| !tools.is_empty())
     {
+        request["recentSince"] =
+            Value::from(request["sourceRecentSince"].as_i64().unwrap_or(since));
         request["dataDirectory"] = serde_json::to_value(store::directory()?)?;
         request["environment"] = crate::agent::process_environment();
         request["includeManaged"] = Value::Bool(true);

@@ -132,10 +132,17 @@ pub(super) fn migrate(root: &Path, tools: &[Target]) -> Result<()> {
 }
 
 pub(super) fn summary(root: &Path, tools: &[Target]) -> Result<Value> {
-    let mut log = Journal::load(root, tools)?;
-    log.history.reverse();
-    Ok(json!({"canUndo":log.history.iter().any(|op| op.can_undo),
-        "retentionHours": log.retention_hours, "history": log.history}))
+    let log = Journal::load(root, tools)?;
+    let can_undo = log.history.iter().any(|op| op.can_undo);
+    let history = log
+        .history
+        .into_iter()
+        .rev()
+        .map(serde_json::to_value)
+        .collect::<serde_json::Result<Vec<_>>>()?;
+    let mut summary = json!({"canUndo": can_undo, "retentionHours": log.retention_hours});
+    summary["history"] = Value::Array(history);
+    Ok(summary)
 }
 
 pub(super) fn retention(root: &Path, tools: &[Target], hours: u16) -> Result<()> {
@@ -196,7 +203,7 @@ pub(super) fn undo(root: &Path, tools: &[Target], id: Option<&str>) -> Result<Va
                     desired.insert(pair.target.as_str());
                 }
             }
-            apply(root, tools, &entry, desired, |step| {
+            apply(root, tools, &entry, desired, None, |step| {
                 applied.push(step);
                 Ok(())
             })?;

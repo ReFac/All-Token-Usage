@@ -101,12 +101,15 @@ pub fn quota(mut status: Value, config: &Value) -> Value {
     status
 }
 
+pub fn polling_seconds(config: &Value, id: &str, metric: &str) -> Option<u64> {
+    config["polling"].get(id).map_or_else(
+        || Some(crate::performance::poll_seconds()),
+        |row| row[metric].as_u64(),
+    )
+}
+
 pub fn polling(config: &Value, id: &str) -> Value {
-    if let Some(row) = config["polling"].get(id) {
-        json!({"usageSeconds":row["usageSeconds"],"quotaSeconds":row["quotaSeconds"]})
-    } else {
-        json!({"usageSeconds":900,"quotaSeconds":900})
-    }
+    json!({"usageSeconds":polling_seconds(config, id, "usageSeconds"), "quotaSeconds":polling_seconds(config, id, "quotaSeconds")})
 }
 pub fn visible(config: &Value, host: &str, id: &str) -> bool {
     config["hostCLISwitches"][format!("{host}/{id}")]["quotaVisible"] != false
@@ -220,7 +223,7 @@ pub fn status_lines(
             let Some(p) = q["provider"].as_str() else {
                 continue;
             };
-            if visible(config, "local", p) && !polling(config, p)["quotaSeconds"].is_null() {
+            if visible(config, "local", p) && polling_seconds(config, p, "quotaSeconds").is_some() {
                 let latest = if p == "codex" {
                     let signed: Vec<_> = codex
                         .iter()
@@ -295,7 +298,7 @@ pub fn allowance(config: &Value, order: &[&str], rows: &[Value]) -> Value {
             continue;
         };
         if array(&q["windows"]).is_empty()
-            || polling(config, id)["quotaSeconds"].is_null()
+            || polling_seconds(config, id, "quotaSeconds").is_none()
             || !visible(config, "local", id)
         {
             continue;

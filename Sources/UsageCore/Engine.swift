@@ -10,6 +10,18 @@ public actor UsageEngine {
     private let remoteLiveOutput = RemoteLiveOutput()
     private var history: (usage: DiskStore.FileRevision?, prices: DiskStore.FileRevision?, data: NativeUsageHistory)?
     private var indexedHistory: (revision: DiskStore.FileRevision?, index: UsageRecordIndex)?
+    private var recentHistory: (revision: DiskStore.FileRevision, cutoff: Date, records: [UsageRecord])?
+    private struct LiveSource: Hashable, Encodable {
+        let id: Provider
+        let path: String?
+    }
+    private struct SourceSample {
+        let next: Date
+        let interval: Int
+        let records: [UsageRecord]
+        let turns: [CodexTurn]
+    }
+    private var liveSources: [LiveSource: SourceSample] = [:]
     private var loadedRevisions: [DiskStore.FileRevision?] = []
     private static let snapshotFiles = [
         "usage.json", "settings.json", "prices.json", "observations.json", "accounts.json",
@@ -172,21 +184,46 @@ public actor UsageEngine {
         provider: Provider? = nil, origin: UsageOrigin = .all, refreshRemote: Bool = false
     ) async throws -> LiveOutputInspection {
         let settings = try loadSettings()
-        let start = Date.now.addingTimeInterval(-180)
         let remotes = try store.read("observations.json", default: Observations()).hostSettings ?? [:]
         let configuredHosts = Set(settings.remoteHosts.map(\.destination))
+        var intervals: [String: Int] = [:]
+        var incoming: [UsageRecord] = []
+        for host in settings.remoteHosts where origin.includes(host.destination) {
+            let hint = remotes[host.destination]?.liveSpeedInterval ?? HostPerformance.standardSpeedSeconds
+            if refreshRemote {
+                let sample = await remoteLiveOutput.latest(for: host, sshConfig: context.environment["TOKEN_USAGE_SSH_CONFIG"],
+                                                           intervalHint: hint)
+                intervals[host.destination] = sample.intervalSeconds
+                incoming += sample.records
+            } else {
+                intervals[host.destination] = hint
+            }
+        }
+        let now = Date.now
+        let localHorizon = max(180, LiveOutputSpeed.window(for: settings.liveSpeedInterval))
+        let horizon = intervals.values.reduce(localHorizon) { max($0, LiveOutputSpeed.window(for: $1)) }
+        let start = now.addingTimeInterval(-Double(horizon))
         let candidates: [Provider] = [.codex, .claude, .antigravity, .grok, .cursor, .opencode, .zcode, .kimi]
-        struct Tool: Encodable { let id: String; let path: String? }
         struct Request: Encodable {
             let home: String
             let recentSince: Int
-            let sources: [Tool]
+            let sourceRecentSince: Int
+            let sources: [LiveSource]
             let stored: [UsageRecord]
         }
-        let sources = origin.includes(nil) ? candidates.filter { tool in
-            (provider == nil || provider == tool) && settings.tracksCLIUsage(tool, on: .local)
+        let sources = candidates.filter { tool in
+            settings.tracksCLIUsage(tool, on: .local)
                 && settings.sourcePreference(for: tool).mode != .removed
-        }.map { Tool(id: $0.rawValue, path: settings.sourcePreference(for: $0).path) } : []
+        }.map { LiveSource(id: $0, path: settings.sourcePreference(for: $0).path) }
+        let configuredSources = Set(sources)
+        liveSources = liveSources.filter { configuredSources.contains($0.key) }
+        let selected = origin.includes(nil) ? sources.filter { provider == nil || provider == $0.id } : []
+        let interval = settings.liveSpeedInterval
+        let due = selected.filter { source in
+            liveSources[source].map { $0.interval != interval || $0.next <= now } ?? true
+        }
+        let dueSources = Set(due)
+        let reused = selected.compactMap { dueSources.contains($0) ? nil : liveSources[$0] }
 
         func eligible(_ row: UsageRecord) -> Bool {
             guard origin.includes(row), provider == nil || row.provider == provider else { return false }
@@ -196,15 +233,13 @@ public actor UsageEngine {
             }
             return settings.tracksCLIUsage(row.provider, on: .local) && settings.sourcePreference(for: row.provider).mode != .removed
         }
-        var stored = try pricedHistory().records.prefix(while: { ($0.timestamp ?? .distantPast) >= start }).filter(eligible)
-        if refreshRemote {
-            for host in settings.remoteHosts where origin.includes(host.destination) {
-                let events = await remoteLiveOutput.latest(for: host, sshConfig: context.environment["TOKEN_USAGE_SSH_CONFIG"])
-                stored += events.filter(eligible)
-            }
-        }
+        var stored = try recentUsage(since: start).filter(eligible)
+        stored += incoming.filter(eligible)
+        for sample in reused { stored += sample.records }
         try Task.checkCancellation()
-        let request = Request(home: paths.home.path, recentSince: Int(start.timeIntervalSince1970.rounded(.down)), sources: sources, stored: stored)
+        let localStart = now.addingTimeInterval(-Double(localHorizon))
+        let request = Request(home: paths.home.path, recentSince: Int(start.timeIntervalSince1970.rounded(.down)),
+                              sourceRecentSince: Int(localStart.timeIntervalSince1970.rounded(.down)), sources: due, stored: stored)
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .custom { date, writer in
             var box = writer.singleValueContainer()
@@ -216,10 +251,40 @@ public actor UsageEngine {
         }
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .custom { try Interchange.timestamp(from: $0) }
-        return try decoder.decode(LiveOutputInspection.self, from: result)
+        let inspection = try decoder.decode(LiveOutputInspection.self, from: result)
+        if !due.isEmpty {
+            let localRows = Dictionary(grouping: inspection.records.lazy.filter { $0.origin == nil }, by: \.provider)
+            for source in due {
+                liveSources[source] = SourceSample(next: now.addingTimeInterval(Double(interval)), interval: interval,
+                                                    records: localRows[source.id] ?? [],
+                                                    turns: source.id == .codex ? inspection.turns : [])
+            }
+        }
+        return LiveOutputInspection(records: inspection.records, turns: inspection.turns + reused.flatMap(\.turns),
+                                    originIntervals: intervals)
+    }
+
+    private func recentUsage(since cutoff: Date) throws -> [UsageRecord] {
+        guard let revision = store.revision("usage.json") else { recentHistory = nil; return [] }
+        if let history, history.usage == revision {
+            return Array(history.data.records.prefix { ($0.timestamp ?? .distantPast) >= cutoff })
+        }
+        if let recentHistory, recentHistory.revision == revision, recentHistory.cutoff <= cutoff {
+            return recentHistory.records.filter { ($0.timestamp ?? .distantPast) >= cutoff }
+        }
+        let data = Data(String(Int(cutoff.timeIntervalSince1970.rounded(.down))).utf8)
+        guard let response = RustCollector.run(["__ui-analysis", "recent"], stdin: data,
+                                               dataDirectory: paths.dataDirectory, processEnvironment: context.environment) else {
+            throw UsageError.operation("Could not read recent CLI output.")
+        }
+        let records = try Interchange.decode(response)
+        recentHistory = (revision, cutoff, records)
+        return records
     }
 
     public func releaseLiveOutputCache() async {
+        recentHistory = nil
+        liveSources.removeAll()
         await remoteLiveOutput.reset()
     }
 
@@ -246,6 +311,12 @@ public actor UsageEngine {
     ) async throws -> UsageSnapshot {
         try await scheduler.hosts(origin: .remote(destination), edits: changes, provider: provider)
         nextPoll = .distantPast
+        return try load()
+    }
+
+    public func setRemoteLiveSpeed(destination: String, seconds: Int?) async throws -> UsageSnapshot {
+        let value = seconds.map(PollingInterval.format(minutesFrom:)) ?? "default"
+        try await scheduler.hosts(origin: .remote(destination), liveMinutes: value)
         return try load()
     }
 

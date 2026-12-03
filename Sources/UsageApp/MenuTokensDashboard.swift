@@ -99,8 +99,8 @@ struct MenuTokensDashboard: View {
                         .lineLimit(1).minimumScaleFactor(0.7)
                         .accessibilityLabel(summary.map { tokenLabel($0.total, compact: false) } ?? total)
                     if let cost = summary?.cost, cost.pricedEvents > 0 {
-                        let dollars = cost.estimatedUSD.formatted(.currency(code: "USD").precision(.fractionLength(2...4)).locale(l.locale))
-                        Text("≈" + dollars + (cost.unpricedEvents > 0 ? "+" : ""))
+                        let dollars = cost.formatted(locale: l.locale)
+                        Text(dollars)
                             .font(.system(size: 9)).foregroundStyle(.secondary)
                             .lineLimit(1).minimumScaleFactor(0.7)
                             .accessibilityLabel(l.text("Estimated cost", "估算成本") + " " + dollars)

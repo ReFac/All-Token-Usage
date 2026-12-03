@@ -11,6 +11,7 @@ public struct OutputTokenSpeed: Codable, Equatable, Sendable {
     public let activeMinutes: Int
     public let average: Double?
     public let peak: Minute?
+    public let latestHourPeak: Minute?
     public let latestHour: [Minute]
     public let missingEvents: Int
 
@@ -21,6 +22,7 @@ public struct OutputTokenSpeed: Codable, Equatable, Sendable {
             activeMinutes = 0
             average = nil
             peak = nil
+            latestHourPeak = nil
             latestHour = []
             missingEvents = records.count
         }
@@ -31,6 +33,15 @@ public struct OutputTokenSpeed: Codable, Equatable, Sendable {
 public struct LiveOutputInspection: Decodable, Sendable {
     public let records: [UsageRecord]
     let turns: [CodexTurn]
+    public internal(set) var originIntervals: [String: Int]?
+
+    public func checkInterval(local: Int, for scope: UsageOrigin) -> Int {
+        switch scope {
+        case .local: local
+        case .remote(let name): originIntervals?[name] ?? HostPerformance.standardSpeedSeconds
+        case .all: min(local, originIntervals?.values.min() ?? local)
+        }
+    }
 
     public func activeSessions(in reading: LiveOutputSpeed) -> [LiveOutputSpeed.Session] {
         let latest = Dictionary(turns.map { ($0.key, $0) }, uniquingKeysWith: { $0.timestamp > $1.timestamp ? $0 : $1 })
@@ -52,8 +63,18 @@ public struct LiveOutputInspection: Decodable, Sendable {
 }
 
 public struct LiveOutputSpeed: Codable, Equatable, Sendable {
-    public static let defaultInterval = 15
-    public static let allowedIntervals = 15...60
+    public static let defaultInterval = HostPerformance.local.speed
+    public static let allowedIntervals = 15...600
+
+    public static func window(for interval: Int) -> Int {
+        switch interval {
+        case ...30: 30
+        case ...60: 60
+        case ...120: 120
+        case ...240: 240
+        default: 600
+        }
+    }
 
     public struct Session: Codable, Equatable, Sendable, Identifiable {
         public let provider: Provider
@@ -65,6 +86,7 @@ public struct LiveOutputSpeed: Codable, Equatable, Sendable {
         public let parentConversationID: String?
         public var output: Double
         public var isRunning: Bool?
+        public var windowSeconds: Int?
 
         public var id: String { "\(provider.rawValue):\(origin ?? ""):\(conversationID):\(model ?? "")" }
         public var conversationKey: ConversationKey {
@@ -101,7 +123,13 @@ public struct LiveOutputSpeed: Codable, Equatable, Sendable {
     public let windowSeconds: Int
     public let sessions: [Session]
     public let families: [Family]
-    public var tokensPerSecond: Double { sessions.reduce(0) { $0 + $1.output } / Double(windowSeconds) }
+    public var tokensPerSecond: Double {
+        sessions.reduce(0) { $0 + $1.output / Double(max(1, $1.windowSeconds ?? windowSeconds)) }
+    }
+
+    public var averagingWindows: [Int] {
+        Set(sessions.map { $0.windowSeconds ?? windowSeconds }).sorted()
+    }
 
     public func matching(origin: UsageOrigin) -> Self {
         guard origin != .all else { return self }
@@ -113,11 +141,14 @@ public struct LiveOutputSpeed: Codable, Equatable, Sendable {
         struct Scope: Hashable {
             let provider: Provider
             let origin: String?
+            let window: Int
         }
-        let groups = Dictionary(grouping: sessions) { Scope(provider: $0.provider, origin: $0.origin) }
+        let groups = Dictionary(grouping: sessions) {
+            Scope(provider: $0.provider, origin: $0.origin, window: $0.windowSeconds ?? windowSeconds)
+        }
         let output = groups.map { scope, entries in
             WidgetSpeedSnapshot.Output(provider: scope.provider.rawValue, origin: scope.origin,
-                                       tokens: entries.reduce(0) { $0 + $1.output })
+                                       tokens: entries.reduce(0) { $0 + $1.output }, windowSeconds: scope.window)
         }
         return WidgetSpeedSnapshot(sampledAt: sampledAt, windowSeconds: windowSeconds, output: output)
     }
@@ -127,7 +158,8 @@ public struct LiveOutputSpeed: Codable, Equatable, Sendable {
         public init() {}
 
         public mutating func sample(
-            _ records: [UsageRecord], at now: Date, interval: Int, inventory: [ConversationInventoryEntry] = []
+            _ records: [UsageRecord], at now: Date, interval: Int, inventory: [ConversationInventoryEntry] = [],
+            originIntervals: [String: Int]? = nil, includesLocal: Bool = true
         ) -> LiveOutputSpeed {
             struct Request: Encodable {
                 let state: String?
@@ -135,17 +167,20 @@ public struct LiveOutputSpeed: Codable, Equatable, Sendable {
                 let inventory: [ConversationInventoryEntry]
                 let now: Date
                 let period: Int
+                let originIntervals: [String: Int]?
+                let includesLocal: Bool
             }
             struct Response: Decodable {
                 let state: String
                 let reading: LiveOutputSpeed
             }
-            let request = Request(state: state, records: records, inventory: inventory, now: now, period: interval)
+            let request = Request(state: state, records: records, inventory: inventory, now: now, period: interval,
+                                  originIntervals: originIntervals, includesLocal: includesLocal)
             if let result = NativeUsageAnalysis.result("sample", request, as: Response.self, isoDates: true) {
                 state = result.state
                 return result.reading
             }
-            return LiveOutputSpeed(sampledAt: now, windowSeconds: max(30, interval * 2), sessions: [], families: [])
+            return LiveOutputSpeed(sampledAt: now, windowSeconds: LiveOutputSpeed.window(for: interval), sessions: [], families: [])
         }
     }
 }

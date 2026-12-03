@@ -7,6 +7,13 @@ struct DashboardWindowObserver: NSViewRepresentable {
     let changed: (Bool) -> Void
     let attached: (NSWindow) -> Void
 
+    static func useActiveSpace(_ window: NSWindow) {
+        var behavior = window.collectionBehavior
+        behavior.remove(.canJoinAllSpaces)
+        behavior.insert(.moveToActiveSpace)
+        if behavior != window.collectionBehavior { window.collectionBehavior = behavior }
+    }
+
     func makeNSView(context: Context) -> VisibilityView {
         let view = VisibilityView()
         view.changed = changed
@@ -30,6 +37,7 @@ struct DashboardWindowObserver: NSViewRepresentable {
             let center = NotificationCenter.default
             center.removeObserver(self)
             if let window {
+                DashboardWindowObserver.useActiveSpace(window)
                 attached?(window)
                 for name in [NSWindow.didChangeOcclusionStateNotification, NSWindow.didMiniaturizeNotification,
                              NSWindow.didDeminiaturizeNotification, NSWindow.willCloseNotification] {

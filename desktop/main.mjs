@@ -39,6 +39,7 @@ let trayLabel = ''
 let traySpeed = ''
 let traySpeedConfig
 let traySpeedTimer
+let backgroundRefreshTimer
 let preferences
 let refreshWork
 let lastRefreshRevision
@@ -220,6 +221,16 @@ function applyPreferences(settings, snapshot) {
 }
 
 function renderTrayTooltip() {
+  if (preferences?.menuBarOptions?.label === 'quota') {
+    const quotas = trayLabel.split(' · ').filter(Boolean)
+    if (quotas.length > 1) {
+      const top = quotas.filter((_, index) => index % 2 === 0)
+      const bottom = quotas.filter((_, index) => index % 2 === 1)
+      if (traySpeed) top.push(traySpeed)
+      tray?.setToolTip([top.join(' · '), bottom.join(' · ')].join('\n'))
+      return
+    }
+  }
   if (preferences?.menuBarOptions?.textLayout === 'double') {
     const items = [...trayLabel.split(' · ').filter(Boolean), traySpeed].filter(Boolean)
     const midpoint = Math.ceil(items.length / 2)
@@ -234,7 +245,7 @@ function updateTraySpeed(settings) {
   const options = settings.menuBarOptions
   const enabled = tray && options?.showLiveSpeed === true
   const origin = options?.tokenHost || 'all'
-  const interval = (settings.liveSpeedSeconds || 15) * 1000
+  const interval = (settings.liveSpeedSeconds ?? settings.defaultLiveSpeedSeconds ?? 15) * 1000
   const key = enabled ? JSON.stringify([origin, interval]) : null
   if (key === (traySpeedConfig?.key ?? null)) return
   clearTimeout(traySpeedTimer)
@@ -249,8 +260,11 @@ function updateTraySpeed(settings) {
   async function sample() {
     if (traySpeedConfig !== config) return
     let display = ''
+    let delay = interval
     try {
-      const { sessions, tokensPerSecond } = await collector.request('liveSpeed', { origin, tray: true, refreshRemote: origin !== 'local' })
+      const reading = await collector.request('liveSpeed', { origin, tray: true, refreshRemote: origin !== 'local' })
+      delay = reading.intervalSeconds * 1000 || interval
+      const { sessions, tokensPerSecond } = reading
       if (sessions.length) {
         display = number.format(tokensPerSecond) + '/s'
       }
@@ -260,7 +274,7 @@ function updateTraySpeed(settings) {
     if (traySpeedConfig !== config) return
     traySpeed = display
     renderTrayTooltip()
-    traySpeedTimer = setTimeout(sample, interval)
+    traySpeedTimer = setTimeout(sample, delay)
   }
   traySpeedTimer = setTimeout(sample, 0)
 }
@@ -573,6 +587,15 @@ async function smokeCheck() {
       }
     }
     if (passed) {
+      passed = await dashboard.webContents.executeJavaScript(`(() => {
+        const sections = document.querySelectorAll('main .segmented button')
+        const tray = [...sections].find(button => button.textContent === 'Tray')
+        tray?.click()
+        const labels = document.querySelector('select[aria-label="Tray tooltip"]')
+        return [...(labels?.options || [])].map(option => option.value).join(',') === 'iconOnly,spendTotal,quota'
+      })()`)
+    }
+    if (passed) {
       await dashboard.webContents.executeJavaScript(
         'window.desktop.request("settings", { patch: { menuBarOptions: { menuTab: "tokens" } } })'
       )
@@ -695,7 +718,11 @@ async function smokeSkillsManager() {
         document.querySelector('main h1')?.textContent !== 'Skills Manager' ||
         tab('My Skills')?.getAttribute('aria-pressed') !== 'true') return false
 
-    if (!await waitFor(row) || row().querySelectorAll('.skill-target').length !== 8 ||
+    if (!await waitFor(row)) return false
+    const { targets } = await window.desktop.request('skills', { action: 'list' })
+    const visibleCount = targets.filter(tool => tool.available).length
+    if (visibleCount < 5 || row().querySelectorAll('.skill-target').length !== visibleCount ||
+        targets.some(tool => !tool.available && target(tool.name)) ||
         row().querySelector('.skill-description')?.textContent !== 'Local example for the desktop Skills Manager.') return false
     if (target('Claude Code')?.dataset.status !== 'local' || target('Claude Code').disabled ||
         !target('Claude Code').querySelector('.skill-check') || target('Claude Code').querySelector('.skill-lock')) return false
@@ -760,7 +787,7 @@ async function smokeSkillsManager() {
     const showAll = [...document.querySelectorAll('dialog button')].find(button => button.textContent === 'Select all')
     showAll?.click()
     commit()
-    if (!await waitFor(() => row()?.querySelectorAll('.skill-target').length === 8)) return false
+    if (!await waitFor(() => row()?.querySelectorAll('.skill-target').length === visibleCount)) return false
 
     tab('Discover').click()
     if (!await waitFor(() => document.querySelector('.skill-row strong')?.textContent === 'atu-smoke-catalog')) return false
@@ -814,8 +841,11 @@ async function smokeLiveOutput() {
       scope.dispatchEvent(new Event('change'))
       const until = Date.now() + 8000
       while (Date.now() < until) {
+        const metrics = document.querySelector('.an-speed-summary')?.children
         const family = [...document.querySelectorAll('[data-speed-family]')].find(row => row.textContent.includes('Parent conversation title'))
-        if (family) {
+        if (family && metrics) {
+          if (metrics.length !== 3 || !/^4[56] tokens\/minLatest hour peak$/.test(metrics[1].textContent)
+              || metrics[2].textContent !== '900 tokens/minSelected range peak') return false
           if (family.getAttribute('aria-expanded') !== 'false' || family.parentElement.textContent.includes('Child conversation title')) return false
           family.click()
           const child = family.parentElement.querySelector('.an-speed-member')
@@ -853,10 +883,13 @@ async function start() {
     const protectedSkill = join(smokeRoot, 'third-party', 'atu-smoke-protected')
     const codexSkills = join(process.env.CODEX_HOME, 'skills')
     const skillData = join(process.env.TOKEN_USAGE_DATA_DIR, 'mini-apps', 'skills')
+    const skillBin = join(smokeRoot, 'home', '.local', 'bin')
     await Promise.all([mkdir(join(smokeRoot, 'electron')), mkdir(fixtures, { recursive: true }),
       mkdir(extraSkill, { recursive: true }), mkdir(protectedSkill, { recursive: true }),
-      mkdir(codexSkills, { recursive: true }), mkdir(skillData, { recursive: true })])
+      mkdir(codexSkills, { recursive: true }), mkdir(skillData, { recursive: true }), mkdir(skillBin, { recursive: true })])
     await Promise.all([
+      ...['claude', 'codex', 'gemini', 'opencode', 'hermes'].map(name =>
+        writeFile(join(skillBin, name + (process.platform === 'win32' ? '.exe' : '')), '', { mode: 0o755 })),
       writeFile(join(fixtures, 'SKILL.md'), '---\nname: atu-smoke-skill\ndescription: >-\n  Local example for the\n  desktop Skills Manager.\n---\n'),
       writeFile(join(protectedSkill, 'SKILL.md'), '---\nname: atu-smoke-protected\n---\n'),
       symlink(protectedSkill, join(codexSkills, 'atu-smoke-protected'), process.platform === 'win32' ? 'junction' : 'dir'),
@@ -871,7 +904,7 @@ async function start() {
         provider: 'codex', conversationID: 'session-' + number, eventID: 'request-' + number,
         model: 'fixture-model-' + number, project: '/work/project-' + number,
         timestamp: new Date(Date.now() - index * 86_400_000).toISOString(),
-        tokens: {input: number * 2000, output: 45, cachedInput: number * 1000},
+        tokens: {input: number * 2000, output: index === 1 ? 900 : 45, cachedInput: number * 1000},
         reportedCostUSD: number / 10,
         ...(index === 0 ? { parentConversationID: 'parent', title: 'Child conversation title' } : {})
       }]
@@ -919,8 +952,14 @@ async function start() {
     return
   }
   installTerminal().catch(() => {})
-  background.push(setTimeout(() => refresh({ kind: 'all', force: false }).catch(() => {}), 1800))
-  background.push(setInterval(() => refresh({ kind: 'all', force: false }).catch(() => {}), 15_000))
+  const backgroundRefresh = async () => {
+    await refresh({ kind: 'all', force: false }).catch(() => {})
+    if (backgroundRefreshTimer) {
+      const multiplier = (preferences?.defaultPollingSeconds ?? 900) / 900
+      backgroundRefreshTimer = setTimeout(backgroundRefresh, 15_000 * multiplier)
+    }
+  }
+  backgroundRefreshTimer = setTimeout(backgroundRefresh, 1800)
   const autoCheck = async () => {
     if (!packaged || preferences?.installUpdatesAutomatically === false) return
     const update = await updates('check', true)
@@ -937,6 +976,8 @@ app.on('activate', () => { if (!smoke && terminalFlag < 0) showDashboard() })
 app.on('window-all-closed', () => { if (!tray && !smoke && terminalFlag < 0) app.quit() })
 app.on('before-quit', () => {
   background.forEach(clearTimeout)
+  clearTimeout(backgroundRefreshTimer)
+  backgroundRefreshTimer = undefined
   clearTimeout(traySpeedTimer)
   traySpeedConfig = undefined
   collector.close()

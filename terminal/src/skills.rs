@@ -53,7 +53,7 @@ struct CatalogSelection {
     slug: Option<String>,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 struct Entry {
     id: String,
     slug: String,
@@ -70,6 +70,7 @@ struct Entry {
 struct Target {
     id: &'static str,
     name: &'static str,
+    available: bool,
     root: PathBuf,
     legacy: Option<PathBuf>,
     extra_roots: Vec<PathBuf>,
@@ -122,6 +123,7 @@ impl Target {
             Self {
                 id,
                 name,
+                available: crate::desktop_rpc::provider_executable(id).is_some(),
                 root: if id == "codex" {
                     home.join(".agents/skills")
                 } else {
@@ -169,17 +171,17 @@ struct Location {
     archive: PathBuf,
 }
 
-#[derive(Serialize)]
+#[derive(Default, Serialize)]
 struct Installed {
     entry: Entry,
-    enabled: Vec<String>,
-    external: Vec<String>,
-    locked: Vec<String>,
+    enabled: Vec<&'static str>,
+    external: Vec<&'static str>,
+    locked: Vec<&'static str>,
     managed: bool,
     #[serde(skip)]
     source: Option<PathBuf>,
     #[serde(skip)]
-    external_paths: BTreeMap<String, Vec<PathBuf>>,
+    external_paths: BTreeMap<&'static str, Vec<PathBuf>>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -246,16 +248,20 @@ pub(crate) fn local_request(root: &Path, input: Request) -> Result<Value> {
         }
         "syncAll" => sync_all(&root, &targets),
         "bulkInstall" | "bulkUninstall" => bulk(&root, &targets, &input),
-        "discover" => Ok(json!({"entries": discover(&root, &input)?})),
+        "discover" => {
+            Ok(json!({"entries": discover(&root, &input)?, "targets": public_targets(&targets)}))
+        }
         "inspect" => {
             let (entry, manifest) = if let Some(source) = &input.local_source {
-                let (entry, directory) = local_source(&targets, source, input.slug.as_deref())?;
-                (entry, read_manifest(&directory.join("SKILL.md"))?)
+                let skill = local_source(&targets, source, input.slug.as_deref())?;
+                (skill.entry(), skill.manifest)
             } else {
                 let skill = remote_skill(&http(), &input)?;
                 (skill.entry, skill.manifest)
             };
-            Ok(json!({"preview": {"entry": entry, "manifest": manifest}}))
+            Ok(
+                json!({"preview": {"entry": entry, "manifest": manifest}, "targets": public_targets(&targets)}),
+            )
         }
         "install" => {
             let mut desired = selected(&targets, input.targets.as_deref().unwrap_or_default())?;
@@ -265,41 +271,28 @@ pub(crate) fn local_request(root: &Path, input: Request) -> Result<Value> {
             if desired.len() != input.targets.as_ref().map_or(0, Vec::len) {
                 return Err("Invalid tool selection.".into());
             }
-            let _lock;
-            if let Some(source) = &input.local_source {
-                let (entry, directory) = local_source(&targets, source, input.slug.as_deref())?;
-                _lock = lock(&root)?;
-                publish(&root, &entry, |staging| copy_package(&directory, staging))?;
-                desired.extend(
-                    targets
-                        .iter()
-                        .filter(|tool| managed(&tool.location(&entry).destination, &entry.id))
-                        .map(|tool| tool.id),
-                );
-                apply(&root, &targets, &entry, desired, |step| {
-                    history::append(&root, &targets, &[step])
-                })?;
+            let staged;
+            let (entry, directory) = if let Some(source) = &input.local_source {
+                let skill = local_source(&targets, source, input.slug.as_deref())?;
+                (skill.entry(), skill.directory)
             } else {
                 let client = http();
                 let skill = remote_skill(&client, &input)?;
-                let staging = tempfile::tempdir()?;
-                download(&client, &skill, staging.path())?;
-                _lock = lock(&root)?;
-                publish(&root, &skill.entry, |directory| {
-                    copy_package(staging.path(), directory)
-                })?;
-                desired.extend(
-                    targets
-                        .iter()
-                        .filter(|tool| {
-                            managed(&tool.location(&skill.entry).destination, &skill.entry.id)
-                        })
-                        .map(|tool| tool.id),
-                );
-                apply(&root, &targets, &skill.entry, desired, |step| {
-                    history::append(&root, &targets, &[step])
-                })?;
-            }
+                staged = tempfile::tempdir()?;
+                download(&client, &skill, staged.path())?;
+                (skill.entry, staged.path().to_owned())
+            };
+            let _lock = lock(&root)?;
+            publish(&root, &entry, |output| copy_package(&directory, output))?;
+            desired.extend(
+                targets
+                    .iter()
+                    .filter(|tool| managed(&tool.location(&entry).destination, &entry.id))
+                    .map(|tool| tool.id),
+            );
+            apply(&root, &targets, &entry, desired, None, |step| {
+                history::append(&root, &targets, &[step])
+            })?;
             inventory(&root, &targets)
         }
         "set" => {
@@ -311,6 +304,7 @@ pub(crate) fn local_request(root: &Path, input: Request) -> Result<Value> {
                 &targets,
                 &entry,
                 selected(&targets, input.targets.as_deref().unwrap_or_default())?,
+                None,
                 |step| history::append(&root, &targets, &[step]),
             )?;
             inventory(&root, &targets)
@@ -354,8 +348,11 @@ fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Option<T>> {
 
 fn write_json(root: &Path, name: &str, value: &impl Serialize) -> Result<()> {
     let mut file = tempfile::NamedTempFile::new_in(root)?;
-    serde_json::to_writer(&mut file, value)?;
-    file.flush()?;
+    {
+        let mut buffer = io::BufWriter::new(&mut file);
+        serde_json::to_writer(&mut buffer, value)?;
+        buffer.flush()?;
+    }
     file.as_file().sync_all()?;
     file.persist(root.join(name))?;
     Ok(())
@@ -404,17 +401,7 @@ fn apply(
     targets: &[Target],
     entry: &Entry,
     desired: BTreeSet<&str>,
-    record: impl FnOnce(Undo) -> Result<()>,
-) -> Result<usize> {
-    apply_with_protection(root, targets, entry, desired, None, record)
-}
-
-fn apply_with_protection(
-    root: &Path,
-    targets: &[Target],
-    entry: &Entry,
-    desired: BTreeSet<&str>,
-    locked: Option<&[String]>,
+    locked: Option<&[&str]>,
     record: impl FnOnce(Undo) -> Result<()>,
 ) -> Result<usize> {
     let locations: Vec<_> = targets
@@ -456,7 +443,7 @@ fn apply_with_protection(
         } else if busy
             .as_ref()
             .is_some_and(|paths| paths.contains(destination))
-            || locked.is_some_and(|ids| ids.iter().any(|id| id == target.id))
+            || locked.is_some_and(|ids| ids.contains(&target.id))
             || !protection::can_move(destination)
         {
             return Err(format!(
@@ -546,42 +533,34 @@ fn scan_inventory(root: &Path, targets: &[Target]) -> Result<BTreeMap<String, In
                     slug.to_string(),
                     Installed {
                         entry,
-                        enabled: Vec::new(),
-                        external: Vec::new(),
-                        locked: Vec::new(),
                         managed: true,
-                        source: None,
-                        external_paths: BTreeMap::new(),
+                        ..Installed::default()
                     },
                 );
             }
         }
     }
     for target in targets {
-        for (entry, directory) in local_entries(target) {
+        for skill in local_entries(target) {
             let is_managed = rows
-                .get(&entry.slug)
-                .is_some_and(|row| managed(&directory, &row.entry.id));
-            let row = rows.entry(entry.slug.clone()).or_insert_with(|| Installed {
-                entry,
-                enabled: Vec::new(),
-                external: Vec::new(),
-                locked: Vec::new(),
-                managed: false,
-                source: Some(directory.clone()),
-                external_paths: BTreeMap::new(),
+                .get(&skill.slug)
+                .is_some_and(|row| managed(&skill.directory, &row.entry.id));
+            let row = rows.entry(skill.slug.clone()).or_insert_with(|| Installed {
+                entry: skill.entry(),
+                source: Some(skill.directory.clone()),
+                ..Installed::default()
             });
             let found = if is_managed {
                 &mut row.enabled
             } else {
                 row.external_paths
-                    .entry(target.id.into())
+                    .entry(target.id)
                     .or_default()
-                    .push(directory);
+                    .push(skill.directory);
                 &mut row.external
             };
-            if !found.iter().any(|id| id == target.id) {
-                found.push(target.id.to_string());
+            if !found.contains(&target.id) {
+                found.push(target.id);
             }
         }
     }
@@ -589,15 +568,22 @@ fn scan_inventory(root: &Path, targets: &[Target]) -> Result<BTreeMap<String, In
     Ok(rows)
 }
 
+fn public_targets(targets: &[Target]) -> Vec<Value> {
+    targets
+        .iter()
+        .map(|target| json!({"id": target.id, "name": target.name, "available": target.available}))
+        .collect()
+}
+
 fn inventory(root: &Path, targets: &[Target]) -> Result<Value> {
     let rows = scan_inventory(root, targets)?;
-    let public_targets: Vec<_> = targets
-        .iter()
-        .map(|target| json!({"id": target.id, "name": target.name}))
-        .collect();
     let mut result = history::summary(root, targets)?;
-    result["installed"] = json!(rows.into_values().collect::<Vec<_>>());
-    result["targets"] = json!(public_targets);
+    result["installed"] = Value::Array(
+        rows.into_values()
+            .map(serde_json::to_value)
+            .collect::<serde_json::Result<_>>()?,
+    );
+    result["targets"] = Value::Array(public_targets(targets));
     result["hiddenTargets"] = json!(hidden_targets(root)?);
     Ok(result)
 }
@@ -618,6 +604,7 @@ fn restore(
         targets,
         &entry,
         selected(targets, &step.targets)?,
+        None,
         record,
     )
 }
@@ -636,14 +623,14 @@ fn rollback(root: &Path, targets: &[Target], steps: Vec<Undo>) -> Result<()> {
 fn sync_all(root: &Path, targets: &[Target]) -> Result<Value> {
     let _lock = lock(root)?;
     let hidden = hidden_targets(root)?;
-    let visible: Vec<_> = targets
+    let visible: BTreeSet<_> = targets
         .iter()
-        .filter(|target| !hidden.contains(target.id))
+        .filter(|target| target.available && !hidden.contains(target.id))
+        .map(|target| target.id)
         .collect();
     if visible.is_empty() {
         return Err("Choose at least one tool.".into());
     }
-    let visible = visible.iter().map(|t| t.id).collect();
     let rows = scan_inventory(root, targets)?.into_values().collect();
     bulk_apply(root, targets, rows, &visible, true, Vec::new())
 }
@@ -725,12 +712,12 @@ fn bulk_apply(
     };
     let mut applied = Vec::new();
     for row in rows {
-        let mut desired = selected(targets, &row.enabled)?;
+        let mut desired: BTreeSet<_> = row.enabled.iter().copied().collect();
         let before = desired.clone();
         let previous_count = report.installations;
         for target in targets.iter().filter(|t| tools.contains(t.id)) {
             if !install {
-                if row.locked.iter().any(|id| id == target.id) {
+                if row.locked.contains(&target.id) {
                     report.errors.push(format!(
                         "{} · {} is in use or protected.",
                         row.entry.name, target.name
@@ -748,7 +735,7 @@ fn bulk_apply(
                 }
                 continue;
             }
-            if desired.contains(target.id) || row.external.iter().any(|id| id == target.id) {
+            if desired.contains(target.id) || row.external.contains(&target.id) {
                 continue;
             }
             if target
@@ -771,7 +758,7 @@ fn bulk_apply(
             if install && let Some(source) = &row.source {
                 publish(root, &row.entry, |staging| copy_package(source, staging))?;
             }
-            apply_with_protection(
+            apply(
                 root,
                 targets,
                 &row.entry,
@@ -800,20 +787,39 @@ fn bulk_apply(
     Ok(result)
 }
 
-fn local_source(targets: &[Target], source: &str, slug: Option<&str>) -> Result<(Entry, PathBuf)> {
+fn local_source(targets: &[Target], source: &str, slug: Option<&str>) -> Result<LocalSkill> {
     targets
         .iter()
         .find(|x| x.id == source)
         .and_then(|target| {
-            local_entries(target)
-                .into_iter()
-                .find(|(entry, _)| Some(entry.slug.as_str()) == slug)
+            slug.filter(|name| valid_slug(name))
+                .and_then(|slug| local_entries(target).find(|skill| skill.slug == slug))
         })
         .ok_or_else(|| "The local skill is no longer available.".into())
 }
 
-fn local_entries(target: &Target) -> Vec<(Entry, PathBuf)> {
-    let mut rows = Vec::new();
+struct LocalSkill {
+    target: &'static str,
+    slug: String,
+    directory: PathBuf,
+    manifest: String,
+}
+
+impl LocalSkill {
+    fn entry(&self) -> Entry {
+        let (name, description) = front_matter(&self.manifest, &self.slug);
+        Entry {
+            id: format!("local/{}/{}", self.target, self.slug),
+            slug: self.slug.clone(),
+            name,
+            description,
+            ..Entry::default()
+        }
+    }
+}
+
+fn local_entries(target: &Target) -> impl Iterator<Item = LocalSkill> {
+    let id = target.id;
     let mut queue: Vec<_> = target
         .extra_roots
         .iter()
@@ -833,55 +839,48 @@ fn local_entries(target: &Target) -> Vec<(Entry, PathBuf)> {
     }
     queue.push((target.root.clone(), 0));
     let mut visited = 0;
-    while let Some((path, depth)) = queue.pop() {
-        visited += 1;
-        if visited > 5_000 {
-            break;
-        }
-        if depth > 0
-            && let Some(slug) = path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .filter(|name| valid_slug(name))
-            && let Ok(manifest) = read_manifest(&path.join("SKILL.md"))
-        {
-            let (name, description) = front_matter(&manifest, slug);
-            rows.push((
-                Entry {
-                    id: format!("local/{}/{}", target.id, slug),
+    std::iter::from_fn(move || {
+        while let Some((path, depth)) = queue.pop() {
+            visited += 1;
+            if visited > 5_000 {
+                break;
+            }
+            if depth > 0
+                && let Some(slug) = path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .filter(|name| valid_slug(name))
+                && let Ok(manifest) = read_manifest(&path.join("SKILL.md"))
+            {
+                return Some(LocalSkill {
+                    target: id,
                     slug: slug.to_owned(),
-                    name,
-                    description,
-                    repository: None,
-                    path: None,
-                    revision: None,
-                    url: None,
-                    installs: None,
-                },
-                path,
-            ));
-            continue;
+                    directory: path,
+                    manifest,
+                });
+            }
+            if depth >= 5 {
+                continue;
+            }
+            if let Ok(children) = fs::read_dir(path) {
+                queue.extend(
+                    children
+                        .flatten()
+                        .take(1200)
+                        .filter(|item| {
+                            !item.file_name().to_string_lossy().starts_with('.')
+                                && item.file_type().is_ok_and(|meta| {
+                                    meta.is_dir()
+                                        || (meta.is_symlink()
+                                            && item.path().join("SKILL.md").is_file())
+                                })
+                        })
+                        .map(|item| (item.path(), depth + 1)),
+                );
+            }
         }
-        if depth >= 5 {
-            continue;
-        }
-        if let Ok(children) = fs::read_dir(path) {
-            queue.extend(
-                children
-                    .flatten()
-                    .take(1200)
-                    .filter(|item| {
-                        !item.file_name().to_string_lossy().starts_with('.')
-                            && item.file_type().is_ok_and(|meta| {
-                                meta.is_dir()
-                                    || (meta.is_symlink() && item.path().join("SKILL.md").is_file())
-                            })
-                    })
-                    .map(|item| (item.path(), depth + 1)),
-            );
-        }
-    }
-    rows
+        None
+    })
 }
 
 fn read_manifest(path: &Path) -> Result<String> {
@@ -889,7 +888,13 @@ fn read_manifest(path: &Path) -> Result<String> {
     if !metadata.is_file() || metadata.len() > MANIFEST_LIMIT as u64 {
         return Err("The skill manifest is missing or too large.".into());
     }
-    Ok(fs::read_to_string(path)?)
+    let mut manifest = String::with_capacity(metadata.len() as usize + 1);
+    let mut file = File::open(path)?.take(MANIFEST_LIMIT as u64 + 1);
+    file.read_to_string(&mut manifest)?;
+    if file.limit() == 0 {
+        return Err("The skill manifest is missing or too large.".into());
+    }
+    Ok(manifest)
 }
 
 fn front_matter(manifest: &str, slug: &str) -> (String, String) {
@@ -1019,21 +1024,28 @@ fn http() -> Agent {
         .into()
 }
 
-fn fetch(client: &Agent, url: Url, limit: usize) -> Result<Vec<u8>> {
-    let response = client
+fn response(client: &Agent, url: Url, limit: usize) -> Result<io::Take<impl Read>> {
+    let body = client
         .get(url.as_str())
         .header("User-Agent", "All-Token-Usage-Skills")
-        .call()?;
-    let mut bytes = Vec::new();
-    response
+        .call()?
         .into_body()
-        .into_reader()
-        .take(limit as u64 + 1)
-        .read_to_end(&mut bytes)?;
-    if bytes.len() > limit {
+        .into_reader();
+    Ok(body.take(limit as u64 + 1))
+}
+
+fn download_size(remaining: u64) -> Result<()> {
+    if remaining == 0 {
         return Err("The skill download is too large.".into());
     }
-    Ok(bytes)
+    Ok(())
+}
+
+fn fetch_json<T: serde::de::DeserializeOwned>(client: &Agent, url: Url, limit: usize) -> Result<T> {
+    let mut body = response(client, url, limit)?;
+    let result = serde_json::from_reader(io::BufReader::new(&mut body));
+    download_size(body.limit())?;
+    Ok(result?)
 }
 
 fn github_key(repository: &str) -> Result<String> {
@@ -1172,7 +1184,7 @@ fn tree(client: &Agent, source: &Source) -> Result<(String, Vec<FileEntry>)> {
         .unwrap()
         .pop_if_empty()
         .push(&source.revision);
-    let commit: Commit = serde_json::from_slice(&fetch(client, commit_url, 6 * MEGABYTE)?)?;
+    let commit: Commit = fetch_json(client, commit_url, 6 * MEGABYTE)?;
     if [&commit.sha, &commit.commit.tree.sha]
         .into_iter()
         .any(|sha| sha.len() != 40 || !sha.bytes().all(|byte| byte.is_ascii_hexdigit()))
@@ -1180,7 +1192,7 @@ fn tree(client: &Agent, source: &Source) -> Result<(String, Vec<FileEntry>)> {
         return Err("GitHub did not return a valid revision.".into());
     }
     let tree_url = api.join(&format!("git/trees/{}?recursive=1", commit.commit.tree.sha))?;
-    let tree: Tree = serde_json::from_slice(&fetch(client, tree_url, 16 * MEGABYTE)?)?;
+    let tree: Tree = fetch_json(client, tree_url, 16 * MEGABYTE)?;
     if tree.truncated {
         return Err("GitHub could not return the full tree for this repository.".into());
     }
@@ -1263,32 +1275,39 @@ struct RemoteSkill {
 fn remote_skill(client: &Agent, input: &Request) -> Result<RemoteSkill> {
     let source = Source::parse(input)?;
     let (revision, files) = tree(client, &source)?;
-    let possible = candidates(&files, &source).collect::<Vec<_>>();
-    let exact: Vec<_> = if source.path.is_none()
-        && let Some(slug) = &source.slug
-    {
-        possible
-            .iter()
-            .copied()
-            .filter(|(_, path)| path.rsplit('/').next() == Some(slug))
-            .collect()
+    select_remote_skill(client, &source, &revision, files)
+}
+
+fn select_remote_skill(
+    client: &Agent,
+    source: &Source,
+    revision: &str,
+    files: Vec<FileEntry>,
+) -> Result<RemoteSkill> {
+    let ambiguous_folder = source.path.is_none() && source.slug.is_some();
+    let exact = |folder: &str| folder.rsplit('/').next() == source.slug.as_deref();
+    let prefer_exact = ambiguous_folder && candidates(&files, source).any(|(_, path)| exact(path));
+    let limit = if ambiguous_folder && !prefer_exact {
+        12
     } else {
-        possible.clone()
+        usize::MAX
     };
-    let mut matching = Vec::new();
-    for (file, folder) in if exact.is_empty() {
-        possible.into_iter().take(12).collect()
-    } else {
-        exact
-    } {
-        let Some(mut entry) = candidate_entry(&source, folder, &revision) else {
+    let mut matching = None;
+    for (file, folder) in candidates(&files, source)
+        .filter(|(_, folder)| !prefer_exact || exact(folder))
+        .take(limit)
+    {
+        let Some(mut entry) = candidate_entry(source, folder, revision) else {
             continue;
         };
-        let manifest = String::from_utf8(fetch(
+        let mut body = response(
             client,
-            raw(&source.repo, &revision, &file.path)?,
+            raw(&source.repo, revision, &file.path)?,
             MANIFEST_LIMIT,
-        )?)?;
+        )?;
+        let mut manifest = String::new();
+        body.read_to_string(&mut manifest)?;
+        download_size(body.limit())?;
         let (name, description) = front_matter(&manifest, &entry.slug);
         if source.path.is_none()
             && source
@@ -1300,16 +1319,14 @@ fn remote_skill(client: &Agent, input: &Request) -> Result<RemoteSkill> {
         }
         entry.name = name;
         entry.description = description;
-        matching.push((entry, manifest));
-        if matching.len() > 1 {
+        if matching.replace((entry, manifest)).is_some() {
             return Err(
                 "Several skills match. Browse the repository and choose a specific folder.".into(),
             );
         }
     }
-    let (entry, manifest) = matching
-        .pop()
-        .ok_or("This repository does not contain the selected skill.")?;
+    let (entry, manifest) =
+        matching.ok_or("This repository does not contain the selected skill.")?;
     Ok(RemoteSkill {
         entry,
         manifest,
@@ -1359,16 +1376,17 @@ fn download(client: &Agent, skill: &RemoteSkill, output: &Path) -> Result<()> {
         }
         let path = output.join(relative);
         fs::create_dir_all(path.parent().unwrap())?;
-        let body = if relative == "SKILL.md" {
-            skill.manifest.as_bytes().to_owned()
+        if relative == "SKILL.md" {
+            fs::write(&path, &skill.manifest)?;
         } else {
-            fetch(
+            let mut body = response(
                 client,
                 raw(repository, revision, &file.path)?,
                 file.size.unwrap_or_default(),
-            )?
-        };
-        fs::write(&path, body)?;
+            )?;
+            io::copy(&mut body, &mut File::create(&path)?)?;
+            download_size(body.limit())?;
+        }
         #[cfg(unix)]
         if file.mode == "100755" {
             use std::os::unix::fs::PermissionsExt;
@@ -1383,23 +1401,17 @@ fn discover(root: &Path, input: &Request) -> Result<Vec<Entry>> {
     if query.contains('/') {
         let source = Source::parse(&Request {
             repository: query.to_owned(),
-            ..blank_request()
+            ..Request::default()
         })?;
-        let (revision, files) = tree(&http(), &source)?;
+        let client = http();
+        let (revision, files) = tree(&client, &source)?;
         let rows = candidates(&files, &source)
             .filter_map(|(_, folder)| candidate_entry(&source, folder, &revision))
             .filter(|entry| source.slug.as_ref().is_none_or(|slug| &entry.slug == slug))
             .collect::<Vec<_>>();
         if rows.is_empty() && source.slug.is_some() {
             return Ok(vec![
-                remote_skill(
-                    &http(),
-                    &Request {
-                        repository: query.to_owned(),
-                        ..blank_request()
-                    },
-                )?
-                .entry,
+                select_remote_skill(&client, &source, &revision, files)?.entry,
             ]);
         }
         return Ok(rows);
@@ -1452,10 +1464,6 @@ fn discover(root: &Path, input: &Request) -> Result<Vec<Entry>> {
     Ok(rows)
 }
 
-fn blank_request() -> Request {
-    Request::default()
-}
-
 fn search(term: &str) -> Result<Vec<Entry>> {
     #[derive(Deserialize)]
     struct Search {
@@ -1476,7 +1484,7 @@ fn search(term: &str) -> Result<Vec<Entry>> {
     url.query_pairs_mut()
         .append_pair("q", term)
         .append_pair("limit", "128");
-    let hits: Search = serde_json::from_slice(&fetch(&http(), url, MEGABYTE)?)?;
+    let hits: Search = fetch_json(&http(), url, MEGABYTE)?;
     Ok(hits
         .skills
         .into_iter()
@@ -1530,6 +1538,7 @@ mod tests {
                 name: "Codex",
                 root: home.path().join(".agents/skills"),
                 legacy: Some(home.path().join(".codex/skills")),
+                available: true,
                 extra_roots: Vec::new(),
             },
             Target {
@@ -1537,6 +1546,7 @@ mod tests {
                 name: "Claude Code",
                 root: home.path().join("claude/skills"),
                 legacy: None,
+                available: true,
                 extra_roots: Vec::new(),
             },
         ];
@@ -1571,6 +1581,7 @@ mod tests {
                 &targets,
                 &entry,
                 BTreeSet::from(["codex", "claude"]),
+                None,
                 |step| history::append(&root, &targets, &[step])
             )
             .is_err()
@@ -1580,15 +1591,20 @@ mod tests {
             fs::read_to_string(claude.join("SKILL.md"))?,
             "Existing user skill"
         );
-        apply(&root, &targets, &entry, BTreeSet::from(["codex"]), |step| {
-            history::append(&root, &targets, &[step])
-        })?;
+        apply(
+            &root,
+            &targets,
+            &entry,
+            BTreeSet::from(["codex"]),
+            None,
+            |step| history::append(&root, &targets, &[step]),
+        )?;
         assert!(managed(&codex, &entry.id));
         let legacy = targets[0].legacy.as_ref().unwrap().join("task");
         fs::create_dir_all(legacy.parent().unwrap())?;
         fs::rename(&codex, &legacy)?;
         fs::write(legacy.join("reference.md"), "User edit")?;
-        apply(&root, &targets, &entry, BTreeSet::new(), |step| {
+        apply(&root, &targets, &entry, BTreeSet::new(), None, |step| {
             history::append(&root, &targets, &[step])
         })?;
         assert!(!legacy.exists());
@@ -1611,6 +1627,7 @@ mod tests {
                 name: "Claude Code",
                 root: home.path().join("claude/skills"),
                 legacy: None,
+                available: true,
                 extra_roots: Vec::new(),
             },
             Target {
@@ -1618,6 +1635,7 @@ mod tests {
                 name: "Codex",
                 root: home.path().join(".agents/skills"),
                 legacy: Some(home.path().join(".codex/skills")),
+                available: true,
                 extra_roots: Vec::new(),
             },
             Target {
@@ -1625,6 +1643,15 @@ mod tests {
                 name: "Gemini CLI",
                 root: home.path().join("gemini/skills"),
                 legacy: None,
+                available: true,
+                extra_roots: Vec::new(),
+            },
+            Target {
+                id: "hermes",
+                name: "Hermes Agent",
+                root: home.path().join("hermes/skills"),
+                legacy: None,
+                available: false,
                 extra_roots: Vec::new(),
             },
         ];
@@ -1640,11 +1667,13 @@ mod tests {
         write_json(&root, "hidden-targets.json", &["gemini"])?;
         let result = sync_all(&root, &targets)?;
         assert_eq!(result["hiddenTargets"], json!(["gemini"]));
+        assert_eq!(result["targets"][3]["available"], false);
         assert_eq!(
             result["syncReport"],
             json!({"skills": 2, "installations": 2, "errors": []})
         );
         assert!(!targets[2].root.exists());
+        assert!(!targets[3].root.exists());
         for slug in ["first", "second"] {
             let path = targets[1].root.join(slug);
             assert!(path.join(MARKER).exists());
@@ -1670,6 +1699,7 @@ mod tests {
                 name: "Claude",
                 root: home.join(".claude/skills"),
                 legacy: None,
+                available: true,
                 extra_roots: vec![],
             },
             Target {
@@ -1677,6 +1707,7 @@ mod tests {
                 name: "Codex",
                 root: home.join(".agents/skills"),
                 legacy: Some(home.join(".codex/skills")),
+                available: true,
                 extra_roots: vec![],
             },
         ]
@@ -1706,7 +1737,7 @@ mod tests {
             scan_inventory(&state, &targets)?["builtin"].locked,
             ["codex"]
         );
-        let (entry, _) = local_source(&targets, "codex", Some("linked"))?;
+        let entry = local_source(&targets, "codex", Some("linked"))?.entry();
         assert_eq!(entry.name, "Example");
         Ok(())
     }
@@ -1726,6 +1757,7 @@ mod tests {
             name,
             root: home.path().join(id).join("skills"),
             legacy: None,
+            available: true,
             extra_roots: vec![],
         })
         .collect();
@@ -1784,6 +1816,7 @@ mod tests {
             name: "Claude",
             root: home.path().join(".claude/skills"),
             legacy: None,
+            available: true,
             extra_roots: vec![],
         };
         let dir = tool.root.join("demo");
@@ -1902,6 +1935,7 @@ mod tests {
                 name,
                 root: home.path().join(id).join("skills"),
                 legacy: None,
+                available: true,
                 extra_roots: vec![],
             })
             .collect();
@@ -1933,7 +1967,7 @@ mod tests {
     fn installers_accept_github_skill_folders_and_reject_unsuitable_paths() -> Result<()> {
         let source = Source::parse(&Request {
             repository: "https://github.com/example/repo/blob/main/skills/demo/SKILL.md".into(),
-            ..blank_request()
+            ..Request::default()
         })?;
         assert_eq!(source.path.as_deref(), Some("skills/demo"));
         assert_eq!(source.revision, "main");
@@ -1944,7 +1978,7 @@ mod tests {
             assert!(
                 Source::parse(&Request {
                     repository: source.into(),
-                    ..blank_request()
+                    ..Request::default()
                 })
                 .is_err()
             );

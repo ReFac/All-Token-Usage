@@ -12,6 +12,7 @@ mod kimi;
 mod live;
 mod lmstudio;
 mod merge;
+mod performance;
 mod plan_quota;
 mod plans;
 mod preferences;
@@ -92,11 +93,6 @@ fn run() -> Result<i32> {
         write_json(io::stdout().lock(), &cursor_billing::request(&request)?)?;
         return Ok(0);
     }
-    if first == "__scan-primary" {
-        let request = serde_json::from_reader(io::BufReader::new(io::stdin().lock()))?;
-        write_json(io::stdout().lock(), &agent::scan(&request)?)?;
-        return Ok(0);
-    }
     if first == "__source-hook" {
         use std::io::Read;
         let request = serde_json::from_reader(io::stdin().lock().take(1_048_576))?;
@@ -156,10 +152,14 @@ fn run() -> Result<i32> {
         write_json(io::stdout().lock(), &catalog)?;
         return Ok(0);
     }
-    if matches!(first, "__scan-logs" | "__scan-sqlite" | "__scan-extended") {
+    if matches!(
+        first,
+        "__scan-primary" | "__scan-logs" | "__scan-sqlite" | "__scan-extended"
+    ) {
         let request = serde_json::from_reader(io::BufReader::new(io::stdin().lock()))?;
         let mut out = io::BufWriter::new(io::stdout().lock());
         match first {
+            "__scan-primary" => serde_json::to_writer(&mut out, &agent::scan_readings(&request)?)?,
             "__scan-logs" => serde_json::to_writer(&mut out, &extended::scan_logs(&request)?)?,
             "__scan-sqlite" => {
                 serde_json::to_writer(&mut out, &source_database::scan_extended(&request)?)?
@@ -170,13 +170,8 @@ fn run() -> Result<i32> {
                 let sql = source_database::scan_extended(&request)?;
                 let mut encoder = serde_json::Serializer::new(&mut out);
                 let mut map = serde::Serializer::serialize_map(&mut encoder, None)?;
-                for (key, row) in logs {
+                for (key, row) in logs.into_iter().chain(sql) {
                     map.serialize_entry(&key, &row)?;
-                }
-                if let Value::Object(rows) = sql {
-                    for (key, row) in rows {
-                        map.serialize_entry(&key, &row)?;
-                    }
                 }
                 SerializeMap::end(map)?;
             }
@@ -291,8 +286,11 @@ fn run() -> Result<i32> {
     }
     if first == "__merge-usage" {
         let native = args.get(1).is_some_and(|mode| mode == "native");
-        let records = serde_json::from_reader(io::BufReader::new(io::stdin().lock()))?;
-        let updated = merge::records(&store::directory()?, records, native)?;
+        let updated = merge::read_records(
+            &store::directory()?,
+            io::BufReader::new(io::stdin().lock()),
+            native,
+        )?;
         write_json(io::stdout().lock(), &updated)?;
         return Ok(0);
     }
@@ -432,22 +430,16 @@ fn run() -> Result<i32> {
         );
         return Ok(0);
     }
-    if first == "settings"
-        && !is_help
-        && args
-            .iter()
-            .any(|a| a == "--host" || a.to_str().is_some_and(|s| s.starts_with("--host=")))
-    {
-        preferences::remote_polling(&root?, &args[1..], backend.native())?;
-        return Ok(0);
-    }
-    if first == "settings"
-        && !is_help
-        && !args
+    if first == "settings" && !is_help {
+        let root = root?;
+        if args
             .iter()
             .any(|a| a == "--host" || a.to_str().is_some_and(|a| a.starts_with("--host=")))
-    {
-        preferences::run(&root?, &args[1..], backend.native())?;
+        {
+            preferences::remote_polling(&root, &args[1..], backend.native())?;
+        } else {
+            preferences::run(&root, &args[1..], backend.native())?;
+        }
         return Ok(0);
     }
     if first == "pricing"
@@ -825,7 +817,7 @@ struct Query {
 impl Query {
     fn parse(args: &[OsString], kind: &str, native: bool) -> Result<Self> {
         let mut query = Self {
-            every: 5,
+            every: 5 * performance::poll_seconds() / performance::STANDARD_POLL,
             all_sources: false,
             provider: None,
             model: None,

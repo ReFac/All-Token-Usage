@@ -17,15 +17,27 @@ public struct RemoteHostSettings: Codable, Equatable, Sendable {
     public let polling: [String: PollingSettings]
     public let accounts: [RemoteAccountReading]
     public let checkedAt: Date?
+    public let defaultPollingSeconds: Int?
+    public let defaultLiveSpeedSeconds: Int?
+    public let liveSpeedSeconds: Int?
+
+    public var liveSpeedInterval: Int {
+        liveSpeedSeconds ?? defaultLiveSpeedSeconds ?? HostPerformance.standardSpeedSeconds
+    }
 
     public init(
         sources: [String: HostedSourceReading], polling: [String: PollingSettings],
-        accounts: [RemoteAccountReading], checkedAt: Date?
+        accounts: [RemoteAccountReading], checkedAt: Date?,
+        defaultPollingSeconds: Int? = nil, defaultLiveSpeedSeconds: Int? = nil,
+        liveSpeedSeconds: Int? = nil
     ) {
         self.sources = sources
         self.polling = polling
         self.accounts = accounts
         self.checkedAt = checkedAt
+        self.defaultPollingSeconds = defaultPollingSeconds
+        self.defaultLiveSpeedSeconds = defaultLiveSpeedSeconds
+        self.liveSpeedSeconds = liveSpeedSeconds
     }
 }
 
@@ -131,9 +143,18 @@ public extension UsageSnapshot {
 
     func polling(for provider: Provider, on host: UsageOrigin) -> PollingSettings {
         if case .remote(let destination) = host {
-            return remoteHostSettings[destination]?.polling[provider.rawValue] ?? PollingSettings()
+            let recommended = defaultPollingSeconds(on: host)
+            return remoteHostSettings[destination]?.polling[provider.rawValue]
+                ?? PollingSettings(usageSeconds: recommended, quotaSeconds: recommended)
         }
         return settings.polling(for: provider)
+    }
+
+    func defaultPollingSeconds(on host: UsageOrigin) -> Int {
+        if case .remote(let destination) = host {
+            return remoteHostSettings[destination]?.defaultPollingSeconds ?? HostPerformance.standardPollingSeconds
+        }
+        return PollingSettings.defaultIntervalSeconds
     }
 
     func hostSources(for origin: UsageOrigin) -> [HostedSource] {

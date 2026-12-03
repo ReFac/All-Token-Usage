@@ -2,7 +2,7 @@ use super::{
     PROVIDER_QUOTA, origin,
     quotas::{array, now, reference},
 };
-use crate::{providers, state, store};
+use crate::{performance, providers, state, store};
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, path::Path};
 type Result<T> = std::result::Result<T, String>;
@@ -24,10 +24,29 @@ fn number(v: &Value) -> Option<f64> {
         .filter(|v| v.is_finite())
 }
 
+pub(crate) fn default_poll_seconds(payload: &Value) -> u64 {
+    payload[performance::POLLING_KEY]
+        .as_u64()
+        .filter(|&seconds| matches!(seconds, 900 | 1800 | 2700))
+        .unwrap_or(performance::STANDARD_POLL)
+}
+
+pub(crate) fn poll_seconds(payload: &Value, id: &str, metric: &str) -> Option<u64> {
+    payload["polling"].get(id).map_or_else(
+        || Some(default_poll_seconds(payload)),
+        |row| row[metric].as_u64(),
+    )
+}
+
 pub fn clean(payload: &Value) -> Result<Value> {
     if !payload.is_object() {
         return Err("Invalid host settings response.".into());
     }
+    let default_poll = default_poll_seconds(payload);
+    let default_live = payload[performance::LIVE_KEY]
+        .as_u64()
+        .filter(|&seconds| matches!(seconds, 15 | 30 | 60))
+        .unwrap_or(performance::STANDARD_LIVE);
     let mut sources = state::Object::new();
     let mut polling = state::Object::new();
     for &(id, _) in providers::ALL {
@@ -50,7 +69,7 @@ pub fn clean(payload: &Value) -> Result<Value> {
                         if v.is_null() || v.as_u64().is_some_and(|s| (15..=86400).contains(&s)) {
                             v.clone()
                         } else {
-                            json!(900)
+                            json!(default_poll)
                         },
                     );
                 }
@@ -82,9 +101,14 @@ pub fn clean(payload: &Value) -> Result<Value> {
             "status":{"provider":id,"windows":wins,"checkedAt":reference(&status["checkedAt"]),
                       "executablePath":clean_text(&status["executablePath"],4096),"message":clean_text(&status["message"],900),"planName":clean_text(&status["planName"],160)}}));
     }
-    Ok(
-        json!({"sources":sources,"polling":polling,"accounts":accounts,"checkedAt":reference(&payload["checkedAt"])}),
-    )
+    let live = payload["liveSpeedSeconds"]
+        .as_u64()
+        .filter(|n| (15..=600).contains(n));
+    Ok(json!({
+        "sources": sources, "polling": polling, "accounts": accounts,
+        "checkedAt": reference(&payload["checkedAt"]),
+        "defaultPollingSeconds": default_poll, "defaultLiveSpeedSeconds": default_live, "liveSpeedSeconds": live
+    }))
 }
 
 pub(crate) fn save(root: &Path, results: &BTreeMap<String, Result<Value>>) -> Result<()> {
@@ -137,6 +161,25 @@ pub(crate) fn save(root: &Path, results: &BTreeMap<String, Result<Value>>) -> Re
     Ok(())
 }
 
+fn cadence(value: &Value, max: u64, allows_off: bool) -> Result<String> {
+    if value.is_null()
+        || value
+            .as_str()
+            .is_some_and(|s| s.trim().eq_ignore_ascii_case("default"))
+    {
+        return Ok("default".into());
+    }
+    let seconds = super::seconds(&if value.is_number() {
+        json!(value.to_string())
+    } else {
+        value.clone()
+    })?;
+    if allows_off && seconds.is_null() {
+        return Ok("off".into());
+    }
+    Ok(super::integers(&seconds, 15, max, "polling interval")?.to_string())
+}
+
 pub fn fetch(root: &Path, params: &Value, edit: bool) -> Result<Value> {
     let default = json!("all");
     let selection = origin(params.get("origin").unwrap_or(&default))?;
@@ -155,36 +198,32 @@ pub fn fetch(root: &Path, params: &Value, edit: bool) -> Result<Value> {
     }
     let mut flags = vec![];
     if edit {
-        let wanted = params
-            .get("provider")
-            .map(|v| v.as_str().ok_or("Invalid provider."))
-            .transpose()?
-            .unwrap_or("all");
-        let provider = if wanted == "all" {
-            "all"
-        } else {
-            providers::identify(wanted).ok_or("Invalid provider.")?
-        };
-        flags.extend(["--polling-provider".into(), provider.into()]);
         for (key, flag) in [
             ("usageMinutes", "--usage-seconds"),
             ("quotaMinutes", "--quota-seconds"),
         ] {
             if let Some(value) = params.get(key).filter(|v| !v.is_null()) {
-                let seconds = super::seconds(&if value.is_number() {
-                    json!(value.to_string())
-                } else {
-                    value.clone()
-                })?;
-                let text = if seconds.is_null() {
-                    "off".into()
-                } else {
-                    super::integers(&seconds, 15, 86400, "polling interval")?.to_string()
-                };
+                let text = cadence(value, 86_400, true)?;
                 flags.extend([flag.into(), text]);
             }
         }
-        if flags.len() == 2 {
+        if !flags.is_empty() {
+            let wanted = params
+                .get("provider")
+                .map(|v| v.as_str().ok_or("Invalid provider."))
+                .transpose()?
+                .unwrap_or("all");
+            let provider = if wanted == "all" {
+                "all"
+            } else {
+                providers::identify(wanted).ok_or("Invalid provider.")?
+            };
+            flags.extend(["--polling-provider".into(), provider.into()]);
+        }
+        if let Some(value) = params.get("liveMinutes") {
+            flags.extend(["--live-seconds".into(), cadence(value, 600, false)?]);
+        }
+        if flags.is_empty() {
             return Err("Choose a polling interval.".into());
         }
     } else if params
@@ -199,16 +238,19 @@ pub fn fetch(root: &Path, params: &Value, edit: bool) -> Result<Value> {
             store::read(root, "observations.json").map_err(|e| e.to_string())?;
         let age = now();
         hosts.retain(|h| {
-            observations["hostSettings"][h]["checkedAt"]
+            let cached = &observations["hostSettings"][h];
+            let debounce =
+                60. * default_poll_seconds(cached) as f64 / performance::STANDARD_POLL as f64;
+            cached["checkedAt"]
                 .as_f64()
-                .is_none_or(|t| age - t >= 60.)
+                .is_none_or(|t| age - t >= debounce)
         });
     }
     let mut responses = BTreeMap::new();
     let cursor = std::sync::atomic::AtomicUsize::new(0);
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::scope(|scope| {
-        for _ in 0..hosts.len().min(4) {
+        for _ in 0..hosts.len().min(performance::ssh_poll_workers()) {
             let tx = tx.clone();
             let cursor = &cursor;
             let hosts = &hosts;

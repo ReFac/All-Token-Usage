@@ -1,11 +1,7 @@
-use super::discovery::Context;
-use crate::{
-    extended,
-    transcript::{Turn, Usage},
-};
-use serde::Serialize;
+use super::{SourceReading as Reading, codex_cursor::Cursor, discovery::Context};
+use crate::{extended, transcript::Usage};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 use std::time::UNIX_EPOCH;
@@ -22,18 +18,9 @@ pub(super) const IDS: &[&str] = &[
     "minimax",
 ];
 
-#[derive(Default, Serialize)]
-pub(super) struct Reading {
-    pub records: Vec<Usage>,
-    pub turns: Vec<Turn>,
-    pub files: usize,
-    pub failures: usize,
-    pub detected: bool,
-}
-
 impl Reading {
-    pub fn source_note(&self, provider: &str, env: &Value) -> Option<&'static str> {
-        Some(match provider {
+    pub fn source_note(&self, env: &Value) -> Option<&'static str> {
+        Some(match self.provider.as_str() {
             "antigravity" => {
                 "Reads Antigravity app, CLI, and IDE conversation databases and transcripts. Legacy encrypted .pb files without a transcript do not expose token counts."
             }
@@ -191,21 +178,42 @@ impl Labels {
     }
 }
 
-pub(super) fn one(ctx: &Context, provider: &str, since: Option<i64>, read: bool) -> Reading {
-    let mut reading = Reading::default();
-    let mut groups = ctx.groups(provider);
-    reading.detected =
-        !groups.is_empty() || extended::InstallationDiscovery::new(ctx.home, ctx.env).has(provider);
+pub(super) fn one(
+    ctx: &Context,
+    provider: &str,
+    since: Option<i64>,
+    read: bool,
+    cursor: Option<&mut Cursor>,
+) -> Reading {
+    let mut cursor = cursor.filter(|_| provider == "codex" && since.is_none() && read);
+    let plan = cursor.as_deref_mut().map(|cursor| cursor.plan(ctx));
+    let mut groups = match &plan {
+        Some(_) => vec![],
+        None => ctx.groups(provider, since),
+    };
+    let mut reading = Reading {
+        provider: provider.into(),
+        turns: Some(Vec::new()),
+        detected: plan.as_ref().is_some_and(|plan| plan.detected)
+            || !groups.is_empty()
+            || extended::InstallationDiscovery::new(ctx.home, ctx.env).has(provider),
+        ..Reading::default()
+    };
     if !read {
         return reading;
     }
-    if let Some(cut) = since {
+    if provider != "codex"
+        && let Some(cut) = since
+    {
         for group in &mut groups {
             group.paths.retain(|p| changed(p, cut));
         }
     }
     groups.retain(|g| !g.paths.is_empty());
-    if groups.is_empty() {
+    if groups.is_empty() && plan.as_ref().is_none_or(|plan| plan.files.is_empty()) {
+        if let Some((cursor, plan)) = cursor.zip(plan) {
+            cursor.finish(plan, true);
+        }
         return reading;
     }
     let labels = Labels::for_reads(
@@ -213,64 +221,111 @@ pub(super) fn one(ctx: &Context, provider: &str, since: Option<i64>, read: bool)
         provider,
         groups.iter().any(|g| g.format == "opencode-message"),
     );
-    let mut by_id = BTreeMap::<(String, String), Usage>::new();
+    let mut by_id = HashMap::<String, HashMap<String, usize>>::new();
     let mut priority = HashMap::<String, u8>::new();
-    for group in groups {
-        for path in group.paths {
-            reading.files += 1;
-            let Ok(rollout) = super::cache::read(group.format, &path) else {
-                reading.failures += 1;
+    let incremental = plan
+        .iter()
+        .flat_map(|plan| &plan.files)
+        .map(|file| ("codex", file.path.as_path(), 0, Some(file)));
+    let ordinary = groups.iter().flat_map(|group| {
+        group
+            .paths
+            .iter()
+            .map(|path| (group.format, path.as_path(), group.priority, None))
+    });
+    let mut stable = true;
+    for (format, path, rank, file) in incremental.chain(ordinary) {
+        reading.files += 1;
+        let rollout = if file.is_some() {
+            // Disk checkpoints already skip unchanged files; avoid retaining a second parsed copy.
+            crate::transcript::read(format, path)
+        } else {
+            super::cache::read(format, path)
+        };
+        let Ok(rollout) = rollout else {
+            reading.failures += 1;
+            continue;
+        };
+        if let Some(((cursor, plan), file)) = cursor.as_deref_mut().zip(plan.as_ref()).zip(file) {
+            stable &= cursor.complete_file(plan, file);
+        }
+        if let Some(turn) = rollout.turn {
+            reading.turns.get_or_insert_default().push(turn);
+        }
+        let mut index = |row: &mut Usage, next| {
+            if since.is_some_and(|c| {
+                row.timestamp
+                    .as_deref()
+                    .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                    .is_none_or(|d| d.timestamp() < c)
+            }) || priority.get(&row.thread).is_some_and(|p| *p > rank)
+                || !labels.label(row, format)
+            {
+                return None;
+            }
+            if rank > 0 {
+                priority.insert(row.thread.clone(), rank);
+            }
+            Some(
+                *by_id
+                    .entry(row.thread.clone())
+                    .or_default()
+                    .entry(row.event.clone())
+                    .or_insert(next),
+            )
+        };
+        if provider == "codex" && reading.records.is_empty() {
+            // Codex keeps the first copy of each event. Reuse the first rollout's allocation.
+            let mut kept = 0;
+            reading.records = rollout.records;
+            reading.records.retain_mut(|row| {
+                let new = index(row, kept) == Some(kept);
+                kept += usize::from(new);
+                new
+            });
+            continue;
+        }
+        for mut row in rollout.records {
+            let next = reading.records.len();
+            let Some(index) = index(&mut row, next) else {
                 continue;
             };
-            if let Some(turn) = rollout.turn {
-                reading.turns.push(turn);
+            if index == next {
+                reading.records.push(row);
+                continue;
             }
-            for mut row in rollout.records {
-                if since.is_some_and(|c| {
-                    row.timestamp
-                        .as_deref()
-                        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-                        .is_none_or(|d| d.timestamp() < c)
-                }) || priority
-                    .get(&row.thread)
-                    .is_some_and(|p| *p > group.priority)
-                    || !labels.label(&mut row, group.format)
+            let old = &mut reading.records[index];
+            match provider {
+                "claude"
+                    if row.tokens.output.unwrap_or_default()
+                        > old.tokens.output.unwrap_or_default() =>
                 {
-                    continue;
+                    *old = row;
                 }
-                if group.priority > 0 {
-                    priority.insert(row.thread.clone(), group.priority);
+                "antigravity" => {
+                    old.model = old.model.take().or(row.model);
+                    old.model_vendor = old.model_vendor.take().or(row.model_vendor);
+                    old.title = old.title.take().or(row.title);
+                    old.project = old.project.take().or(row.project);
+                    old.timestamp = old.timestamp.take().or(row.timestamp);
                 }
-                match by_id.entry((row.thread.clone(), row.event.clone())) {
-                    std::collections::btree_map::Entry::Vacant(entry) => {
-                        entry.insert(row);
-                    }
-                    std::collections::btree_map::Entry::Occupied(mut entry) => {
-                        let old = entry.get_mut();
-                        if provider == "claude"
-                            && row.tokens.output.unwrap_or_default()
-                                > old.tokens.output.unwrap_or_default()
-                        {
-                            *old = row;
-                        } else if provider == "antigravity" {
-                            old.model = old.model.take().or(row.model);
-                            old.model_vendor = old.model_vendor.take().or(row.model_vendor);
-                            old.title = old.title.take().or(row.title);
-                            old.project = old.project.take().or(row.project);
-                            old.timestamp = old.timestamp.take().or(row.timestamp);
-                        } else if provider == "opencode"
-                            && row.parent.is_some()
-                            && (old.parent.is_none() || old.parent == row.parent)
-                        {
-                            old.parent = row.parent;
-                            old.parent_title = old.parent_title.take().or(row.parent_title);
-                        }
-                    }
+                "opencode"
+                    if row.parent.is_some()
+                        && (old.parent.is_none() || old.parent == row.parent) =>
+                {
+                    old.parent = row.parent;
+                    old.parent_title = old.parent_title.take().or(row.parent_title);
                 }
+                _ => {}
             }
         }
     }
-    reading.records = by_id.into_values().collect();
+    if let Some((cursor, plan)) = cursor.zip(plan) {
+        cursor.finish(plan, reading.failures == 0 && stable);
+    }
+    reading
+        .records
+        .sort_unstable_by(|a, b| (&a.thread, &a.event).cmp(&(&b.thread, &b.event)));
     reading
 }
 
@@ -305,28 +360,19 @@ pub(super) fn include_profiles(
     profiles: &Value,
     since: Option<i64>,
     reading: &mut Reading,
+    mut cursor: Option<&mut Cursor>,
 ) {
-    let mut seen: HashSet<_> = reading
-        .records
-        .iter()
-        .map(|r| (r.thread.clone(), r.event.clone()))
-        .collect();
+    let mut seen = None;
     for p in profiles["profiles"]
         .as_array()
         .into_iter()
         .flatten()
         .filter(|p| p["provider"] == provider)
     {
-        let Some(id) = p["id"].as_str().filter(|s| {
-            s.len() == 36
-                && s.bytes().enumerate().all(|(i, b)| {
-                    if [8, 13, 18, 23].contains(&i) {
-                        b == b'-'
-                    } else {
-                        b.is_ascii_hexdigit()
-                    }
-                })
-        }) else {
+        let Some(id) = p["id"]
+            .as_str()
+            .filter(|s| s.len() == 36 && uuid::Uuid::try_parse(s).is_ok())
+        else {
             continue;
         };
         let dir = ctx.data.join("Account Homes").join(provider).join(id);
@@ -351,16 +397,28 @@ pub(super) fn include_profiles(
             },
             ..*ctx
         };
-        let found = one(&profile_ctx, provider, since, true);
+        let found = one(&profile_ctx, provider, since, true, cursor.as_deref_mut());
         reading.detected |= found.detected;
         reading.files += found.files;
         reading.failures += found.failures;
-        reading.turns.extend(found.turns);
-        reading.records.extend(
-            found
-                .records
-                .into_iter()
-                .filter(|r| seen.insert((r.thread.clone(), r.event.clone()))),
-        );
+        reading
+            .turns
+            .get_or_insert_default()
+            .extend(found.turns.into_iter().flatten());
+        if !found.records.is_empty() {
+            let seen = seen.get_or_insert_with(|| {
+                reading
+                    .records
+                    .iter()
+                    .map(|r| (r.thread.clone(), r.event.clone()))
+                    .collect::<HashSet<_>>()
+            });
+            reading.records.extend(
+                found
+                    .records
+                    .into_iter()
+                    .filter(|r| seen.insert((r.thread.clone(), r.event.clone()))),
+            );
+        }
     }
 }

@@ -51,7 +51,7 @@ enum SettingsLocation: String, CaseIterable, Identifiable {
         case .menu: "status compact text two lines speed pro 5h 套餐 配额 双行 速度"
         case .menuTokens: "host range heatmap trend models 主机 范围 模型 趋势"
         case .menuProviders: "reorder hide visibility sort plan 提供商 隐藏 排序"
-        case .sidebar: "floating quota speed panel 挂件 套餐 速度"
+        case .sidebar: "floating quota speed panel auto hide hover handle size edge display monitor left right 挂件 套餐 速度 自动隐藏 悬停 隐藏条 大小 边缘 显示器 左侧 右侧"
         case .liveSpeed: "output token speed tokens/s monitor devices host running conversations 输出 Token 速度 输出速度 测速 设备 主机 运行中的对话"
         case .polling: "minutes per-cli all apply 15 refresh 同步 分钟 一键"
         case .remote: "devices Linux Windows macOS connections SSH deploy 设备 连接 服务器"

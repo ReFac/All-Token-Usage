@@ -1,5 +1,6 @@
 //! Local worker used by desktop adapters, the Terminal and SSH installations.
 mod cache;
+pub(crate) mod codex_cursor;
 mod discovery;
 
 pub(crate) fn enable_cache() {
@@ -7,10 +8,18 @@ pub(crate) fn enable_cache() {
 }
 mod primary;
 
-use crate::{extended, providers, source_database, state, store};
+use crate::{
+    extended, providers, source_database, state, store,
+    transcript::{Turn, Usage},
+};
 use chrono::Utc;
 use discovery::Context;
+use serde::{
+    Serialize, Serializer as _,
+    ser::{SerializeMap, SerializeSeq},
+};
 use serde_json::{Value, json};
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::env;
 use std::ffi::OsString;
@@ -38,69 +47,149 @@ pub(crate) fn is_primary(id: &str) -> bool {
     primary::IDS.contains(&id)
 }
 
-pub fn scan(request: &Value) -> Result<Value, String> {
-    let home = Path::new(request["home"].as_str().ok_or("Missing scan home.")?);
-    let default_data;
-    let data = match request["dataDirectory"].as_str() {
-        Some(path) => Path::new(path),
-        None => {
-            default_data = store::directory().map_err(error)?;
-            &default_data
-        }
-    };
-    let sources = request["sources"]
-        .as_array()
-        .ok_or("Missing scan sources.")?;
-    let profiles = if request["includeManaged"] == true {
-        store::read::<Value>(data, "accounts.json").map_err(error)?
-    } else {
-        Value::Null
-    };
-    let mut entries = BTreeMap::new();
-    let since = request["recentSince"].as_i64();
-    for spec in sources {
-        let Some(id) = spec["id"].as_str().filter(|id| primary::IDS.contains(id)) else {
-            continue;
+#[derive(Default, Serialize)]
+pub(crate) struct SourceReading {
+    pub provider: String,
+    pub files: usize,
+    pub failures: usize,
+    pub detected: bool,
+    pub records: Vec<Usage>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub turns: Option<Vec<Turn>>,
+    // Primary readers omit missing notes; extended readers expose them as null.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<Option<&'static str>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub quota: Option<Value>,
+}
+
+struct Scan<'a> {
+    home: &'a Path,
+    data: Cow<'a, Path>,
+    environment: &'a Value,
+    native: bool,
+    since: Option<i64>,
+    profiles: Value,
+}
+
+impl<'a> Scan<'a> {
+    fn new(request: &'a Value) -> Result<Self, String> {
+        let home = Path::new(request["home"].as_str().ok_or("Missing scan home.")?);
+        let data = match request["dataDirectory"].as_str() {
+            Some(path) => Cow::Borrowed(Path::new(path)),
+            None => Cow::Owned(store::directory().map_err(error)?),
         };
-        let mut env = request["environment"].clone();
+        let profiles = if request["includeManaged"] == true {
+            store::read::<Value>(&data, "accounts.json").map_err(error)?
+        } else {
+            Value::Null
+        };
+        Ok(Self {
+            home,
+            data,
+            environment: &request["environment"],
+            native: request["native"] == true,
+            since: request["recentSince"].as_i64(),
+            profiles,
+        })
+    }
+
+    fn primary(
+        &self,
+        id: &str,
+        spec: &Value,
+        mut cursor: Option<&mut codex_cursor::Cursor>,
+    ) -> SourceReading {
+        let mut env = Cow::Borrowed(self.environment);
         if let Some(path) = spec["path"].as_str().filter(|s| !s.is_empty())
             && let Some(key) = path_variable(id)
         {
-            env[key] = json!(path);
+            env.to_mut()[key] = json!(path);
         }
         let ctx = Context {
-            home,
+            home: self.home,
             env: &env,
-            data,
-            native: request["native"] == true,
-            recent: since.is_some(),
+            data: &self.data,
+            native: self.native,
+            recent: self.since.is_some(),
         };
         let read = spec["read"].as_bool().unwrap_or(true);
-        let mut reading = primary::one(&ctx, id, since, read);
-        if profiles.is_object() && read {
-            primary::include_profiles(&ctx, id, &profiles, since, &mut reading);
+        let mut reading = primary::one(&ctx, id, self.since, read, cursor.as_deref_mut());
+        if self.profiles.is_object() && read {
+            primary::include_profiles(&ctx, id, &self.profiles, self.since, &mut reading, cursor);
         }
-        let note = read.then(|| reading.source_note(id, &env)).flatten();
-        let mut row = serde_json::to_value(reading).map_err(error)?;
-        if let Some(note) = note {
-            row["note"] = json!(note);
+        reading.note = if read {
+            reading.source_note(&env).map(Some)
+        } else {
+            None
+        };
+        reading
+    }
+    fn provider(
+        &self,
+        id: &str,
+        spec: Value,
+        cursor: Option<&mut codex_cursor::Cursor>,
+    ) -> Result<Option<SourceReading>, String> {
+        if is_primary(id) {
+            return Ok(Some(self.primary(id, &spec, cursor)));
         }
-        row["provider"] = json!(id);
-        entries.insert(id.to_owned(), row);
+        // The SQLite reading takes precedence for sources shared with a log reader.
+        let request = json!({"home":self.home, "environment":self.environment, "sources":[spec]});
+        let database = source_database::scan_extended(&request)
+            .map_err(error)?
+            .remove(id);
+        if database.is_some() {
+            return Ok(database);
+        }
+        Ok(extended::scan_logs(&request).map_err(error)?.remove(id))
+    }
+}
+
+pub fn scan(request: &Value) -> Result<Value, String> {
+    scan_readings(request)?
+        .into_iter()
+        .map(|(key, row)| {
+            serde_json::to_value(row)
+                .map(|value| (key, value))
+                .map_err(error)
+        })
+        .collect::<Result<_, _>>()
+        .map(Value::Object)
+}
+
+pub(crate) fn scan_readings(request: &Value) -> Result<BTreeMap<String, SourceReading>, String> {
+    scan_readings_with_cursor(request, None)
+}
+
+pub(crate) fn scan_readings_with_cursor(
+    request: &Value,
+    mut cursor: Option<&mut codex_cursor::Cursor>,
+) -> Result<BTreeMap<String, SourceReading>, String> {
+    let sources = request["sources"]
+        .as_array()
+        .ok_or("Missing scan sources.")?;
+    let scan = Scan::new(request)?;
+    let mut entries = BTreeMap::new();
+    for spec in sources {
+        if let Some(id) = spec["id"].as_str().filter(|id| is_primary(id)) {
+            let checkpoint = if id == "codex" {
+                cursor.as_deref_mut()
+            } else {
+                None
+            };
+            entries.insert(id.to_owned(), scan.primary(id, spec, checkpoint));
+        }
     }
     if sources.iter().any(|s| {
         s["id"]
             .as_str()
             .is_some_and(|id| !primary::IDS.contains(&id))
     }) {
-        for (name, reading) in extended::scan_logs(request).map_err(error)? {
-            entries.insert(name, serde_json::to_value(reading).map_err(error)?);
-        }
-        if let Value::Object(rows) = source_database::scan_extended(request).map_err(error)? {
-            entries.extend(rows);
-        }
+        entries.extend(extended::scan_logs(request).map_err(error)?);
+        entries.extend(source_database::scan_extended(request).map_err(error)?);
     }
-    Ok(Value::Object(entries.into_iter().collect()))
+    Ok(entries)
 }
 
 pub(crate) fn inventory(home: &Path, env: &Value, data: &Path) -> Value {
@@ -175,12 +264,13 @@ pub fn cli(args: &[OsString]) -> Result<(), String> {
         return crate::help::display(&topics, settings.chinese(cfg!(target_os = "macos")))
             .map_err(error);
     }
-    if command == "protocol" && flags.is_empty() {
-        println!("ATU-WORKER-1");
-        return Ok(());
-    }
-    if command == "protocol" && flags == ["skills"] {
-        println!("ATU-SKILLS-2");
+    if command == "protocol" {
+        let version = match flags {
+            [] => "ATU-WORKER-1",
+            ["skills"] => "ATU-SKILLS-2",
+            _ => return Err("Run token-usage agent --help.".into()),
+        };
+        println!("{version}");
         return Ok(());
     }
     let data = store::directory().map_err(error)?;
@@ -198,81 +288,128 @@ pub fn cli(args: &[OsString]) -> Result<(), String> {
     }
     let home = store::home().map_err(error)?;
     let env = process_environment();
-    let output = if command == "inventory" {
+    let mut out = io::BufWriter::new(io::stdout().lock());
+    if command == "inventory" {
         if !flags.is_empty() && flags != ["--provider", "cursor"] {
             return Err("Only Cursor IDE inventory is supported.".into());
         }
-        let ctx = Context {
-            home: &home,
-            env: &env,
-            data: &data,
-            native: false,
-            recent: false,
-        };
-        let mut inventory = ctx.inventory();
+        let inventory = inventory(&home, &env, &data);
         if inventory["failures"].as_u64().unwrap_or_default() > 0 {
             return Err("Could not read the Cursor IDE inventory.".into());
         }
-        inventory["inventory"].take()
+        serde_json::to_writer(&mut out, &inventory["inventory"]).map_err(error)?;
     } else {
         let names = match (command, flags) {
-            ("batch", ids) if !ids.is_empty() => ids.to_vec(),
+            ("batch" | "batch-delta", ids) if !ids.is_empty() => ids.to_vec(),
             ("scan", ["--provider", id]) => vec![*id],
             ("scan", []) => providers::ALL.iter().map(|p| p.0).collect(),
-            ("live", []) => primary::IDS.to_vec(),
+            ("live", [] | ["--sampling"]) => primary::IDS.to_vec(),
             _ => return Err("Run token-usage agent --help.".into()),
         };
         let settings = state::settings(&data).map_err(error)?;
-        let mut specs = Vec::new();
-        let mut output = json!({});
+        let mut specs = BTreeMap::new();
         for name in names {
             if !providers::ALL.iter().any(|p| p.0 == name) {
                 return Err(format!("Unknown usage provider: {name}"));
             }
             let opts = &settings["sourceOptions"][name];
-            if opts["mode"] == "removed"
+            let disabled = opts["mode"] == "removed"
                 || (command == "live"
                     && settings["hostCLISwitches"][format!("local/{name}")]["usageEnabled"]
-                        == false)
-            {
-                output[name] = json!({"records":[],"failures":0});
-                continue;
+                        == false);
+            specs.insert(
+                name,
+                (!disabled).then(|| json!({"id":name,"path":opts["path"]})),
+            );
+        }
+        let sample_period = (command == "live" && flags == ["--sampling"])
+            .then(|| crate::live::interval(&settings));
+        let since = (command == "live").then(|| {
+            let lookback = sample_period
+                .map(crate::live::window)
+                .unwrap_or(180)
+                .max(180);
+            Utc::now().timestamp() - lookback as i64
+        });
+        let req = json!({"home":home,"dataDirectory":data,"environment":env,"includeManaged":env::var_os("TOKEN_USAGE_SKIP_MANAGED").is_none(),"recentSince":since});
+        let scanner = Scan::new(&req)?;
+        if let Some(seconds) = sample_period {
+            write!(&mut out, "{{\"intervalSeconds\":{seconds},\"records\":").map_err(error)?;
+        }
+        let mut encoder = serde_json::Serializer::new(&mut out);
+        // Release each source after writing it. A mixed-provider scan only retains one source's records.
+        if matches!(command, "batch" | "batch-delta") {
+            let mut cursor = if command == "batch-delta" {
+                use std::io::Read;
+                let request: Value =
+                    serde_json::from_reader(io::stdin().lock().take(8 * 1024 * 1024))
+                        .map_err(error)?;
+                let mut request = request;
+                let force = request["force"] == true;
+                let interval =
+                    crate::desktop_rpc::quotas::polling_seconds(&settings, "codex", "usageSeconds")
+                        .unwrap_or_else(crate::performance::poll_seconds);
+                Some(codex_cursor::Cursor::from_checkpoint(
+                    request["checkpoint"].take(),
+                    force,
+                    interval,
+                ))
+            } else {
+                None
+            };
+            let mut map = encoder.serialize_map(None).map_err(error)?;
+            for (name, spec) in specs {
+                if let Some(spec) = spec {
+                    let checkpoint = if name == "codex" {
+                        cursor.as_mut()
+                    } else {
+                        None
+                    };
+                    if let Some(row) = scanner.provider(name, spec, checkpoint)? {
+                        map.serialize_entry(name, &row).map_err(error)?;
+                    }
+                } else {
+                    map.serialize_entry(name, &json!({"records":[],"failures":0}))
+                        .map_err(error)?;
+                }
             }
-            specs.push(json!({"id":name,"path":opts["path"]}));
-        }
-        let since = (command == "live").then(|| Utc::now().timestamp() - 180);
-        let req = json!({"home":home,"dataDirectory":data,"environment":env,"sources":specs,"includeManaged":env::var_os("TOKEN_USAGE_SKIP_MANAGED").is_none(),"recentSince":since});
-        if let Value::Object(rows) = scan(&req)? {
-            output.as_object_mut().unwrap().extend(rows);
-        }
-        if command == "batch" {
-            output
+            if let Some(cursor) = cursor {
+                map.serialize_entry("codexCheckpoint", &cursor.checkpoint()?)
+                    .map_err(error)?;
+            }
+            SerializeMap::end(map).map_err(error)?;
         } else {
-            let mut all = Vec::new();
-            for row in output.as_object_mut().unwrap().values_mut() {
-                if let Value::Array(events) = row["records"].take() {
-                    all.extend(events.into_iter().filter(|event| {
+            let single = specs.values().filter(|spec| spec.is_some()).count() == 1;
+            let mut rows = specs
+                .into_iter()
+                .filter_map(|(name, spec)| spec.map(|spec| scanner.provider(name, spec, None)));
+            let first = rows.next().transpose()?.flatten();
+            if command == "scan"
+                && single
+                && first
+                    .as_ref()
+                    .is_some_and(|row| row.records.is_empty() && row.failures > 0)
+            {
+                return Err("The configured usage source could not be read.".into());
+            }
+            let mut array = encoder.serialize_seq(None).map_err(error)?;
+            for row in std::iter::once(Ok(first)).chain(rows) {
+                if let Some(row) = row? {
+                    for event in row.records.iter().filter(|event| {
                         command != "live"
-                            || (!event["tokens"]["output"].is_null()
-                                && !event["eventID"]
-                                    .as_str()
-                                    .unwrap_or("")
-                                    .starts_with("cursor-dashboard:"))
-                    }));
-                }
-                if command == "scan"
-                    && specs.len() == 1
-                    && row["failures"].as_u64().unwrap_or_default() > 0
-                    && all.is_empty()
-                {
-                    return Err("The configured usage source could not be read.".into());
+                            || (event.tokens.output.is_some()
+                                && !event.event.starts_with("cursor-dashboard:"))
+                    }) {
+                        array.serialize_element(event).map_err(error)?;
+                    }
                 }
             }
-            Value::Array(all)
+            SerializeSeq::end(array).map_err(error)?;
         }
-    };
-    let mut out = io::BufWriter::new(io::stdout().lock());
-    serde_json::to_writer(&mut out, &output).map_err(error)?;
+        if sample_period.is_some() {
+            out.write_all(b"}").map_err(error)?;
+        }
+    }
     out.flush().map_err(error)
 }
 
@@ -284,6 +421,7 @@ fn metadata(root: &Path, flags: &[&str]) -> Result<(), String> {
     if !crate::ssh::valid_args(&args) {
         return Err("Invalid remote metadata options.".into());
     }
+    let mut patch = crate::state::Object::new();
     {
         if let Some(pos) = flags.iter().position(|s| *s == "--polling-provider") {
             let provider = flags[pos + 1];
@@ -293,10 +431,13 @@ fn metadata(root: &Path, flags: &[&str]) -> Result<(), String> {
                 ("--quota-seconds", "quotaSeconds"),
             ] {
                 if let Some(pos) = flags.iter().position(|s| *s == flag) {
-                    fields[key] = flags[pos + 1]
-                        .parse::<u32>()
-                        .map(|n| json!(n))
-                        .unwrap_or(Value::Null);
+                    fields[key] = match flags[pos + 1] {
+                        "default" => json!(crate::performance::poll_seconds()),
+                        amount => amount
+                            .parse::<u32>()
+                            .map(|n| json!(n))
+                            .unwrap_or(Value::Null),
+                    };
                 }
             }
             let mut polling = json!({});
@@ -305,43 +446,39 @@ fn metadata(root: &Path, flags: &[&str]) -> Result<(), String> {
                     continue;
                 }
                 let mut entry = fields.clone();
-                if provider == "all"
-                    && ![
-                        "codex",
-                        "claude",
-                        "cursor",
-                        "grok",
-                        "antigravity",
-                        "kimi",
-                        "zcode",
-                        "opencode",
-                        "minimax",
-                        "devin",
-                        "qoder",
-                        "qoder-cn",
-                    ]
-                    .contains(id)
-                {
+                if provider == "all" && !crate::desktop_rpc::PROVIDER_QUOTA.contains(id) {
                     entry.as_object_mut().unwrap().remove("quotaSeconds");
                 }
                 if entry.as_object().is_some_and(|o| !o.is_empty()) {
                     polling[*id] = entry;
                 }
             }
-            let patch = json!({"polling":polling});
-            state::change_settings(root, |s| {
-                crate::desktop_rpc::apply(s, patch.as_object().unwrap())
-            })?;
+            patch.insert("polling".into(), polling);
         }
     }
+    if let Some(pos) = flags.iter().position(|s| *s == "--live-seconds") {
+        patch.insert(
+            "liveSpeedSeconds".into(),
+            flags[pos + 1]
+                .parse::<u64>()
+                .map(|value| json!(value))
+                .unwrap_or(Value::Null),
+        );
+    }
+    if !patch.is_empty() {
+        state::change_settings(root, |s| crate::desktop_rpc::apply(s, &patch))?;
+    }
+    let host = crate::desktop_rpc::local_host_metadata(root)?;
+    let mut value = host.snapshot(root, false)?;
     if flags.contains(&"--refresh") || flags.contains(&"--force-quota") {
         let provider = flags
             .iter()
             .position(|v| *v == "--force-quota")
             .and_then(|index| flags.get(index + 1))
             .copied();
-        crate::scheduler::refresh_local_quotas(root, provider).map_err(error)?;
+        if crate::scheduler::refresh_local_quotas(root, &value, provider).map_err(error)? {
+            value = host.snapshot(root, true)?;
+        }
     }
-    let value = crate::desktop_rpc::local_host_metadata(root)?;
     serde_json::to_writer(io::stdout().lock(), &value).map_err(error)
 }

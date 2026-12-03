@@ -28,9 +28,12 @@ actor NativeScheduler {
         return try await submit(data, allowPrompt: allowPrompt, onStart: onStart)
     }
 
-    func hosts(origin: UsageOrigin, edits: [(PollingKind, Int?)]? = nil, provider: Provider? = nil) async throws {
-        var request: [String: String] = ["operation": edits == nil ? "hostRefresh" : "hostPolling", "origin": origin.storageValue]
+    func hosts(origin: UsageOrigin, edits: [(PollingKind, Int?)]? = nil, provider: Provider? = nil,
+               liveMinutes: String? = nil) async throws {
+        let operation = edits == nil && liveMinutes == nil ? "hostRefresh" : "hostPolling"
+        var request = ["operation": operation, "origin": origin.storageValue]
         if let provider { request["provider"] = provider.rawValue }
+        request["liveMinutes"] = liveMinutes
         for (kind, seconds) in edits ?? [] {
             request[kind.rawValue + "Minutes"] = seconds.map { "\($0 / 60)\"\($0 % 60)" } ?? "off"
         }

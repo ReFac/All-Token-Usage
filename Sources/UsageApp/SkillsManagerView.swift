@@ -39,7 +39,8 @@ struct SkillsManagerView: View {
     private let targetSize: CGFloat = 30
     private let targetSpacing: CGFloat = 4
     private var busy: Bool { activeAction != nil }
-    private var visibleTargets: [SkillManagerClient.Target] { targets.filter { !hiddenTargets.contains($0.id) } }
+    private var availableTargets: [SkillManagerClient.Target] { targets.filter { $0.available != false } }
+    private var visibleTargets: [SkillManagerClient.Target] { availableTargets.filter { !hiddenTargets.contains($0.id) } }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -491,9 +492,13 @@ struct SkillsManagerView: View {
             Text(language.text("Choose the CLI tools available in the installation and uninstall lists.",
                                "选择安装和卸载面板中显示的 CLI。"))
                 .font(.caption).foregroundStyle(.secondary)
+            if availableTargets.isEmpty {
+                Text(language.text("No supported CLI tools detected on this host.", "此主机未检测到支持的 CLI。"))
+                    .font(.caption).foregroundStyle(.secondary)
+            }
             LazyVGrid(columns: [GridItem(.flexible(), alignment: .leading), GridItem(.flexible(), alignment: .leading)],
                       alignment: .leading, spacing: 9) {
-                ForEach(targets) { target in
+                ForEach(availableTargets) { target in
                     Toggle(target.name, isOn: Binding(
                         get: { !draftHiddenTargets.contains(target.id) },
                         set: { shown in
@@ -508,8 +513,8 @@ struct SkillsManagerView: View {
                 Text(language.text("30 days", "30 天")).tag(720)
             }
             HStack {
-                Button(language.text("Select all", "全选")) { draftHiddenTargets.removeAll() }
-                    .disabled(draftHiddenTargets.isEmpty)
+                Button(language.text("Select all", "全选")) { draftHiddenTargets.subtract(availableTargets.map(\.id)) }
+                    .disabled(!availableTargets.contains { draftHiddenTargets.contains($0.id) })
                 Spacer()
                 Button(language.text("Cancel", "取消")) { showsSettings = false }
                 Button(language.text("Save", "保存")) {
@@ -565,6 +570,10 @@ struct SkillsManagerView: View {
             .frame(minHeight: 120, idealHeight: 250)
             .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 8))
             Text(language.text("Sync to", "同步到")).font(.headline)
+            if visibleTargets.isEmpty {
+                Text(language.text("No CLI targets available.", "没有可用的 CLI 目标。"))
+                    .font(.caption).foregroundStyle(.secondary)
+            }
             LazyVGrid(columns: [GridItem(.adaptive(minimum: 148), alignment: .leading)], alignment: .leading) {
                 ForEach(visibleTargets) { target in
                     HStack(spacing: 5) {

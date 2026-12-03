@@ -19,13 +19,14 @@ def verify(binary, root):
     template = {"provider": "codex", "project": "A", "model": "model", "conversationID": "root",
                 "timestamp": recent.isoformat(), "tokens": {"input": 20, "cachedInput": 10, "output": 4}}
     rows = [
-        {**template, "eventID": "root", "title": "Example", "timestamp": day.isoformat()},
+        {**template, "eventID": "root", "title": "Example", "timestamp": day.isoformat(), "reportedCostUSD": 1.23811},
         {**template, "eventID": "child", "conversationID": "agent", "parentConversationID": "root"},
         {**template, "eventID": "unmeasured", "conversationID": "empty", "parentConversationID": "root", "tokens": {"total": 0}},
         {**template, "eventID": "remote", "origin": "runner"},
     ]
     data_path = root / "usage.json"
     data_path.write_text(json.dumps({row["eventID"]: row for row in rows}), encoding="utf-8")
+    (root / "settings.json").write_text(json.dumps({"menuBarOptions": {"label": "tokensToday"}}), encoding="utf-8")
     index = 0
     with subprocess.Popen([binary, "__desktop-rpc"], env=env, text=True, encoding="utf-8",
                           stdin=subprocess.PIPE, stdout=subprocess.PIPE) as child:
@@ -62,12 +63,12 @@ def verify(binary, root):
             snapshot = rpc("snapshot", origin=host, period="last24h")
             assert snapshot["summary"]["total"]["sum"] == 24 and len(snapshot["hourly"]) == 24
         rpc("settings", patch={"hostCLISwitches": {"remote:runner/codex": {"usageEnabled": False}},
-                               "menuBarOptions": {"label": "tokensToday"}, "menuCalendarMonths": 3})
+                               "menuCalendarMonths": 3})
         assert rpc("conversations", origin="remote:runner")["total"] == 0
         assert 89 <= len(rpc("tray")["activity"]) <= 93
-        today = dt.datetime.now().astimezone().date()
-        if recent.astimezone().date() == today:
-            assert rpc("trayStatus")["trayLabel"] == "24 Token"
+        assert rpc("trayStatus")["settings"]["menuBarOptions"]["label"] == "quota"
+        rpc("settings", patch={"menuBarOptions": {"label": "spendTotal"}})
+        assert rpc("trayStatus")["trayLabel"] == "$1.24"
         destination = root / "subset.json"
         assert rpc("transfer", action="export", origin="local", path=str(destination)) == {"count": 3}
         assert len(json.loads(destination.read_text())) == 3

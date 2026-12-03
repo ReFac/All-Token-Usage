@@ -1,20 +1,54 @@
-use super::{Remote, Result, execute, provider};
+use super::{Remote, Result, execute, execute_request, provider};
 use crate::{merge, transcript};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
-pub(super) fn fetch(remote: &Remote, runner: &[String], names: &[String]) -> Result<Value> {
+#[derive(Default)]
+pub(crate) struct Collected {
+    pub rows: Value,
+    pub codex_checkpoint: Value,
+}
+
+pub(super) fn fetch(
+    remote: &Remote,
+    runner: &[String],
+    names: &[String],
+    checkpoint: Option<&Value>,
+) -> Result<Collected> {
     if names.len() > crate::providers::ALL.len() || names.iter().any(|name| !provider(name)) {
         return Err("Invalid remote source.".into());
     }
     if names.is_empty() {
-        return Ok(json!([]));
+        return Ok(Collected {
+            rows: json!([]),
+            ..Collected::default()
+        });
     }
-    let mut request = vec!["batch".to_owned()];
+    let mut request = vec![
+        if checkpoint.is_some() {
+            "batch-delta"
+        } else {
+            "batch"
+        }
+        .to_owned(),
+    ];
     request.extend_from_slice(names);
     let deadline = Instant::now() + Duration::from_secs(90);
-    let (status, mut batch) = execute(remote, runner, &request, 90)?;
+    let (mut status, mut batch) = execute_request(remote, runner, &request, 90, checkpoint)?;
+    if checkpoint.is_some() && matches!(status, 1 | 2) {
+        // Older installations still serve full batches.
+        request[0] = "batch".into();
+        (status, batch) = execute(
+            remote,
+            runner,
+            &request,
+            deadline
+                .saturating_duration_since(Instant::now())
+                .as_secs()
+                .max(1),
+        )?;
+    }
     if status == 2 {
         batch = json!({});
         for name in names {
@@ -40,10 +74,14 @@ pub(super) fn fetch(remote: &Remote, runner: &[String], names: &[String]) -> Res
     } else {
         None
     };
+    let mut codex_checkpoint = batch["codexCheckpoint"].take();
     let mut readings = Vec::with_capacity(names.len());
     for name in names {
         let entry = batch.get_mut(name).map(Value::take).unwrap_or_default();
         let mut reading = clean_entry(entry, remote.host, name);
+        if name == "codex" && reading["error"] == "Invalid remote source data." {
+            codex_checkpoint = Value::Null;
+        }
         if name == "cursor"
             && let Some(rows) = cursor_inventory.take()
         {
@@ -51,7 +89,13 @@ pub(super) fn fetch(remote: &Remote, runner: &[String], names: &[String]) -> Res
         }
         readings.push(reading);
     }
-    Ok(Value::Array(readings))
+    if checkpoint.is_none() {
+        codex_checkpoint = Value::Null;
+    }
+    Ok(Collected {
+        rows: Value::Array(readings),
+        codex_checkpoint,
+    })
 }
 
 fn clean_entry(mut entry: Value, host: &str, provider: &str) -> Value {

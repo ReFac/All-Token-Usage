@@ -11,9 +11,9 @@ use std::time::SystemTime;
 
 type Result<T> = std::result::Result<T, String>;
 pub type Counts = BTreeMap<String, BTreeMap<String, usize>>;
-type Revision = Option<(u64, SystemTime, u64)>;
+pub(crate) type Revision = Option<(u64, SystemTime, u64)>;
 
-fn revision(root: &Path, name: &str) -> Result<Revision> {
+pub(crate) fn revision(root: &Path, name: &str) -> Result<Revision> {
     let file = match fs::metadata(root.join(name)) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -61,8 +61,6 @@ pub(super) fn file_revisions(root: &Path) -> Result<Value> {
 pub struct Data {
     revisions: [Revision; 4],
     records: Records,
-    recent_ids: Vec<String>,
-    removed: HashMap<String, HashSet<String>>,
     inventory: Vec<Inventory>,
     prices: Prices,
     settings: Settings,
@@ -76,8 +74,6 @@ impl Default for Data {
         Self {
             revisions: Default::default(),
             records: Default::default(),
-            recent_ids: Vec::new(),
-            removed: Default::default(),
             inventory: Vec::new(),
             prices: Prices::new(Catalog::default()),
             settings: Settings::default(),
@@ -270,13 +266,6 @@ impl Data {
         }
         if self.revisions[0] != next[0] {
             self.records = store::read(root, "usage.json").map_err(|error| error.to_string())?;
-            let since = Utc::now() - chrono::Duration::minutes(5);
-            self.recent_ids = self
-                .records
-                .iter()
-                .filter(|(_, r)| r.stamp.is_some_and(|t| t >= since))
-                .map(|(id, _)| id.clone())
-                .collect();
             self.counts.clear();
             for row in self.records.values() {
                 *self
@@ -291,42 +280,10 @@ impl Data {
             #[derive(serde::Deserialize, Default)]
             struct ObservationIndex {
                 inventory: Option<Vec<Inventory>>,
-                #[serde(rename = "hostSettings")]
-                hosts: Option<HashMap<String, HostIndex>>,
-            }
-            #[derive(serde::Deserialize)]
-            struct HostIndex {
-                sources: Option<HashMap<String, SourceIndex>>,
-            }
-            #[derive(serde::Deserialize)]
-            struct SourceIndex {
-                preference: Option<Preference>,
-            }
-            #[derive(serde::Deserialize)]
-            struct Preference {
-                mode: Option<String>,
             }
             let index = store::read::<ObservationIndex>(root, "observations.json")
                 .map_err(|error| error.to_string())?;
             self.inventory = index.inventory.unwrap_or_default();
-            self.removed = index
-                .hosts
-                .unwrap_or_default()
-                .into_iter()
-                .map(|(host, row)| {
-                    let removed = row
-                        .sources
-                        .unwrap_or_default()
-                        .into_iter()
-                        .filter(|(_, source)| {
-                            source.preference.as_ref().and_then(|p| p.mode.as_deref())
-                                == Some("removed")
-                        })
-                        .map(|(id, _)| id)
-                        .collect();
-                    (host, removed)
-                })
-                .collect();
         }
         if self.revisions[2] != next[2] {
             self.prices =
@@ -342,17 +299,6 @@ impl Data {
         Ok(())
     }
 
-    pub fn removed(&self, host: &str, id: &str) -> bool {
-        self.removed
-            .get(host)
-            .is_some_and(|sources| sources.contains(id))
-    }
-    pub fn recent(&self) -> impl Iterator<Item = &Record> {
-        self.recent_ids.iter().filter_map(|id| self.records.get(id))
-    }
-    pub fn inventory(&self) -> &[Inventory] {
-        &self.inventory
-    }
     pub fn settings(&self) -> &Settings {
         &self.settings
     }
@@ -428,7 +374,7 @@ impl Data {
             let value = match action {
                 "tray" => self.tray(params, now)?,
                 "conversations" => self.conversations(params, now)?,
-                "trayLabel" => self.token_label(today)?,
+                "trayLabel" => self.spend_label(),
                 _ => self.analytics(params, now, action == "speed")?,
             };
             self.cached.insert(slot, (key, today, value));
@@ -620,11 +566,9 @@ impl Data {
         ))
     }
 
-    fn token_label(&mut self, today: NaiveDate) -> Result<Value> {
+    fn spend_label(&mut self) -> Value {
         let menu = &self.config["menuBarOptions"];
         let host = menu["tokenHost"].as_str().unwrap_or("all");
-        let label = menu["label"].as_str();
-        let mut amounts = None::<u128>;
         let mut usage = Summary::default();
         for row in self.records.values() {
             if !includes(host, row.location.origin.as_deref())
@@ -635,43 +579,9 @@ impl Data {
             {
                 continue;
             }
-            if label != Some("spendTotal")
-                && row
-                    .stamp
-                    .is_none_or(|t| t.with_timezone(&Local).date_naive() != today)
-            {
-                continue;
-            }
-            if label == Some("tokensToday") {
-                if let Some(tokens) = row.tokens.measures()[0] {
-                    *amounts.get_or_insert(0) += u128::from(tokens);
-                }
-            } else {
-                usage.push(&Priced::new(row, &mut self.prices, false), false);
-            }
+            usage.push(&Priced::new(row, &mut self.prices, false), false);
         }
-        if label == Some("tokensToday") {
-            let value = amounts.map(|total| format!("{} Token", separated(&total.to_string())));
-            return Ok(json!(value));
-        }
-        let cost = &usage.json(false)["cost"];
-        let value = if cost["pricedEvents"].as_u64().unwrap_or(0) > 0 {
-            let amount = format!("{:.2}", cost["estimatedUSD"].as_f64().unwrap_or(0.));
-            let (whole, fraction) = amount.split_once('.').unwrap_or((&amount, "00"));
-            Some(format!(
-                "${}.{}{}",
-                separated(whole),
-                fraction,
-                if cost["unpricedEvents"].as_u64().unwrap_or(0) > 0 {
-                    " +"
-                } else {
-                    ""
-                }
-            ))
-        } else {
-            None
-        };
-        Ok(json!(value))
+        json!(usage.formatted_cost())
     }
 
     fn tray(&mut self, params: &Value, now: Stamp) -> Result<Value> {
@@ -802,15 +712,4 @@ impl Data {
             json!({"cards":{"day":recent[0].json(false),"last24h":rolling.json(false),"week":recent[1].json(false),"month":recent[2].json(false)},"trend":points,"models":models,"activity":activity,"activeDays":active_days}),
         )
     }
-}
-
-fn separated(digits: &str) -> String {
-    let mut output = String::new();
-    for (index, byte) in digits.bytes().enumerate() {
-        if index > 0 && (digits.len() - index).is_multiple_of(3) {
-            output.push(',');
-        }
-        output.push(char::from(byte));
-    }
-    output
 }

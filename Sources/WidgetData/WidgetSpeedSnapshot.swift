@@ -9,11 +9,13 @@ public struct WidgetSpeedSnapshot: Codable, Equatable, Sendable {
         public let provider: String
         public let origin: String?
         public let tokens: Double
+        public let windowSeconds: Int?
 
-        public init(provider: String, origin: String?, tokens: Double) {
+        public init(provider: String, origin: String?, tokens: Double, windowSeconds: Int? = nil) {
             self.provider = provider
             self.origin = origin
             self.tokens = tokens
+            self.windowSeconds = windowSeconds
         }
     }
 
@@ -27,16 +29,19 @@ public struct WidgetSpeedSnapshot: Codable, Equatable, Sendable {
         self.output = output
     }
 
-    public var expiresAt: Date { sampledAt.addingTimeInterval(Self.refreshInterval) }
+    public var expiresAt: Date {
+        let window = output.compactMap(\.windowSeconds).max() ?? windowSeconds
+        return sampledAt.addingTimeInterval(max(Self.refreshInterval, Double(window)))
+    }
 
     public func rate(provider: String?, host: String, at date: Date) -> Double? {
         guard windowSeconds > 0, (sampledAt..<expiresAt).contains(date) else { return nil }
-        let tokens = output.reduce(0.0) { total, entry in
+        let rate = output.reduce(0.0) { total, entry in
             guard provider == nil || provider == entry.provider,
                   UsageWidgetSnapshot.includes(entry.origin, in: host) else { return total }
-            return total + entry.tokens
+            return total + entry.tokens / Double(max(1, entry.windowSeconds ?? windowSeconds))
         }
-        return tokens > 0 ? tokens / Double(windowSeconds) : nil
+        return rate > 0 ? rate : nil
     }
 
     public static func load(from directory: URL) throws -> Self {

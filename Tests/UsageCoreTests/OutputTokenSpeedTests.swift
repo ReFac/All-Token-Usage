@@ -103,6 +103,35 @@ import WidgetData
     #expect(!contents.contains("private"))
 }
 
+@Test func adaptiveSpeedDefaultsAndMixedHostWindows() {
+    let gib = HostPerformance.gibibyte
+    #expect(HostPerformance.defaults(memory: 4 * gib + 1).polling == 900)
+    #expect(HostPerformance.defaults(memory: 4 * gib).speed == 30)
+    #expect(HostPerformance.defaults(memory: 2 * gib).polling == 1_800)
+    #expect(HostPerformance.defaults(memory: 2 * gib - 1).speed == 60)
+    #expect(HostPerformance.defaults(memory: gib).polling == 2_700)
+    #expect([15, 30, 31, 60, 61, 120, 121, 240, 241, 600].map(LiveOutputSpeed.window(for:))
+            == [30, 30, 60, 60, 120, 120, 240, 240, 600, 600])
+
+    let now = Date(timeIntervalSince1970: 1_800_000_000)
+    let records = [
+        UsageRecord(provider: .codex, conversationID: "local", eventID: "a", model: nil,
+                    timestamp: now, tokens: TokenCounts(output: 30)),
+        UsageRecord(provider: .claude, conversationID: "archive", eventID: "b", model: nil,
+                    timestamp: now.addingTimeInterval(-200), tokens: TokenCounts(output: 480), origin: "slow"),
+        UsageRecord(provider: .codex, conversationID: "expired", eventID: "c", model: nil,
+                    timestamp: now.addingTimeInterval(-31), tokens: TokenCounts(output: 90)),
+    ]
+    var observer = LiveOutputSpeed.Observer()
+    let reading = observer.sample(records, at: now, interval: 15, originIntervals: ["slow": 180])
+    #expect(reading.averagingWindows == [30, 240])
+    #expect(reading.tokensPerSecond == 3)
+    #expect(reading.matching(origin: .remote("slow")).tokensPerSecond == 2)
+    let widget = reading.widgetReading()
+    #expect(widget.rate(provider: nil, host: "all", at: now) == 3)
+    #expect(widget.rate(provider: nil, host: "remote:slow", at: now) == 2)
+}
+
 @Test func speedUsesRecordedOutputAndMinuteBoundaries() {
     let start = Date(timeIntervalSince1970: 1_800_000_000)
     func row(_ id: String, _ output: Int64?, _ offset: Double?) -> UsageRecord {
@@ -110,13 +139,18 @@ import WidgetData
                     timestamp: offset.map(start.addingTimeInterval), tokens: TokenCounts(input: 5_000, output: output))
     }
     let measured = OutputTokenSpeed([row("a", 180, 1), row("b", 20, 59), row("c", 100, 120),
+                                    row("older-peak", 900, -3480), row("hour-start", 400, -3420),
                                     row("missing-output", nil, 10), row("missing-time", 3, nil), row("zero", 0, 61)])
-    #expect(measured.activeMinutes == 2)
-    #expect(measured.average == 150)
-    #expect(measured.peak?.start == start)
-    #expect(measured.peak?.tokens == 200)
+    #expect(measured.activeMinutes == 4)
+    #expect(measured.average == 400)
+    #expect(measured.peak?.start == start.addingTimeInterval(-3480))
+    #expect(measured.peak?.tokens == 900)
     #expect(measured.latestHour.count == 60)
+    #expect(measured.latestHourPeak == measured.latestHour.first)
+    #expect(measured.latestHourPeak?.tokens == 400)
     #expect(measured.latestHour.suffix(3).map(\.tokens) == [200, 0, 100])
     #expect(measured.missingEvents == 2)
-    #expect(OutputTokenSpeed([row("unknown", nil, nil)]).average == nil)
+    let empty = OutputTokenSpeed([row("unknown", nil, nil)])
+    #expect(empty.average == nil)
+    #expect(empty.latestHourPeak == nil)
 }

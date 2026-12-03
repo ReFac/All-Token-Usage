@@ -1,6 +1,21 @@
 import Foundation
 import Testing
+import WidgetData
 @testable import UsageCore
+
+@Test func usdPresentationRoundsToCentsAndKeepsExactTotals() throws {
+    let amount = try #require(Decimal(string: "1234.505"))
+    var cost = CostSummary()
+    cost.append(amount)
+    cost.append(nil)
+    for locale in [Locale(identifier: "en-US"), Locale(identifier: "zh-CN")] {
+        #expect(cost.formatted(locale: locale) == "$1,234.51")
+        #expect(USDDisplay.format(1.0, locale: locale) == "$1.00")
+        #expect(CostSummary().formatted(locale: locale) == "—")
+    }
+    #expect(cost.estimatedUSD == amount)
+    #expect(cost.unpricedEvents == 1)
+}
 
 @Test func modelSortPutsUnknownsLastAndRespectsDirection() {
     func value(_ name: String, _ tokens: TokenCounts, _ date: Double?) -> ModelUsageSortValue {

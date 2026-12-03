@@ -191,6 +191,7 @@ private struct HostedPollingCard: View {
                 }
             }
             .font(.caption).foregroundStyle(.secondary)
+            LiveOutputSpeedPreferences(model: model, host: host).id(host)
             BatchPollingControls(model: model, host: host)
                 .id(host)
             if providers.isEmpty {
@@ -408,6 +409,7 @@ private struct BatchPollingControls: View {
     @State private var quota = PollingDraft()
 
     private var l: AppLanguage { model.language }
+    private var recommended: Int { model.snapshot.defaultPollingSeconds(on: host) }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -416,7 +418,7 @@ private struct BatchPollingControls: View {
                 Spacer()
                 if model.isRefreshing { ProgressView().controlSize(.small) }
                 Button(l.text("Refresh all now", "立即全部刷新"), systemImage: "arrow.clockwise") {
-                    model.refreshChecks()
+                    model.refreshChecks(origin: host)
                 }
                 .disabled(model.isRefreshing)
                 .help(l.text("Refresh token usage and account quota for all supported CLIs.",
@@ -435,8 +437,8 @@ private struct BatchPollingControls: View {
                     .disabled(model.isRefreshing || !usage.isValid || !quota.isValid
                               || matchesSaved(usage: usage.seconds, quota: quota.seconds))
                 Button(l.text("Reset both to defaults", "恢复两种默认频率"), action: reset)
-                    .disabled(model.isRefreshing || (usage == PollingDraft() && quota == PollingDraft()
-                              && matchesSaved(usage: PollingSettings.defaultIntervalSeconds, quota: PollingSettings.defaultIntervalSeconds)))
+                    .disabled(model.isRefreshing || (usage == PollingDraft(recommended) && quota == PollingDraft(recommended)
+                              && matchesSaved(usage: recommended, quota: recommended)))
             }
 
             Text(PollingInterval.inputHint(l)).font(.caption).foregroundStyle(.secondary)
@@ -446,6 +448,7 @@ private struct BatchPollingControls: View {
             }
         }
         .dashboardPanel()
+        .onChange(of: recommended, initial: true) { loadDefaults() }
     }
 
     private func apply() {
@@ -454,9 +457,13 @@ private struct BatchPollingControls: View {
     }
 
     private func reset() {
-        usage = PollingDraft()
-        quota = PollingDraft()
+        loadDefaults()
         apply()
+    }
+
+    private func loadDefaults() {
+        usage = PollingDraft(recommended)
+        quota = PollingDraft(recommended)
     }
 
     private func matchesSaved(usage: Int?, quota: Int?) -> Bool {

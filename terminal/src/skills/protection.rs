@@ -10,7 +10,7 @@ pub(super) fn mark(rows: &mut BTreeMap<String, Installed>, targets: &[Target]) {
         for path in row.external_paths.values().flatten().cloned().chain(
             targets
                 .iter()
-                .filter(|t| row.enabled.iter().any(|id| id == t.id))
+                .filter(|t| row.enabled.contains(&t.id))
                 .map(|tool| tool.location(&row.entry).destination),
         ) {
             if let Ok(real) = fs::canonicalize(path) {
@@ -30,7 +30,7 @@ pub(super) fn mark(rows: &mut BTreeMap<String, Installed>, targets: &[Target]) {
     for (slug, row) in rows.iter_mut() {
         for tool in targets {
             let external = row.external_paths.get(tool.id);
-            let managed = row.enabled.iter().any(|id| id == tool.id);
+            let managed = row.enabled.contains(&tool.id);
             let (path, removable) = if let Some(dirs) = external {
                 (
                     dirs[0].clone(),
@@ -57,17 +57,17 @@ pub(super) fn mark(rows: &mut BTreeMap<String, Installed>, targets: &[Target]) {
             {
                 files.push((slug.clone(), tool.id, path));
             } else {
-                row.locked.push(tool.id.into());
+                row.locked.push(tool.id);
             }
         }
     }
     let busy = active(files.iter().map(|(_, _, p)| p.as_path()));
     for (slug, id, path) in files {
         if busy.contains(&path) {
-            let locked = &mut rows.get_mut(&slug).expect("enumerated skill").locked;
-            if !locked.iter().any(|item| item == id) {
-                locked.push(id.into());
-            }
+            rows.get_mut(&slug)
+                .expect("enumerated skill")
+                .locked
+                .push(id);
         }
     }
 }

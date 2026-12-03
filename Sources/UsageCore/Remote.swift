@@ -19,42 +19,54 @@ struct RemoteHostUpdate: Sendable {
     let metadata: Metadata?
 }
 
+struct RemoteSpeedReading: Decodable, Sendable {
+    let intervalSeconds: Int
+    let records: [UsageRecord]
+}
+
 /// Shares a single in-flight SSH request per host across the dashboard and menu.
 /// Keep serving local samples while a remote collector is starting or reconnecting.
 actor RemoteLiveOutput {
     private struct Slot {
         var configuration: String?
         var runner: RemoteCommand?
-        var records: [UsageRecord] = []
+        var reading: RemoteSpeedReading?
+        var intervalHint: Int
         var nextRead = Date.distantPast
         var pending: UUID?
     }
 
     private var hosts: [String: Slot] = [:]
 
-    func latest(for remote: RemoteHost, sshConfig: String?) -> [UsageRecord] {
+    func latest(for remote: RemoteHost, sshConfig: String?, intervalHint: Int) -> RemoteSpeedReading {
         let now = Date.now
-        var slot = hosts[remote.destination] ?? Slot(configuration: sshConfig)
-        if slot.configuration != sshConfig { slot = Slot(configuration: sshConfig) }
+        var slot = hosts[remote.destination] ?? Slot(configuration: sshConfig, intervalHint: intervalHint)
+        if slot.configuration != sshConfig || slot.intervalHint != intervalHint {
+            slot = Slot(configuration: sshConfig, intervalHint: intervalHint)
+        }
         if slot.pending == nil, now >= slot.nextRead {
             let id = UUID()
             let previous = slot.runner
             slot.pending = id
             Task {
                 let result = try? await RemoteUsage.liveSample(remote, sshConfig: sshConfig, runner: previous)
-                finish(host: remote.destination, id: id, reading: result)
+                finish(host: remote.destination, id: id, startedAt: now, reading: result)
             }
         }
         hosts[remote.destination] = slot
-        return slot.records
+        return slot.reading ?? RemoteSpeedReading(intervalSeconds: intervalHint, records: [])
     }
 
-    private func finish(host: String, id: UUID, reading: (RemoteCommand, [UsageRecord])?) {
+    private func finish(host: String, id: UUID, startedAt: Date, reading: (RemoteCommand, RemoteSpeedReading)?) {
         guard var slot = hosts[host], slot.pending == id else { return }
         slot.pending = nil
         slot.runner = reading?.0
-        slot.records = reading?.1 ?? []
-        slot.nextRead = Date.now.addingTimeInterval(reading == nil ? 30 : 1)
+        slot.reading = reading?.1
+        if let reading {
+            slot.nextRead = startedAt.addingTimeInterval(Double(reading.1.intervalSeconds))
+        } else {
+            slot.nextRead = Date.now.addingTimeInterval(Double(max(30, slot.intervalHint)))
+        }
         hosts[host] = slot
     }
 
@@ -64,7 +76,7 @@ actor RemoteLiveOutput {
 enum RemoteUsage {
     static func liveSample(
         _ host: RemoteHost, sshConfig: String?, runner saved: RemoteCommand?
-    ) async throws -> (RemoteCommand, [UsageRecord]) {
+    ) async throws -> (RemoteCommand, RemoteSpeedReading) {
         let remote = try RemoteHost(destination: host.destination)
         let configuration = try Self.configuration(sshConfig)
         let runner: RemoteCommand
@@ -74,12 +86,27 @@ enum RemoteUsage {
             runner = try await prepare(host: remote, configuration: configuration)
         }
         let response = try await connect(host: remote, configuration: configuration,
-                                         command: runner.prefix + ["live"], timeout: 15)
-        guard response.status == 0 else { throw UsageError.operation("Could not read recent output from this SSH host.") }
-        let records = try Interchange.decode(response.output)
+                                         command: runner.prefix + ["live", "--sampling"], timeout: 15)
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .custom { try Interchange.timestamp(from: $0) }
+        let payload: RemoteSpeedReading
+        if response.status == 0, let sample = try? decoder.decode(RemoteSpeedReading.self, from: response.output) {
+            payload = sample
+        } else if response.status == 0, let records = try? Interchange.decode(response.output) {
+            payload = RemoteSpeedReading(intervalSeconds: HostPerformance.standardSpeedSeconds, records: records)
+        } else {
+            let legacy = try await connect(host: remote, configuration: configuration,
+                                           command: runner.prefix + ["live"], timeout: 15)
+            guard legacy.status == 0 else { throw UsageError.operation("Could not read recent output from this SSH host.") }
+            payload = RemoteSpeedReading(intervalSeconds: HostPerformance.standardSpeedSeconds,
+                                         records: try Interchange.decode(legacy.output))
+        }
+        let records = payload.records
             .filter { $0.tokens.output != nil }
             .map { $0.withMetadata(origin: remote.destination) }
-        return (runner, records)
+        let interval = LiveOutputSpeed.allowedIntervals.contains(payload.intervalSeconds)
+            ? payload.intervalSeconds : HostPerformance.standardSpeedSeconds
+        return (runner, RemoteSpeedReading(intervalSeconds: interval, records: records))
     }
 
     static func setPolling(

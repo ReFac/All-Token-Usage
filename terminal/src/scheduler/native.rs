@@ -1,6 +1,9 @@
 //! A private line protocol lets the macOS UI provide Keychain grants only when a quota probe is due.
 use super::{Result, Scheduler};
-use crate::{desktop_rpc::quotas, source_hooks, state};
+use crate::{
+    desktop_rpc::{hosts, quotas},
+    performance, source_hooks, state,
+};
 use serde_json::{Value, json};
 use std::io::{self, BufRead, Write};
 use std::path::Path;
@@ -35,9 +38,10 @@ impl Scheduler {
         let config = state::settings(root).map_err(|e| e.to_string())?;
         let settings: crate::store::Settings =
             serde_json::from_value(config.clone()).map_err(|e| e.to_string())?;
-        let mut delay = self
-            .installation
-            .map_or(900., |t| (900. - t.elapsed().as_secs_f64()).max(0.));
+        let installation = performance::poll_seconds() as f64;
+        let mut delay = self.installation.map_or(installation, |t| {
+            (installation - t.elapsed().as_secs_f64()).max(0.)
+        });
         for ((scope, id, kind), last) in &self.checked {
             let field = if *kind == "usage" {
                 "usageSeconds"
@@ -48,7 +52,7 @@ impl Scheduler {
                 if !settings.visible(id) || *kind == "usage" && !settings.used(id, None) {
                     continue;
                 }
-                quotas::polling(&config, id)[field].as_f64()
+                quotas::polling_seconds(&config, id, field)
             } else {
                 let Some(host) = scope.strip_prefix("remote:") else {
                     continue;
@@ -60,25 +64,17 @@ impl Scheduler {
                 {
                     continue;
                 }
-                observed["hostSettings"][host]["polling"]
-                    .get(id)
-                    .map_or(Some(900.), |r| r[field].as_f64())
+                hosts::poll_seconds(&observed["hostSettings"][host], id, field)
             };
             if let Some(seconds) = seconds {
-                delay = delay.min((seconds - last.elapsed().as_secs_f64()).max(0.));
+                delay = delay.min((seconds as f64 - last.elapsed().as_secs_f64()).max(0.));
             }
         }
         for (host, last) in &self.metadata {
             if !settings.has_host(host) {
                 continue;
             }
-            let interval = observed["hostSettings"][host]["polling"]
-                .as_object()
-                .into_iter()
-                .flatten()
-                .filter(|(id, _)| super::PROVIDER_QUOTA.contains(&id.as_str()))
-                .filter_map(|(_, r)| r["quotaSeconds"].as_f64().filter(|s| *s >= 15.))
-                .fold(900., f64::min);
+            let interval = super::remote_quota_interval(&observed["hostSettings"][host]);
             delay = delay.min((interval - last.elapsed().as_secs_f64()).max(0.));
         }
         let hooks: state::Object = source_hooks::PROVIDERS
@@ -86,7 +82,7 @@ impl Scheduler {
             .filter(|&&id| {
                 config["hostCLISwitches"][format!("local/{id}")]["usageEnabled"] != false
                     && config["sourceOptions"][id]["mode"] != "removed"
-                    && !quotas::polling(&config, id)["usageSeconds"].is_null()
+                    && quotas::polling_seconds(&config, id, "usageSeconds").is_some()
             })
             .map(|&id| {
                 // Compare the consumed stamp, not a later file write that may have landed during the scan.
