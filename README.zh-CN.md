@@ -12,7 +12,43 @@
 
 本地优先的桌面看板、菜单栏监视器、**6 款 macOS 原生桌面小组件**，以及与桌面端共享数据的终端 / SSH 采集器 —— 开箱覆盖 **51 项 AI 编程工具与套餐目录**，支持 macOS、Windows 与 Ubuntu。
 
+[运行截图](#screenshots) · [通过 SSH 同步多台主机](#ssh-sync)
+
 </div>
+
+---
+
+<a id="screenshots"></a>
+
+## 运行截图
+
+[![All Token Usage 概览，展示 Token 用量、估算成本、缓存命中率和每日活动](docs/screenshots/dashboard.png)](docs/screenshots/dashboard.png)
+
+「概览」汇总 Token 用量、缓存命中率、估算 API 成本和编程套餐配额。可以按主机、CLI 和时间范围筛选，比较不同来源的用量。
+
+<details>
+<summary>对话历史与模型明细</summary>
+
+<br/>
+
+<a href="docs/screenshots/conversations.png"><img src="docs/screenshots/conversations.png" alt="按项目分组的对话历史，显示 Token 数、缓存命中率、估算成本和模型明细" /></a>
+
+</details>
+
+### 菜单栏和悬浮侧栏
+
+<p>
+  <a href="docs/screenshots/menu-bar.png"><img src="docs/screenshots/menu-bar.png" alt="macOS 菜单栏的套餐与用量面板并排展示" width="620" /></a>
+  <a href="docs/screenshots/sidebar.png"><img src="docs/screenshots/sidebar.png" alt="悬浮侧栏显示用量、配额圆环和实时输出速度" width="72" /></a>
+</p>
+
+「套餐」显示已跟踪的配额及重置时间。「用量」显示统计卡片、活动日历，以及最近 24 小时、7 天或 30 天的趋势。在 **设置 → 侧栏** 可以开关各项指标，选择屏幕边缘和显示器，还可以设置自动隐藏。
+
+### macOS 小组件
+
+[![All Token Usage 的 WidgetKit 原生小组件预览](docs/screenshots/widgets.png)](docs/screenshots/widgets.png)
+
+六款 WidgetKit 小组件可分别设置主机、主题和材质。截图来自应用的原生界面和小组件预览，使用演示数据。
 
 ---
 
@@ -96,7 +132,7 @@ token-usage speed --cached --days 7
 - 💰 **官方 API 美元成本引擎** —— 自动从 OpenAI、Anthropic、xAI、Google Gemini、Grok Build、Z.ai、MiniMax、Moonshot AI、DeepSeek、Xiaomi MiMo、Muse 的 11 个定价来源拉取标准费率（支持输入阶梯价与缓存读写费率），并保留离线兜底缓存
 - 🌐 **SSH 远程主机多机聚合** —— 读取本机 OpenSSH 配置（含 `Include` 文件）自动发现主机、一键部署便携采集器，支持按单机或去重合并后的 **全部主机** 视图查看用量、配额与检测频率
 - 🔄 **标准 JSON / JSONL 导入导出与捕获** —— 支持通过 `token-usage capture cursor` 捕获旧版 Cursor CLI 结构化输出、导入 Grok Build / OTLP 报告，以及标准 JSON / JSONL 导入导出
-- 🔒 **本地优先与隐私保护** —— 只读解析本地日志与数据库，绝不修改工具原始日志，也不保存或上传提示词、回复正文与代码；凭据隔离存放且不随导出或 SSH 传输外泄
+- 🔒 **本地优先与隐私保护** —— 只读解析 CLI 文件，保存用量指标和会话元数据，凭据不随用量导出或 SSH 采集传输
 - 🔏 **Ed25519 验签自动更新** —— 桌面端与终端版均支持从 GitHub Releases 检查并验签更新（`token-usage updates check|install`），并支持从旧版 **CLIs Token Usage.app** 无缝升级
 
 ---
@@ -150,6 +186,50 @@ flowchart LR
 
 ---
 
+<a id="ssh-sync"></a>
+
+## 通过 SSH 同步多台主机
+
+在同一个面板查看工作站、构建服务器和虚拟机上的用量。All Token Usage 通过已有的 OpenSSH 连接访问远程主机，由 Rust 采集器读取 SSH 用户的 CLI 历史。客户端接收标准化的用量记录，以及可读取的账户配额和数据源状态，将这些记录按主机标记后保存到本地，与本机用量一起展示。
+
+[![远程主机设置，展示 SSH 别名发现、采集器部署和连接状态](docs/screenshots/remote-sync.png)](docs/screenshots/remote-sync.png)
+
+### 连接主机并开始采集
+
+1. **确认 SSH 连接。** 先用现有 SSH 客户端连接一次，核对主机密钥，再确认可以通过密钥或 SSH Agent 等方式登录，无需交互输入密码。SSH 用户还需有权读取该主机上需要采集的 CLI 日志。
+2. **添加主机。** 在 macOS 打开 **设置 → 远程主机 → 添加并安装**，选择 SSH 别名或输入 `user@host`。在 Windows 或 Ubuntu 打开 **远程主机 → 连接并部署**。发现别名时会读取 OpenSSH 配置及其 `Include` 文件。
+3. **刷新并筛选。** 查看连接状态，在看板选择一台主机或切到 **全部主机**。后台会按各主机的用量和配额设置刷新。
+
+通过终端操作时，把 `build-host` 换成自己的 SSH 别名。
+
+```sh
+token-usage remote discover
+ssh build-host
+token-usage remote add build-host
+token-usage remote deploy build-host
+token-usage remote scan --provider codex
+token-usage speed --live --follow --origin remote:build-host
+```
+
+### 部署内容和传输数据
+
+- **按平台部署采集器。** 客户端可复用兼容的采集器，也可从随包或本地目录提供的 Rust 二进制部署，或从已校验的签名版本获取对应的工作端。远程主机支持 Linux、Windows 的 x64 和 ARM64，以及 Apple Silicon Mac。Linux 和 macOS 部署使用远程 Shell 和 SHA-256 校验工具，Windows 使用 PowerShell。安装包已包含目标架构时，可以通过 SSH 离线部署。
+- **增量同步 Codex 历史。** 首次扫描从近期数据开始分批回填，之后传输新增或发生变化的会话日志所产生的用量记录。客户端在保存记录后更新对应主机的同步检查点。手动扫描也可检查较旧的归档。
+- **用量与账户归属。** SSH 采集返回 Token 计数、模型、时间戳以及对话标题和项目路径等元数据。用量记录省略完整的提示词和回复正文。账户凭据保留在配置它的设备上。「全部主机」会在提供商给出可匹配的账户标识时合并同一账户。如果多台主机上报同一账户，可在 **设置 → 账户** 为该账户选择配额来源。各条用量仍归属原主机。
+
+### 调整检测频率和恢复连接
+
+默认用量和配额轮询间隔随主机内存变化。大于 4 GiB 时每 15 分钟检查，2–4 GiB 时每 30 分钟检查，小于 2 GiB 时每 45 分钟检查。对应的实时输出采样间隔为 15、30、60 秒。汇总速度时，先按各主机的窗口计算速率，再将所选主机的结果相加。可以在该主机的检测频率设置中调整，也可以从终端操作。
+
+```sh
+token-usage settings polling codex both 30 --host build-host
+token-usage settings live-speed 0.75 --host build-host
+```
+
+第二条命令将实时输出采样设为 45 秒。主机停止上报时，可用 `ssh -o BatchMode=yes build-host` 检查能否非交互式登录，然后在 macOS 点击 **安装或修复采集器**，或在 Windows 和 Ubuntu 点击 **重新部署**。如需指定其他 OpenSSH 配置，可将 `TOKEN_USAGE_SSH_CONFIG` 设置为它的绝对路径。手动安装和离线工作端配置详见[终端与 SSH 安装指南](remote/README.md)。
+
+---
+
 ## 🖥️ 桌面端、菜单栏、小组件与账户
 
 <details>
@@ -158,7 +238,7 @@ flowchart LR
 <br/>
 
 - **套餐与用量切换**：菜单栏顶部可切换 **套餐**（已跟踪账户的额度进度与重置时间）与 **用量**（可自定义的统计卡片、3–12 个月活动日历、趋势曲线与模型占比）。
-- **状态栏文字**：可在菜单栏图标旁显示今日或累计估算费用。
+- **状态栏文字**　可在菜单栏图标旁显示 CLI 配额百分比、累计估算费用和实时输出速度。
 - **自定义排序**：支持拖拽排序——菜单栏拥有独立排序，「数据源」与「概览」共用另一套排序。
 - **菜单栏自定义**：可逐个勾选显示 CLI 命令名和配额百分比，选用单行或双行。菜单栏和概览的活动日历月份可分别设置。
 - **悬浮侧栏（macOS）**：可在**设置 → 侧栏**独立开启，并逐项选择配额、用量、估算成本、运行中的对话和实时输出速度。
@@ -171,11 +251,11 @@ flowchart LR
 
 <br/>
 
-- **时间范围**　「今天」从本地零点开始，「最近 24 小时」从当前时刻向前滚动，可在主程序、菜单栏和用量小组件中选择。两个时段都按小时绘图，离开后恢复此前选择的「天」或「小时」。「全部时间」下的图表展示最近 30 天。输入、输出、缓存和推理可独立开关。
+- **时间范围**　「今天」从本地零点开始，「最近 24 小时」从当前时刻向前滚动。主看板在这两个时段下按小时绘图，离开后恢复此前的「天」或「小时」设置。「全部时间」下的主看板图表展示最近 30 天。输入、输出、缓存和推理可独立开关。
 - **实时输出速度**　主对话显示自身和子对话合计的每秒输出 Token 数。展开主对话可查看各自的速度。
 - **小应用 → Skill 管理**　选择本机或 SSH 主机，勾选所需 Skill，再选择要安装或卸载的 CLI。右下角对勾表示已安装，左上角锁表示该安装受保护。在「操作记录」中可撤回该主机的一次操作。在 Skill 设置里可以把日志保留期从默认的 24 小时改为 7 天或 30 天。
 - **对话树与子代理归因**：点击项目可打开该主机上该项目的跨日期完整对话历史。每组对话以根会话展示一次，并归集产生正数 Token 的子代理（若仅子代理产生用量，仍保留协调器主标题）。
-- **模型列表与排序**：在 **模型 → 列** 自选指标列（`name`、`input`、`cacheHitRate`、`cost` 等），通过 **时段 → 自定义** 指定精确起止时间，连续点击列标题可循环切换降序、升序与默认顺序。
+- **模型列表与排序**　在 **模型 → 筛选** 自选指标列（`name`、`input`、`cacheHitRate`、`cost` 等），通过 **时段 → 自定义** 指定精确起止时间，点击列标题可循环切换降序、升序与默认顺序。
 - **自定义布局与图标样式**：打开 **自定义布局** 可分别为总体概览和单 CLI 页面编排模块与栏数；在 **设置 → 外观** 可切换官方标志原色或单色样式（`token-usage settings logo-style official|monochrome`）。
 
 </details>
@@ -188,8 +268,7 @@ flowchart LR
 - **多账户配置**：在 **设置 → 账户** 为支持的 CLI（`codex`、`claude`、`grok`、`opencode`、`kimi`，以及 Antigravity 的 Gemini / gcloud 凭据）添加并切换账户登录或 API Key 配置，可通过 `token-usage account run <provider> -- ...` 启动新会话。
 - **Codex 重置卡兑换**：符合条件的 Codex 账户可通过菜单栏「套餐」或 `token-usage account reset codex default` 兑换备用重置额度（均需二次确认）。
 - **编程套餐卡片**：支持 **OpenCode Go / Black**、**Kimi 会员**（5 小时滚动窗口、共享月度额度及旧套餐周额度）、**GLM Coding Plan** 与 **MiniMax**（`token-usage plan configure ...`）。
-- **检测频率**：Token 用量与账户配额默认每 15 分钟轮询一次，支持 `0.25–1,440` 分钟（如 `4.5` 或 `4"30`）。可逐 CLI 设置或批量恢复默认（`token-usage settings polling all both default`），也可随时运行 `token-usage refresh` 立即检测。
-- **SSH 远程主机**：使用 `token-usage remote discover` 从 OpenSSH 配置发现主机，并通过 `remote add` / `remote deploy` 部署。可在设置页按本机、单台 SSH 主机或去重后的 **全部主机** 查看数据源、账户与轮询状态。
+- **检测频率**　可以按 CLI 或批量设置用量和配额检测，支持 `0.25–1,440` 分钟（如 `4.5` 或 `4"30`）。运行 `token-usage settings polling all both default` 恢复默认，或用 `token-usage refresh` 立即检测。内存相关的默认值和按主机配置方式见 [SSH 多机同步](#ssh-sync)。
 
 </details>
 
